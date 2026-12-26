@@ -888,13 +888,14 @@ public final class SteelBatchedResidentSolver {
                 for b in activeIndices {
                     buckets[b].residentSolver.bucketEncodePublishPoses(into: poseEnc)
                 }
-                if syncUnifiedOutputs {
-                    if concurrentStages { poseEnc.memoryBarrier(scope: .buffers) }
-                    for b in activeIndices {
-                        encodeGatherState(bucket: buckets[b], into: poseEnc)
-                    }
-                }
                 poseEnc.endEncoding()
+                if syncUnifiedOutputs {
+                    let gatherEnc = try makeEncoder(command, concurrent: concurrentStages, label: "batch gather state")
+                    for b in activeIndices {
+                        encodeGatherState(bucket: buckets[b], into: gatherEnc)
+                    }
+                    gatherEnc.endEncoding()
+                }
             } catch {
                 for b in reserved {
                     buckets[b].residentSolver.bucketCancelAttempt(snapshot: snapshots[b], command: command)
@@ -1071,6 +1072,11 @@ public final class SteelBatchedResidentSolver {
         for bucket in buckets {
             try bucket.residentSolver.bucketEnsureFullSparseCapacity()
         }
+        // Preparing contact reuse can map staged anchors. Include those mappings in this command's wait.
+        try checkStrictFailedWorldsBeforeRun()
+        var snapshots = try buckets.map {
+            try $0.residentSolver.bucketPrepareRun(steps: steps, dt: dt, resetMask: resetMask)
+        }
         if #available(macOS 26.0, iOS 26.0, *),
            let ctx = sparseContextStorage as? MetalSparseContext
         {
@@ -1080,10 +1086,6 @@ public final class SteelBatchedResidentSolver {
                 bucket.residentSolver.solver.syncSparseMappings(to: command)
                 bucket.residentSolver.bucketProducer?.syncRigidSparseMappings(to: command)
             }
-        }
-        try checkStrictFailedWorldsBeforeRun()
-        var snapshots = try buckets.map {
-            try $0.residentSolver.bucketPrepareRun(steps: steps, dt: dt, resetMask: resetMask)
         }
         var reserved: [Int] = []
         do {
@@ -1165,13 +1167,16 @@ public final class SteelBatchedResidentSolver {
                     }
                 }
             }
+            // Gathering consumes the published poses. End the producer encoder so Metal can
+            // order those writes before the next round of indirect solver dispatches.
             let poseEnc = try makeEncoder(command, concurrent: concurrentStages, label: "batch publish poses")
             for bucket in buckets { bucket.residentSolver.bucketEncodePublishPoses(into: poseEnc) }
-            if !unifiedState.isZeroCopyAlias && syncUnifiedOutputs {
-                if concurrentStages { poseEnc.memoryBarrier(scope: .buffers) }
-                for bucket in buckets { encodeGatherState(bucket: bucket, into: poseEnc) }
-            }
             poseEnc.endEncoding()
+            if !unifiedState.isZeroCopyAlias && syncUnifiedOutputs {
+                let gatherEnc = try makeEncoder(command, concurrent: concurrentStages, label: "batch gather state")
+                for bucket in buckets { encodeGatherState(bucket: bucket, into: gatherEnc) }
+                gatherEnc.endEncoding()
+            }
         } catch {
             for b in reserved {
                 buckets[b].residentSolver.bucketCancelAttempt(snapshot: snapshots[b], command: command)
@@ -1201,6 +1206,11 @@ public final class SteelBatchedResidentSolver {
         for bucket in buckets {
             try bucket.residentSolver.bucketEnsureFullSparseCapacity()
         }
+        // Preparing contact reuse can map staged anchors. Include those mappings in this command's wait.
+        try checkStrictFailedWorldsBeforeRun()
+        var snapshots = try buckets.map {
+            try $0.residentSolver.bucketPrepareRun(steps: steps, dt: dt, resetMask: nil)
+        }
         if #available(macOS 26.0, iOS 26.0, *),
            let ctx = sparseContextStorage as? MetalSparseContext
         {
@@ -1210,10 +1220,6 @@ public final class SteelBatchedResidentSolver {
                 bucket.residentSolver.solver.syncSparseMappings(to: command)
                 bucket.residentSolver.bucketProducer?.syncRigidSparseMappings(to: command)
             }
-        }
-        try checkStrictFailedWorldsBeforeRun()
-        var snapshots = try buckets.map {
-            try $0.residentSolver.bucketPrepareRun(steps: steps, dt: dt, resetMask: nil)
         }
         var reserved: [Int] = []
         do {
@@ -1278,13 +1284,16 @@ public final class SteelBatchedResidentSolver {
                     }
                 }
                 if syncOut {
+                    // Gathering consumes the published poses. End the producer encoder so Metal can
+                    // order those writes before the next round of indirect solver dispatches.
                     let poseEnc = try makeEncoder(command, concurrent: concurrentStages, label: "batch publish poses")
                     for bucket in buckets { bucket.residentSolver.bucketEncodePublishPoses(into: poseEnc) }
-                    if !unifiedState.isZeroCopyAlias {
-                        if concurrentStages { poseEnc.memoryBarrier(scope: .buffers) }
-                        for bucket in buckets { encodeGatherState(bucket: bucket, into: poseEnc) }
-                    }
                     poseEnc.endEncoding()
+                    if !unifiedState.isZeroCopyAlias {
+                        let gatherEnc = try makeEncoder(command, concurrent: concurrentStages, label: "batch gather state")
+                        for bucket in buckets { encodeGatherState(bucket: bucket, into: gatherEnc) }
+                        gatherEnc.endEncoding()
+                    }
                 }
                 if isBoundary {
                     try encodeObservation?(command, stepIndex)

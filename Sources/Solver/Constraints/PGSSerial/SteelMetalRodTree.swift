@@ -516,7 +516,7 @@ final class SteelMetalRodTree {
         bUnitNext = try makeRowBuffer(iStride, "rodTree unitNext")
         bTwoBodyUnits = try makeRowBuffer(iStride, "rodTree twoBodyUnits")
         bWorldCounts = buf(model.worldCount * 4 * iStride)
-        bClosureRows = buf(model.worldCount * Int(self.maxClosureRowsPerWorld) * closRowStride)
+        bClosureRows = buf(max(model.worldCount * Int(self.maxClosureRowsPerWorld), 1) * closRowStride)
         bWarmBank = try makeRowBuffer(warmStride, "rodTree warm")
 
         if flatMimics.isEmpty {

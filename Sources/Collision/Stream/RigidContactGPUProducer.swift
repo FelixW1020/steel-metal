@@ -508,7 +508,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             localSparseOverflow = sparse
             manifoldOverflow = sparse.mtlBuffer
         } else {
-            manifoldOverflow = try buffer(overflowRowCapacity * 32, "extra manifold rows")
+            // Metal requires one complete ManifoldOverflowRow at the bound slot even when capacity is zero.
+            manifoldOverflow = try buffer(max(overflowRowCapacity, 1) * 32, "extra manifold rows")
         }
         pairExtraStarts = try buffer(overflowRowCapacity > 0 ? contactPairCapacity * 4 : 0, "extra contact row starts")
         orderedExtraRows = overflowRowCapacity > 0
