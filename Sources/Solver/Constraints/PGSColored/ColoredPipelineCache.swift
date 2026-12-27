@@ -9,47 +9,66 @@ import Metal
 ///
 /// `ColoredSolver` compiles scene-specialized kernels whose `makeComputePipelineState` (AIR -> GPU
 /// ISA) can take several seconds when Metal's small system cache evicts them. Caching pipelines in
-/// memory avoids recompiling when revisiting a scene in the same process, and persisting them to a
-/// per-device `MTLBinaryArchive` under the user's caches directory avoids recompiling across
-/// processes or after switching through many gallery scenes.
+/// memory avoids recompiling when revisiting a scene in the same process, and persisting each
+/// compiled pipeline to its own immutable content-addressed `MTLBinaryArchive` shard under the
+/// user's caches directory avoids recompiling across processes without cross-process write races.
 final class ColoredPipelineCache: @unchecked Sendable {
     static let shared = ColoredPipelineCache()
 
+    /// Maximum number of compiled pipelines retained in process memory (LRU eviction).
+    static let maxMemoryEntries = 256
+
     private let lock = NSLock()
     private let saveQueue = DispatchQueue(label: "ai.skild.steel.colored-pipeline-archive", qos: .utility)
+    private let customCacheRoot: URL?
+    private let disabledCheck: @Sendable () -> Bool
+    private let maxMemory: Int
 
     private var memoryPipelines: [String: MTLComputePipelineState] = [:]
-    private var archives: [UInt64: ArchiveState] = [:]
+    private var memoryOrder: [String] = []
+    private var cacheDirs: [UInt64: URL] = [:]
 
-    private final class ArchiveState {
-        let archive: MTLBinaryArchive
-        let url: URL
-        var knownKeys: Set<String>
-        var pendingSave = false
-
-        init(archive: MTLBinaryArchive, url: URL, knownKeys: Set<String>) {
-            self.archive = archive
-            self.url = url
-            self.knownKeys = knownKeys
-        }
+    init(
+        cacheRoot: URL? = nil,
+        maxMemory: Int = ColoredPipelineCache.maxMemoryEntries,
+        isDisabled: @escaping @Sendable () -> Bool = { ColoredPipelineCache.isDisabled }
+    ) {
+        self.customCacheRoot = cacheRoot
+        self.maxMemory = max(1, maxMemory)
+        self.disabledCheck = isDisabled
     }
 
-    private init() {}
+    static var isDisabled: Bool {
+        ProcessInfo.processInfo.environment["STEEL_DISABLE_PIPELINE_CACHE"] == "1"
+    }
+
+    var memoryEntryCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return memoryPipelines.count
+    }
+
+    func waitForPendingSaves() {
+        saveQueue.sync {}
+    }
 
     func prepareArchiveAsync(device: MTLDevice) {
-        if ProcessInfo.processInfo.environment["STEEL_DISABLE_PIPELINE_CACHE"] == "1" {
-            return
-        }
-        lock.lock()
-        let alreadyLoaded = archives[device.registryID] != nil
-        lock.unlock()
-        if alreadyLoaded { return }
+        guard !disabledCheck() else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            _ = self.loadOrCreateArchiveLocked(device: device)
+            _ = self.cacheDirectoryLocked(device: device)
             self.lock.unlock()
         }
+    }
+
+    /// Compact SHA-256 hex digest distinguishing device, compiled library source/options, kernel,
+    /// and threadgroup limit without retaining the full shader source string in memory.
+    static func digestKey(deviceID: UInt64, libraryKey: String, kernel: String, maxThreads: Int) -> String {
+        var hasher = SHA256()
+        hasher.update(data: Data("\(deviceID)|\(kernel)|\(maxThreads)|".utf8))
+        hasher.update(data: Data(libraryKey.utf8))
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     func pipeline(
@@ -61,16 +80,6 @@ final class ColoredPipelineCache: @unchecked Sendable {
         label: String,
         stage: ColoredStage
     ) throws -> MTLComputePipelineState {
-        let psoKey = "\(device.registryID)|\(libraryKey)|\(kernel)|\(maxThreads)"
-        lock.lock()
-        if let cached = memoryPipelines[psoKey] {
-            lock.unlock()
-            return cached
-        }
-        let state = loadOrCreateArchiveLocked(device: device)
-        let inArchive = state?.knownKeys.contains(psoKey) ?? false
-        lock.unlock()
-
         guard let fn = library.makeFunction(name: kernel) else {
             throw ColoredShaderError.missingKernel(stage)
         }
@@ -78,16 +87,53 @@ final class ColoredPipelineCache: @unchecked Sendable {
         descriptor.computeFunction = fn
         descriptor.maxTotalThreadsPerThreadgroup = maxThreads
         descriptor.label = label
+
+        // When disabled, bypass both in-memory and on-disk caches completely.
+        if disabledCheck() {
+            do {
+                return try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
+            } catch {
+                throw ColoredShaderError.compile(stage: stage, message: "\(error)")
+            }
+        }
+
+        let psoKey = Self.digestKey(
+            deviceID: device.registryID, libraryKey: libraryKey, kernel: kernel, maxThreads: maxThreads)
+
+        lock.lock()
+        if let cached = memoryPipelines[psoKey] {
+            touchOrderLocked(psoKey)
+            lock.unlock()
+            return cached
+        }
+        let dir = cacheDirectoryLocked(device: device)
+        lock.unlock()
+
+        let shardURL = dir?.appendingPathComponent("\(psoKey).metallib")
         let pipeline: MTLComputePipelineState
         var archiveHit = false
-        if let state {
-            descriptor.binaryArchives = [state.archive]
-            if let hit = try? device.makeComputePipelineState(
-                descriptor: descriptor, options: [.failOnBinaryArchiveMiss], reflection: nil
-            ) {
-                pipeline = hit
-                archiveHit = true
+
+        if let shardURL, FileManager.default.fileExists(atPath: shardURL.path) {
+            let archiveDesc = MTLBinaryArchiveDescriptor()
+            archiveDesc.url = shardURL
+            if let archive = try? device.makeBinaryArchive(descriptor: archiveDesc) {
+                descriptor.binaryArchives = [archive]
+                if let hit = try? device.makeComputePipelineState(
+                    descriptor: descriptor, options: [.failOnBinaryArchiveMiss], reflection: nil
+                ) {
+                    pipeline = hit
+                    archiveHit = true
+                } else {
+                    descriptor.binaryArchives = nil
+                    do {
+                        pipeline = try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
+                    } catch {
+                        throw ColoredShaderError.compile(stage: stage, message: "\(error)")
+                    }
+                }
             } else {
+                // Corrupt or OS-incompatible shard: remove and recompile.
+                try? FileManager.default.removeItem(at: shardURL)
                 do {
                     pipeline = try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
                 } catch {
@@ -103,67 +149,74 @@ final class ColoredPipelineCache: @unchecked Sendable {
         }
 
         lock.lock()
-        memoryPipelines[psoKey] = pipeline
-        if let state, !archiveHit, !inArchive {
-            // Add to archive and schedule a debounced background serialize so scene load never blocks on disk I/O.
-            if (try? state.archive.addComputePipelineFunctions(descriptor: descriptor)) != nil {
-                state.knownKeys.insert(psoKey)
-                if !state.pendingSave {
-                    state.pendingSave = true
-                    let archive = state.archive
-                    let url = state.url
-                    saveQueue.async { [weak self] in
-                        self?.flushArchive(deviceID: device.registryID, archive: archive, url: url)
-                    }
-                }
+        insertMemoryLocked(key: psoKey, pipeline: pipeline)
+        lock.unlock()
+
+        if let shardURL, !archiveHit {
+            // Write an immutable shard for this key on a background queue so concurrent processes
+            // never overwrite each other's compiled pipelines.
+            saveQueue.async {
+                Self.writeShard(device: device, descriptor: descriptor, to: shardURL)
             }
         }
-        lock.unlock()
         return pipeline
     }
 
-    private func loadOrCreateArchiveLocked(device: MTLDevice) -> ArchiveState? {
-        if ProcessInfo.processInfo.environment["STEEL_DISABLE_PIPELINE_CACHE"] == "1" {
-            return nil
+    private func touchOrderLocked(_ key: String) {
+        if let idx = memoryOrder.firstIndex(of: key) {
+            memoryOrder.remove(at: idx)
         }
-        if let existing = archives[device.registryID] {
-            return existing
-        }
-        guard let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
-            return nil
-        }
-        let dir = cachesDir.appendingPathComponent("steel-metal/colored-pipelines", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let deviceTag = SHA256.hash(data: Data("\(device.name)-\(device.registryID)".utf8))
-            .prefix(6).map { String(format: "%02x", $0) }.joined()
-        let url = dir.appendingPathComponent("v1-\(deviceTag).metallib")
-        let desc = MTLBinaryArchiveDescriptor()
-        if FileManager.default.fileExists(atPath: url.path) {
-            desc.url = url
-        }
-        let archive: MTLBinaryArchive
-        if let loaded = try? device.makeBinaryArchive(descriptor: desc) {
-            archive = loaded
-        } else {
-            // Corrupt or OS-incompatible archive: start fresh.
-            try? FileManager.default.removeItem(at: url)
-            let fresh = MTLBinaryArchiveDescriptor()
-            guard let created = try? device.makeBinaryArchive(descriptor: fresh) else { return nil }
-            archive = created
-        }
-        let state = ArchiveState(archive: archive, url: url, knownKeys: [])
-        archives[device.registryID] = state
-        return state
+        memoryOrder.append(key)
     }
 
-    private func flushArchive(deviceID: UInt64, archive: MTLBinaryArchive, url: URL) {
-        lock.lock()
-        archives[deviceID]?.pendingSave = false
-        lock.unlock()
-        let tmp = url.appendingPathExtension("tmp.\(ProcessInfo.processInfo.processIdentifier)")
+    private func insertMemoryLocked(key: String, pipeline: MTLComputePipelineState) {
+        memoryPipelines[key] = pipeline
+        touchOrderLocked(key)
+        while memoryOrder.count > maxMemory {
+            let evicted = memoryOrder.removeFirst()
+            memoryPipelines.removeValue(forKey: evicted)
+        }
+    }
+
+    private func cacheDirectoryLocked(device: MTLDevice) -> URL? {
+        if let existing = cacheDirs[device.registryID] {
+            return existing
+        }
+        let baseDir: URL
+        if let customCacheRoot {
+            baseDir = customCacheRoot
+        } else if let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            baseDir = cachesDir.appendingPathComponent("steel-metal/colored-pipelines", isDirectory: true)
+        } else {
+            return nil
+        }
+        let deviceTag = SHA256.hash(data: Data("\(device.name)-\(device.registryID)".utf8))
+            .prefix(6).map { String(format: "%02x", $0) }.joined()
+        let dir = baseDir.appendingPathComponent("v2-\(deviceTag)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            return nil
+        }
+        cacheDirs[device.registryID] = dir
+        return dir
+    }
+
+    private static func writeShard(device: MTLDevice, descriptor: MTLComputePipelineDescriptor, to url: URL) {
+        if FileManager.default.fileExists(atPath: url.path) { return }
+        let archiveDesc = MTLBinaryArchiveDescriptor()
+        guard let archive = try? device.makeBinaryArchive(descriptor: archiveDesc) else { return }
+        descriptor.binaryArchives = nil
+        guard (try? archive.addComputePipelineFunctions(descriptor: descriptor)) != nil else { return }
+        let tmp = url.appendingPathExtension("tmp.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString)")
         do {
             try archive.serialize(to: tmp)
-            _ = try? FileManager.default.replaceItemAt(url, withItemAt: tmp)
+            do {
+                try FileManager.default.moveItem(at: tmp, to: url)
+            } catch {
+                // Another writer published this identical immutable shard first.
+                try? FileManager.default.removeItem(at: tmp)
+            }
         } catch {
             try? FileManager.default.removeItem(at: tmp)
         }

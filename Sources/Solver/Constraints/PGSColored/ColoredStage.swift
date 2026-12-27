@@ -229,8 +229,7 @@ public struct ColoredShaders {
     public func source(of stage: ColoredStage) throws -> String {
         var headers = ["Shared/ContactHistory", "Shared/ContactGeometry", "Shared/FrictionAnchorHistory"]
         if stage.sourceFiles.contains("Prepare.metal") {
-            if constants["SLEEP"] == 1 { headers.append("Shared/SleepPolicy") }
-            headers += ["Shared/ContactReduction", "Shared/SupportPolygon"]
+            headers += ["Shared/SleepPolicy", "Shared/ContactReduction", "Shared/SupportPolygon"]
         }
         if stage.sourceFiles.contains("ReductionRuns.metal") { headers.append("Shared/ContactReduction") }
         if stage.sourceFiles.contains("Solve.metal") {
@@ -267,11 +266,6 @@ public struct ColoredShaders {
         options.languageVersion = .version3_1
         // Fast math is always on for this backend.
         if #available(macOS 15, iOS 18, *) { options.mathMode = .fast } else { options.fastMathEnabled = true }
-        // Optimize non-solve stages for code size (-Os): dramatically cuts LLVM inlining/unrolling
-        // during makeLibrary and makeComputePipelineState while keeping Solve.metal at -O2.
-        if stage != .solve && stage != .solveWide {
-            options.optimizationLevel = .size
-        }
         options.preprocessorMacros = constants.reduce(into: [String: NSObject]()) { macros, constant in
             macros[constant.key] =
                 (constant.key.hasPrefix("F_") ? "\(Float(constant.value))f" : "\(UInt32(constant.value))u") as NSString
