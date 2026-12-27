@@ -649,7 +649,7 @@ struct Solve {
     // propagation pass. Free bodies need none: their twists already carry it. A shared link takes
     // it through its accumulator, like its twist.
     void add_link_impulse(int body, uint share, float3 force, float3 torque) {
-        if (body < 0) {
+        if (NA == 0u || body < 0) {
             return;
         }
         if (share != not_shared) {
@@ -788,7 +788,7 @@ struct Solve {
         if (body < 0) {
             return Side{side_fixed, 0.0f, 0.0f, float3(0), float3(0), float3(0)};
         }
-        if (link >= 0) {
+        if (NA > 0u && link >= 0) {
             return Side{side_stored, 0.0f, 0.0f, float3(0), float3(0), float3(0)};
         }
         const float4 x = body_response[uint(body) * 3u];
@@ -825,7 +825,7 @@ struct Solve {
             return Twist{linear,
                          float3(dot(s.x, torque), dot(s.y, torque), dot(s.z, torque)) * s.scale};
         }
-        if (s.kind == side_stored) {
+        if (NA > 0u && s.kind == side_stored) {
             return Twist{responses[stored].xyz, responses[stored + 1u].xyz};
         }
         return Twist{float3(0), float3(0)};
@@ -888,7 +888,8 @@ struct Solve {
     static int side_body(int stored) { return stored >= -1 ? stored : -stored - 2; }
     Slot slot_at(uint index) const {
         const uint o = MAXC * ROWS + slot_stride * index;
-        const float4 left = rows[o], right = rows[o + 1u];
+        const float4 left = rows[o];
+        const float4 right = (NA > 0u || TORS == 1u || PATCH == 1u) ? rows[o + 1u] : float4(0, 0, -1, -1);
         const uint flags = uint(left.y);
         Slot slot{uint(left.x),
                   flags & (batch_flag - 1u),
@@ -896,8 +897,8 @@ struct Solve {
                   side_body(int(left.w)),
                   uint(right.x),
                   uint(right.y),
-                  int(right.z),
-                  int(right.w),
+                  NA > 0u ? int(right.z) : -1,
+                  NA > 0u ? int(right.w) : -1,
                   not_shared,
                   not_shared,
                   1.0f,
@@ -1830,18 +1831,22 @@ struct Solve {
     void momentum_step(uint worker, uint colors, uint iteration) {
         const uint row_total = color_start[NCOL + 1u];
         if (iteration > 0u) {
+            threadgroup_barrier(mem_flags::mem_device);
             float agreement = 0;
             for (uint slot = worker; slot < row_total; slot += solve_threads) {
                 const uint o = row_in_order(slot) * ROWS;
                 const float3 e = rows[o + MO + 1u].xyz;
                 agreement += dot(rows[o + 6u].xyz - rows[o + MO].xyz - e, e);
             }
-            reduction[worker] = agreement;
-            threadgroup_barrier(mem_flags::mem_device);
+            const float simd_a = simd_sum(agreement);
+            if ((worker & 31u) == 0u) {
+                reduction[worker >> 5u] = simd_a;
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            constexpr uint simd_groups = (solve_threads + 31u) / 32u;
             if (worker == 0u) {
                 float total = 0;
-                for (uint i = 0; i < solve_threads; i++) {
+                for (uint i = 0; i < simd_groups; i++) {
                     total += reduction[i];
                 }
                 const float k = (total < 0 || iteration == 0u) ? 0.0f : momentum[0].x + 1.0f;
@@ -1850,31 +1855,108 @@ struct Solve {
         } else if (worker == 0u) {
             momentum[0] = float2(0);
         }
-        threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float beta = momentum[0].y;
-        const uint first_batch = exact_colors;
-        const uint tail = tail_index();
-        for (uint color = 0; color < NCOL && color < colors; color++) {
-            // The tail's rows may share bodies: one thread takes them in order.
-            const uint step = color == tail ? 1u : solve_threads;
-            for (uint slot = color_start[color] + (color == tail ? 0u : worker);
-                 slot < color_start[color + 1u] && (color != tail || worker == 0u); slot += step) {
-                const uint row = row_in_order(slot);
-                extrapolate_row(unit_of_row(row), row, beta, iteration == 0u);
+        if (iteration == 0u || beta == 0.0f) {
+            for (uint slot = worker; slot < row_total; slot += solve_threads) {
+                const uint o = row_in_order(slot) * ROWS;
+                rows[o + MO] = float4(rows[o + 6u].xyz, 0);
+                rows[o + MO + 1u] = float4(0);
+            }
+            return;
+        }
+        if (BIG == 0u && WIDE == 0u && tg_shared_acc != nullptr && shared_bodies == 0u) {
+            // Pure Jacobi extrapolation in ONE flat pass (0 color barriers) using TG fixed-point accumulators.
+            for (uint slot_i = worker; slot_i < row_total; slot_i += solve_threads) {
+                const Slot sl = slot_at(slot_i);
+                const uint row = sl.row;
+                const uint o = row * ROWS;
+                const float4 lambda = rows[o + 6u];
+                const float3 y = lambda.xyz + beta * (lambda.xyz - rows[o + MO].xyz);
+                const float3 e = y - lambda.xyz;
+                rows[o + MO] = float4(lambda.xyz, 0);
+                rows[o + MO + 1u] = float4(e, 0);
+                if (all(e == float3(0))) {
+                    continue;
+                }
+                rows[o + 6u] = float4(y, lambda.w);
+                Twist ta{float3(0), float3(0)}, tb{float3(0), float3(0)};
+                const Sides s{side(sl.a, sl.link_a, not_shared, 1.0f),
+                              side(sl.b, sl.link_b, not_shared, 1.0f)};
+                const RowFrame f = frame(row);
+                apply(ta, tb, s, f, row, response_normal, e.x);
+                apply(ta, tb, s, f, row, response_tangent1, e.y);
+                apply(ta, tb, s, f, row, response_tangent2, e.z);
+                if (sl.writes_a) {
+                    accumulate(uint(sl.a), 0u, ta.linear, velocity_quantum);
+                    accumulate(uint(sl.a), 3u, ta.angular, velocity_quantum);
+                }
+                if (sl.writes_b) {
+                    accumulate(uint(sl.b), 0u, tb.linear, velocity_quantum);
+                    accumulate(uint(sl.b), 3u, tb.angular, velocity_quantum);
+                }
+                if (NA > 0u) {
+                    const float3 fn = f.n * e.x, ft = f.t1 * e.y + f.t2 * e.z;
+                    if (sl.link_a >= 0) {
+                        const float2 qa = impulse_quanta(sl.link_a);
+                        accumulate(uint(sl.link_a), 6u, -fn - ft, qa.x);
+                        accumulate(uint(sl.link_a), 9u, -cross(f.ra, fn) - cross(f.fra, ft), qa.y);
+                    }
+                    if (sl.link_b >= 0) {
+                        const float2 qb = impulse_quanta(sl.link_b);
+                        accumulate(uint(sl.link_b), 6u, fn + ft, qb.x);
+                        accumulate(uint(sl.link_b), 9u, cross(f.rb, fn) + cross(f.frb, ft), qb.y);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint body = worker; body < NB; body += solve_threads) {
+                const float3 dv = take(body, 0u, velocity_quantum);
+                const float3 dw = take(body, 3u, velocity_quantum);
+                if (any(dv != float3(0)) || any(dw != float3(0))) {
+                    record_dv(dv);
+                    record_dv(dw);
+                    body_twist[body * 2u] += float4(dv, 0);
+                    body_twist[body * 2u + 1u] += float4(dw, 0);
+                }
+                if (NA > 0u && bodies().kind(int(body)) == body_link) {
+                    const float2 quanta = impulse_quanta(int(body));
+                    link_impulse[body * 2u] += float4(take(body, 6u, quanta.x), 0);
+                    link_impulse[body * 2u + 1u] += float4(take(body, 9u, quanta.y), 0);
+                }
             }
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (color >= first_batch && color != tail) {
-                fold_shared(worker);
+        } else {
+            const uint first_batch = exact_colors;
+            const uint tail = tail_index();
+            for (uint color = 0; color < NCOL && color < colors; color++) {
+                const uint begin = color_start[color], end = color_start[color + 1u];
+                if (BIG == 0u && WIDE == 0u && color > 0u && color < first_batch && begin == end) continue;
+                // The tail's rows may share bodies: one thread takes them in order.
+                const uint step = color == tail ? 1u : solve_threads;
+                for (uint slot = begin + (color == tail ? 0u : worker);
+                     slot < end && (color != tail || worker == 0u); slot += step) {
+                    const uint row = row_in_order(slot);
+                    extrapolate_row(unit_of_row(row), row, beta, false);
+                }
+                if (!(BIG == 0u && WIDE == 0u && (color < first_batch || tg_shared_acc != nullptr))) {
+                    threadgroup_barrier(mem_flags::mem_device);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (color >= first_batch && color != tail) {
+                    fold_shared(worker);
+                }
             }
         }
-        for (uint a = worker; a < NA; a += solve_threads) {
-            propagate_contact_impulses(a);
-            solve_joint_rows(a, true, false);
+        if (NA > 0u) {
+            for (uint a = worker; a < NA; a += solve_threads) {
+                propagate_contact_impulses(a);
+                solve_joint_rows(a, true, false);
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_device);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // One sweep in Steel's interleaved order: joint rows, dense rows, the contact colors one after
@@ -1896,7 +1978,9 @@ struct Solve {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
-            threadgroup_barrier(mem_flags::mem_device);
+            if (!(BIG == 0u && WIDE == 0u && NA == 0u && PATCH == 0u)) {
+                threadgroup_barrier(mem_flags::mem_device);
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (mode == solve_rows) dense_phase(worker, solve_rows, iteration, phase);
@@ -2051,12 +2135,10 @@ struct Solve {
             const uint begin = color_start[color], end = color_start[color + 1u];
             if (BIG == 0u && WIDE == 0u && TORS == 0u
                 && color > first && color < first_batch && begin == end) continue;
-            if (color == tail) {
-                if (worker == 0u) {
-                    for (uint slot = begin; slot < end; slot++) solve_row(slot_at(slot), mode, iteration);
-                }
-            } else {
-                for (uint slot = begin + worker; slot < end; slot += solve_threads) {
+            const bool serial = (color == tail);
+            const uint step = serial ? 1u : solve_threads;
+            if (!serial || worker == 0u) {
+                for (uint slot = begin + (serial ? 0u : worker); slot < end; slot += step) {
                     solve_row(slot_at(slot), mode, iteration);
                 }
             }
@@ -2065,9 +2147,13 @@ struct Solve {
             // both sides of every color containing any torsion-enabled unit. Batches
             // retain the device fence for their atomic accumulators and fold_shared.
             bool needs_device = true;
-            if (unit_cache_active && (color < first_batch || tg_shared_acc != nullptr)) {
-                needs_device = device_colors[color] != 0u
-                    || (color + 1u < min(colors, uint(NCOL)) && device_colors[color + 1u] != 0u);
+            if (BIG == 0u && WIDE == 0u && (color < first_batch || tg_shared_acc != nullptr)) {
+                if (PATCH == 0u && TORS == 0u) {
+                    needs_device = false;
+                } else if (unit_cache_active) {
+                    needs_device = device_colors[color] != 0u
+                        || (color + 1u < min(colors, uint(NCOL)) && device_colors[color + 1u] != 0u);
+                }
             }
             if (needs_device) threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2078,14 +2164,16 @@ struct Solve {
     }
     void finish_sweep(uint worker, uint mode, uint phase) {
         const bool solve_limits = phase != phase_contacts && mode == solve_rows;
-        for (uint a = worker; a < NA; a += solve_threads) {
-            propagate_contact_impulses(a);
-            if (solve_limits) {
-                solve_joint_rows(a, true, false);
+        if (NA > 0u) {
+            for (uint a = worker; a < NA; a += solve_threads) {
+                propagate_contact_impulses(a);
+                if (solve_limits) {
+                    solve_joint_rows(a, true, false);
+                }
             }
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_device);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (solve_limits && params.free_speed_limits) {
             limit_free_body_velocities(worker);
 #if BIG
@@ -2232,8 +2320,10 @@ struct Solve {
     void begin_bodies(uint first, uint stride) {
         const Bodies table = bodies();
         for (uint b = first; b < NB; b += stride) {
+#if NA > 0
             link_impulse[b * 2u] = float4(0);
             link_impulse[b * 2u + 1u] = float4(0);
+#endif
             if (table.kind(int(b)) != body_free) {
                 continue;
             }
@@ -2462,15 +2552,21 @@ struct Solve {
         if (WIDE == 0u) {
             begin_slots(worker, solve_threads);
         }
-        for (uint i = worker; i < shared_bodies; i += solve_threads) {
-            const uint body = atomic_load_explicit(&schedule[S_SHLIST + i], memory_order_relaxed);
-            if (tg_shared_acc != nullptr) {
-                for (uint k = 0; k < 12u; k++) {
-                    atomic_store_explicit(&tg_shared_acc[body * 12u + k], 0u, memory_order_relaxed);
-                }
-            } else {
-                for (uint k = 0; k < 12u; k++) {
-                    atomic_store_explicit(&schedule[S_SHACC + body * 12u + k], 0u, memory_order_relaxed);
+        if (NEST == 1u && tg_shared_acc != nullptr && shared_bodies == 0u) {
+            for (uint i = worker; i < NB * 12u; i += solve_threads) {
+                atomic_store_explicit(&tg_shared_acc[i], 0u, memory_order_relaxed);
+            }
+        } else {
+            for (uint i = worker; i < shared_bodies; i += solve_threads) {
+                const uint body = atomic_load_explicit(&schedule[S_SHLIST + i], memory_order_relaxed);
+                if (tg_shared_acc != nullptr) {
+                    for (uint k = 0; k < 12u; k++) {
+                        atomic_store_explicit(&tg_shared_acc[body * 12u + k], 0u, memory_order_relaxed);
+                    }
+                } else {
+                    for (uint k = 0; k < 12u; k++) {
+                        atomic_store_explicit(&schedule[S_SHACC + body * 12u + k], 0u, memory_order_relaxed);
+                    }
                 }
             }
         }
@@ -2950,6 +3046,7 @@ struct Solve {
                 }
             }
         }
+        threadgroup_barrier(mem_flags::mem_device);
 #if PINCH_BLOCKS
         solve_pinch_blocks(worker, units);
 #endif
@@ -2965,6 +3062,7 @@ struct Solve {
                 }
             }
             velocity_pass = false;
+            threadgroup_barrier(mem_flags::mem_device);
         }
         finish(worker, units);
     }
@@ -3775,7 +3873,7 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
     device float4* link_impulse = body_scratch + NBP2;
 #else
     threadgroup float4 body_twist[NBP2];
-    threadgroup float4 link_impulse[NBP2];
+    threadgroup float4 link_impulse[NA > 0 ? NBP2 : 1u];
 #endif
     threadgroup float joint_rate[NDP];
     threadgroup uint2 shared_pair;
@@ -3798,40 +3896,40 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                 shared_bodies, exact_colors,
                 false};
     stage.pins = pin_rows;
-#if WIDE == 0 && BIG == 0 && NEST == 0 && NPIN == 0 && PATCH == 1 \
-    && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 2048 * 4 + NCOL * 4 <= 32768)
-    // At cup's NB=287, ND=8, NCOL=64 the packer's conservative existing footprint
-    // is 19,752 B. These arrays add 8,448 B => 28,200 B; validate compiled usage.
+#define SOLVE_TG_BASE ((NA > 0 ? NBP2 * 32 : NBP2 * 16 + 16) + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64)
+#if WIDE == 0 && BIG == 0 && NPIN == 0 && PATCH == 1 \
+    && (SOLVE_TG_BASE + 2048 * 4 + NCOL * 4 <= 32768)
     threadgroup float unit_load_cache[2048];
     threadgroup uint torsion_color_mask[NCOL];
     stage.cached_unit_loads = unit_load_cache;
     stage.device_colors = torsion_color_mask;
-#if (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 2048 * 4 + NCOL * 4 + NBP * 48 <= 32768)
+#if (SOLVE_TG_BASE + 2048 * 4 + NCOL * 4 + NBP * 48 <= 32768)
     threadgroup atomic_uint shared_acc_cache[NBP * 12u];
     stage.tg_shared_acc = shared_acc_cache;
-#if PINCH_BLOCKS && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 2048 * 4 + NCOL * 4 + NBP * 48 + 1828 * 4 <= 32768)
+#if PINCH_BLOCKS && (SOLVE_TG_BASE + 2048 * 4 + NCOL * 4 + NBP * 48 + 1828 * 4 <= 32768)
     threadgroup float pinch_sram[1828];
     stage.pinch_sram = pinch_sram;
 #endif
-#elif PINCH_BLOCKS && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 2048 * 4 + NCOL * 4 + 1828 * 4 <= 32768)
+#elif PINCH_BLOCKS && (SOLVE_TG_BASE + 2048 * 4 + NCOL * 4 + 1828 * 4 <= 32768)
     threadgroup float pinch_sram[1828];
     stage.pinch_sram = pinch_sram;
 #endif
-#elif WIDE == 0 && BIG == 0 && NEST == 0 && NPIN == 0 \
-    && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + NBP * 48 <= 32768)
+#elif WIDE == 0 && BIG == 0 && NPIN == 0 \
+    && (SOLVE_TG_BASE + NBP * 48 <= 32768)
     threadgroup atomic_uint shared_acc_cache[NBP * 12u];
     stage.tg_shared_acc = shared_acc_cache;
-#if PINCH_BLOCKS && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + NBP * 48 + 1828 * 4 <= 32768)
+#if PINCH_BLOCKS && (SOLVE_TG_BASE + NBP * 48 + 1828 * 4 <= 32768)
     threadgroup float pinch_sram[1828];
     stage.pinch_sram = pinch_sram;
 #endif
 #elif PINCH_BLOCKS && BIG == 1 && (NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 1828 * 4 <= 32768)
     threadgroup float pinch_sram[1828];
     stage.pinch_sram = pinch_sram;
-#elif PINCH_BLOCKS && BIG == 0 && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 1828 * 4 <= 32768)
+#elif PINCH_BLOCKS && BIG == 0 && (SOLVE_TG_BASE + 1828 * 4 <= 32768)
     threadgroup float pinch_sram[1828];
     stage.pinch_sram = pinch_sram;
 #endif
+#undef SOLVE_TG_BASE
     stage.run(worker);
 }
 
