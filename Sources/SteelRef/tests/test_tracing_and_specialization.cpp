@@ -1,0 +1,1150 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "steel_ref/core/specialization.hpp"
+#include "steel_ref/core/types.hpp"
+#include "steel_ref/dynamics/dynamics_kernels.hpp"
+#include "steel_ref/dynamics/kinematics.hpp"
+#include "steel_ref/math/algebra.hpp"
+#include "steel_ref/runtime/solver.hpp"
+#include "steel_ref/tools/articulation_baker.hpp"
+#include "steel_ref/tools/codegen.hpp"
+#include "steel_ref/tools/trace_scalar.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <fstream>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+using namespace steel_ref;
+
+int g_passed = 0;
+int g_failed = 0;
+
+void record_failure(const char* expr, const char* file, int line, const std::string& detail = {}) {
+    ++g_failed;
+    if (detail.empty()) {
+        std::fprintf(stderr, "FAIL [%s:%d]: %s\n", file, line, expr);
+    } else {
+        std::fprintf(stderr, "FAIL [%s:%d]: %s (%s)\n", file, line, expr, detail.c_str());
+    }
+}
+
+#define CHECK(cond) \
+    do { \
+        if (cond) { \
+            ++g_passed; \
+        } else { \
+            record_failure(#cond, __FILE__, __LINE__); \
+        } \
+    } while (0)
+
+#define CHECK_NEAR(a, b, tol) \
+    do { \
+        const double _va = static_cast<double>(a); \
+        const double _vb = static_cast<double>(b); \
+        const double _diff = std::fabs(_va - _vb); \
+        if (std::isfinite(_va) && std::isfinite(_vb) && _diff <= static_cast<double>(tol)) { \
+            ++g_passed; \
+        } else { \
+            char _buf[160]; \
+            std::snprintf(_buf, sizeof(_buf), "got=%.8g expected=%.8g diff=%.8g tol=%.8g", _va, _vb, _diff, static_cast<double>(tol)); \
+            record_failure(#a " ~= " #b, __FILE__, __LINE__, _buf); \
+        } \
+    } while (0)
+
+// ── Scene Builders ─────────────────────────────────────────────────────────
+
+/// Heterogeneous 3-world scene:
+/// - World 0 (art 0): 4-link mixed robot (Revolute + Prismatic + Ball + D6[1 lin, 2 ang]), 9 coords, 8 DOFs
+/// - World 1 (art 1): identical 4-link mixed robot (same morphology hash!), different initial pose/velocity
+/// - World 2 (art 2): 3-link 6-DOF extensible cable (3 Cable joints), 21 coords, 18 DOFs
+ModelData build_heterogeneous_3world_scene() {
+    ModelData m;
+    m.world_count = 3;
+    m.articulation_count = 3;
+    m.body_count = 4 + 4 + 3;     // 11 bodies
+    m.joint_count = 4 + 4 + 3;    // 11 joints
+    m.coord_count = 9 + 9 + 21;   // 39 coords
+    m.dof_count = 8 + 8 + 18;     // 34 DOFs
+    m.is_uniform_world_layout = false;
+    m.ground_enabled = true;
+    m.ground_friction = 0.7f;
+    m.ground_restitution = 0.0f;
+
+    m.world_art_start   = {0, 1, 2, 3};
+    m.world_body_start  = {0, 4, 8, 11};
+    m.world_joint_start = {0, 4, 8, 11};
+    m.world_coord_start = {0, 9, 18, 39};
+    m.world_dof_start   = {0, 8, 16, 34};
+
+    m.art_joint_start  = {0, 4, 8, 11};
+    m.art_dof_start    = {0, 8, 16, 34};
+    m.art_world        = {0, 1, 2};
+    m.art_dof_count    = {8, 8, 18};
+    m.art_root_is_free = {0, 0, 0};
+
+    m.joint_q_start  = {0, 1, 2, 6, 9,  10, 11, 15, 18,  25, 32, 39};
+    m.joint_qd_start = {0, 1, 2, 5, 8,   9, 10, 13, 16,  22, 28, 34};
+
+    const size_t nj = 11;
+    const size_t nd = 34;
+    const size_t nb = 11;
+
+    m.joint_type.resize(nj);
+    m.joint_parent.resize(nj);
+    m.joint_child.resize(nj);
+    m.joint_ancestor.resize(nj);
+    m.joint_art.resize(nj);
+    m.joint_xp.assign(nj, Transformf::identity());
+    m.joint_xc.assign(nj, Transformf::identity());
+    m.joint_axis.assign(nj, Vec3f::unit(1));
+    m.joint_d6_linear_count.assign(nj, 0);
+    m.joint_rest_q.assign(nj, Quatf::identity());
+    m.joint_dahl_eps_max.assign(nj, 0.0f);
+    m.joint_dahl_tau.assign(nj, 0.0f);
+
+    m.joint_dof_axis.assign(nd, Vec3f::unit(0));
+    m.armature.assign(nd, 0.08f);
+    m.target_ke.assign(nd, 0.0f);
+    m.target_kd.assign(nd, 0.0f);
+    m.passive_stiffness.assign(nd, 0.0f);
+    m.passive_damping.assign(nd, 0.05f);
+    m.spring_reference.assign(nd, 0.0f);
+    m.joint_friction.assign(nd, 0.0f);
+    m.joint_friction_load_coeff.assign(nd, 0.0f);
+    m.effort_limit.assign(nd, std::numeric_limits<float>::infinity());
+    m.clamps_explicit_drive_effort.assign(nd, 0);
+    m.limit_lower.assign(nd, -std::numeric_limits<float>::infinity());
+    m.limit_upper.assign(nd, std::numeric_limits<float>::infinity());
+    m.velocity_limit.assign(nd, std::numeric_limits<float>::infinity());
+
+    m.body_mass.assign(nb, 1.0f);
+    m.body_inertia.assign(nb, Vec3f(0.06f, 0.08f, 0.05f));
+    m.body_com.assign(nb, Vec3f::zero());
+    m.body_shape.assign(nb, ShapeDesc{ShapeType::Sphere, Vec3f(0.15f, 0.0f, 0.0f)});
+    m.body_friction.assign(nb, 0.7f);
+    m.body_restitution.assign(nb, 0.0f);
+    m.body_world.assign(nb, 0);
+
+    // Populate identical 4-link mixed robots in worlds 0 & 1
+    for (int32_t w = 0; w < 2; ++w) {
+        const int32_t j0 = w * 4;
+        const int32_t d0 = w * 8;
+
+        // Joint 0: Revolute (Y axis), base mounted at z = 1.34 so bottom link touches ground z=0 cleanly!
+        m.joint_type[static_cast<size_t>(j0 + 0)] = static_cast<int32_t>(JointType::Revolute);
+        m.joint_parent[static_cast<size_t>(j0 + 0)] = -1;
+        m.joint_child[static_cast<size_t>(j0 + 0)] = j0 + 0;
+        m.joint_ancestor[static_cast<size_t>(j0 + 0)] = -1;
+        m.joint_art[static_cast<size_t>(j0 + 0)] = w;
+        m.joint_xp[static_cast<size_t>(j0 + 0)] = Transformf(Vec3f(0.0f, 0.0f, 1.34f), Quatf::identity());
+        m.joint_xc[static_cast<size_t>(j0 + 0)] = Transformf(Vec3f(0.0f, 0.0f, 0.1f), Quatf::identity());
+        m.joint_axis[static_cast<size_t>(j0 + 0)] = Vec3f::unit(1);
+        m.joint_dof_axis[static_cast<size_t>(d0 + 0)] = Vec3f::unit(1);
+        m.target_ke[static_cast<size_t>(d0 + 0)] = 20.0f;
+        m.target_kd[static_cast<size_t>(d0 + 0)] = 2.0f;
+
+        // Joint 1: Prismatic (X axis)
+        m.joint_type[static_cast<size_t>(j0 + 1)] = static_cast<int32_t>(JointType::Prismatic);
+        m.joint_parent[static_cast<size_t>(j0 + 1)] = j0 + 0;
+        m.joint_child[static_cast<size_t>(j0 + 1)] = j0 + 1;
+        m.joint_ancestor[static_cast<size_t>(j0 + 1)] = j0 + 0;
+        m.joint_art[static_cast<size_t>(j0 + 1)] = w;
+        m.joint_xp[static_cast<size_t>(j0 + 1)] = Transformf(Vec3f(0.15f, 0.0f, -0.35f), Quatf::identity());
+        m.joint_xc[static_cast<size_t>(j0 + 1)] = Transformf::identity();
+        m.joint_axis[static_cast<size_t>(j0 + 1)] = Vec3f::unit(0);
+        m.joint_dof_axis[static_cast<size_t>(d0 + 1)] = Vec3f::unit(0);
+        m.passive_stiffness[static_cast<size_t>(d0 + 1)] = 15.0f;
+        m.passive_damping[static_cast<size_t>(d0 + 1)] = 1.5f;
+
+        // Joint 2: Ball (3 angular DOFs, 4 quaternion coords)
+        m.joint_type[static_cast<size_t>(j0 + 2)] = static_cast<int32_t>(JointType::Ball);
+        m.joint_parent[static_cast<size_t>(j0 + 2)] = j0 + 1;
+        m.joint_child[static_cast<size_t>(j0 + 2)] = j0 + 2;
+        m.joint_ancestor[static_cast<size_t>(j0 + 2)] = j0 + 1;
+        m.joint_art[static_cast<size_t>(j0 + 2)] = w;
+        m.joint_xp[static_cast<size_t>(j0 + 2)] = Transformf(Vec3f(0.0f, 0.0f, -0.40f), Quatf::identity());
+        m.joint_xc[static_cast<size_t>(j0 + 2)] = Transformf::identity();
+        m.joint_dof_axis[static_cast<size_t>(d0 + 2)] = Vec3f::unit(0);
+        m.joint_dof_axis[static_cast<size_t>(d0 + 3)] = Vec3f::unit(1);
+        m.joint_dof_axis[static_cast<size_t>(d0 + 4)] = Vec3f::unit(2);
+        // Ball joints take passive damping, zero passive stiffness
+        for (int k = 2; k <= 4; ++k) {
+            m.passive_stiffness[static_cast<size_t>(d0 + k)] = 0.0f;
+            m.passive_damping[static_cast<size_t>(d0 + k)] = 0.2f;
+        }
+
+        // Joint 3: D6 (1 linear along Z + 2 angular along X, Y)
+        m.joint_type[static_cast<size_t>(j0 + 3)] = static_cast<int32_t>(JointType::D6);
+        m.joint_parent[static_cast<size_t>(j0 + 3)] = j0 + 2;
+        m.joint_child[static_cast<size_t>(j0 + 3)] = j0 + 3;
+        m.joint_ancestor[static_cast<size_t>(j0 + 3)] = j0 + 2;
+        m.joint_art[static_cast<size_t>(j0 + 3)] = w;
+        m.joint_xp[static_cast<size_t>(j0 + 3)] = Transformf(Vec3f(0.0f, 0.0f, -0.35f), Quatf::identity());
+        m.joint_xc[static_cast<size_t>(j0 + 3)] = Transformf::identity();
+        m.joint_d6_linear_count[static_cast<size_t>(j0 + 3)] = 1;
+        m.joint_dof_axis[static_cast<size_t>(d0 + 5)] = Vec3f::unit(2);
+        m.joint_dof_axis[static_cast<size_t>(d0 + 6)] = Vec3f::unit(0);
+        m.joint_dof_axis[static_cast<size_t>(d0 + 7)] = Vec3f::unit(1);
+        m.passive_stiffness[static_cast<size_t>(d0 + 5)] = 25.0f;
+        m.passive_stiffness[static_cast<size_t>(d0 + 6)] = 5.0f;
+        m.passive_stiffness[static_cast<size_t>(d0 + 7)] = 5.0f;
+        m.passive_damping[static_cast<size_t>(d0 + 5)] = 1.0f;
+        m.passive_damping[static_cast<size_t>(d0 + 6)] = 0.3f;
+        m.passive_damping[static_cast<size_t>(d0 + 7)] = 0.3f;
+
+        // Bodies for this robot
+        const float bmasses[4] = {1.8f, 1.2f, 1.4f, 1.6f};
+        const Vec3f bcoms[4] = {
+            Vec3f(0.05f, 0.0f, -0.15f),
+            Vec3f(0.0f, 0.02f, -0.15f),
+            Vec3f(0.0f, 0.0f, -0.18f),
+            Vec3f(0.0f, 0.0f, -0.12f),
+        };
+        const Vec3f binertia[4] = {
+            Vec3f(0.14f, 0.16f, 0.12f),
+            Vec3f(0.10f, 0.12f, 0.09f),
+            Vec3f(0.11f, 0.13f, 0.10f),
+            Vec3f(0.12f, 0.12f, 0.12f),
+        };
+        for (int k = 0; k < 4; ++k) {
+            const size_t bi = static_cast<size_t>(j0 + k);
+            m.body_world[bi] = w;
+            m.body_mass[bi] = bmasses[k];
+            m.body_com[bi] = bcoms[k];
+            m.body_inertia[bi] = binertia[k];
+            m.body_shape[bi] = (k >= 2)
+                ? ShapeDesc{ShapeType::Sphere, Vec3f(0.18f, 0.0f, 0.0f)}
+                : ShapeDesc{ShapeType::None, Vec3f::zero()};
+        }
+    }
+
+    // World 2 (art 2): 3-link 6-DOF extensible cable (joints 8, 9, 10; bodies 8, 9, 10)
+    for (int32_t k = 0; k < 3; ++k) {
+        const size_t j = static_cast<size_t>(8 + k);
+        const size_t d = static_cast<size_t>(16 + k * 6);
+        m.joint_type[j] = static_cast<int32_t>(JointType::Cable);
+        m.joint_parent[j] = (k == 0) ? -1 : (8 + k - 1);
+        m.joint_child[j] = 8 + k;
+        m.joint_ancestor[j] = (k == 0) ? -1 : (8 + k - 1);
+        m.joint_art[j] = 2;
+        m.joint_xp[j] = (k == 0)
+            ? Transformf(Vec3f(0.0f, 0.0f, 2.0f), Quatf::identity())
+            : Transformf(Vec3f(0.0f, 0.0f, -0.3f), Quatf::identity());
+        m.joint_xc[j] = Transformf(Vec3f(0.0f, 0.0f, 0.15f), Quatf::identity());
+        m.joint_rest_q[j] = Quatf::identity();
+        m.joint_dahl_eps_max[j] = 0.0f;
+        m.joint_dahl_tau[j] = 0.0f;
+
+        for (int a = 0; a < 3; ++a) {
+            m.joint_dof_axis[d + static_cast<size_t>(a)] = Vec3f::unit(a);
+            m.joint_dof_axis[d + 3 + static_cast<size_t>(a)] = Vec3f::unit(a);
+            m.passive_stiffness[d + static_cast<size_t>(a)] = 400.0f;
+            m.passive_damping[d + static_cast<size_t>(a)] = 8.0f;
+            m.passive_stiffness[d + 3 + static_cast<size_t>(a)] = 25.0f;
+            m.passive_damping[d + 3 + static_cast<size_t>(a)] = 1.0f;
+            m.armature[d + static_cast<size_t>(a)] = 0.005f;
+            m.armature[d + 3 + static_cast<size_t>(a)] = 0.005f;
+        }
+        m.body_world[j] = 2;
+        m.body_mass[j] = 0.5f;
+        m.body_com[j] = Vec3f::zero();
+        m.body_inertia[j] = Vec3f(0.02f, 0.02f, 0.02f);
+        m.body_shape[j] = ShapeDesc{ShapeType::Sphere, Vec3f(0.1f, 0.0f, 0.0f)};
+    }
+
+    // Initial coordinates & velocities (distinct between worlds 0 and 1!)
+    m.initial_q.assign(39, 0.0f);
+    m.initial_qd.assign(34, 0.0f);
+    m.initial_target_pos.assign(34, 0.0f);
+    m.initial_target_vel.assign(34, 0.0f);
+
+    // World 0 robot initial pose (Ball quat at [2..5])
+    const Quatf q_ball0 = Quatf::from_axis_angle(normalized(Vec3f(1.0f, 0.5f, 0.2f)), 0.35f);
+    m.initial_q[0] = 0.25f;
+    m.initial_q[1] = 0.05f;
+    m.initial_q[2] = q_ball0.x; m.initial_q[3] = q_ball0.y; m.initial_q[4] = q_ball0.z; m.initial_q[5] = q_ball0.w;
+    m.initial_q[6] = -0.04f; m.initial_q[7] = 0.15f; m.initial_q[8] = -0.1f;
+    m.initial_qd[0] = -0.6f; m.initial_qd[1] = 0.2f; m.initial_qd[3] = 0.4f;
+    m.initial_target_pos[0] = -0.15f;
+
+    // World 1 robot initial pose (different trajectory, same morphology!)
+    const Quatf q_ball1 = Quatf::from_axis_angle(normalized(Vec3f(-0.3f, 1.0f, 0.4f)), -0.4f);
+    m.initial_q[9 + 0] = -0.35f;
+    m.initial_q[9 + 1] = -0.06f;
+    m.initial_q[9 + 2] = q_ball1.x; m.initial_q[9 + 3] = q_ball1.y; m.initial_q[9 + 4] = q_ball1.z; m.initial_q[9 + 5] = q_ball1.w;
+    m.initial_q[9 + 6] = -0.08f; m.initial_q[9 + 7] = -0.2f; m.initial_q[9 + 8] = 0.22f;
+    m.initial_qd[8 + 0] = 0.8f; m.initial_qd[8 + 2] = -0.5f; m.initial_qd[8 + 6] = 0.3f;
+    m.initial_target_pos[8 + 0] = 0.25f;
+
+    // World 2 cable initial poses (each segment has unit quat at offset +3..+6)
+    const Quatf q_cab = Quatf::from_axis_angle(Vec3f::unit(1), 0.15f);
+    for (int k = 0; k < 3; ++k) {
+        const size_t qs = static_cast<size_t>(18 + k * 7);
+        m.initial_q[qs + 0] = 0.02f * static_cast<float>(k + 1);
+        m.initial_q[qs + 1] = 0.0f;
+        m.initial_q[qs + 2] = 0.0f;
+        m.initial_q[qs + 3] = q_cab.x;
+        m.initial_q[qs + 4] = q_cab.y;
+        m.initial_q[qs + 5] = q_cab.z;
+        m.initial_q[qs + 6] = q_cab.w;
+    }
+
+    return m;
+}
+
+/// Small 3-DOF planar revolute chain (max_art_dofs == 3 <= 6) for scene-size specialization tests.
+ModelData build_small_3dof_chain() {
+    ModelData m;
+    m.world_count = 1;
+    m.articulation_count = 1;
+    m.body_count = 3;
+    m.joint_count = 3;
+    m.coord_count = 3;
+    m.dof_count = 3;
+    m.ground_enabled = false;
+
+    m.world_art_start = {0, 1};
+    m.world_body_start = {0, 3};
+    m.world_joint_start = {0, 3};
+    m.world_coord_start = {0, 3};
+    m.world_dof_start = {0, 3};
+    m.art_joint_start = {0, 3};
+    m.art_dof_start = {0, 3};
+    m.art_world = {0};
+    m.art_dof_count = {3};
+    m.art_root_is_free = {0};
+    m.joint_q_start = {0, 1, 2, 3};
+    m.joint_qd_start = {0, 1, 2, 3};
+
+    m.joint_type = {
+        static_cast<int32_t>(JointType::Revolute),
+        static_cast<int32_t>(JointType::Revolute),
+        static_cast<int32_t>(JointType::Revolute),
+    };
+    m.joint_parent = {-1, 0, 1};
+    m.joint_child = {0, 1, 2};
+    m.joint_ancestor = {-1, 0, 1};
+    m.joint_art = {0, 0, 0};
+    m.joint_xp = {
+        Transformf(Vec3f(0.0f, 0.0f, 3.0f), Quatf::identity()),
+        Transformf(Vec3f(0.0f, 0.0f, -0.8f), Quatf::identity()),
+        Transformf(Vec3f(0.0f, 0.0f, -0.7f), Quatf::identity()),
+    };
+    m.joint_xc.assign(3, Transformf::identity());
+    m.joint_axis.assign(3, Vec3f::unit(1));
+    m.joint_dof_axis.assign(3, Vec3f::unit(1));
+    m.armature = {0.03f, 0.02f, 0.01f};
+    m.body_mass = {1.5f, 1.2f, 0.9f};
+    m.body_inertia = {Vec3f(0.08f, 0.09f, 0.08f), Vec3f(0.06f, 0.07f, 0.06f), Vec3f(0.04f, 0.05f, 0.04f)};
+    m.body_com = {Vec3f(0.0f, 0.0f, -0.4f), Vec3f(0.0f, 0.0f, -0.35f), Vec3f(0.0f, 0.0f, -0.3f)};
+    m.body_shape.assign(3, ShapeDesc{ShapeType::Sphere, Vec3f(0.1f, 0.0f, 0.0f)});
+    m.body_world = {0, 0, 0};
+    m.initial_q = {0.4f, -0.3f, 0.25f};
+    m.initial_qd = {0.1f, -0.2f, 0.3f};
+    m.initial_target_pos = {0.0f, 0.0f, 0.0f};
+    m.initial_target_vel = {0.0f, 0.0f, 0.0f};
+    return m;
+}
+
+// ── JIT Wrapper for Dynamically Loaded C++20 Kernel ────────────────────────
+
+using JitDynamicsFn = void (*)(
+    const float* in_q,
+    const float* in_qd,
+    const float* in_target_pos,
+    const float* in_target_vel,
+    const float* in_applied_tau,
+    const float* in_gravity,
+    const float* in_dt,
+    float* out_body_pos,
+    float* out_body_rot,
+    float* out_body_com,
+    float* out_H,
+    float* out_L,
+    float* out_tau,
+    float* out_v_hat
+);
+
+struct JitArtContext {
+    JitDynamicsFn fn = nullptr;
+    int calls_per_art[3] = {0, 0, 0};
+};
+
+void jit_fused_prepare_adapter(
+    const ModelData& m, const Options& /*opt*/, const StateView& s, float dt,
+    int32_t art, Workspace& ws, void* ctx
+) {
+    auto* jctx = static_cast<JitArtContext*>(ctx);
+    if (art >= 0 && art < 3) jctx->calls_per_art[art] += 1;
+
+    const int32_t j_start = m.art_joint_start[static_cast<size_t>(art)];
+    const int32_t j_end = m.art_joint_start[static_cast<size_t>(art + 1)];
+    const int32_t nb = j_end - j_start;
+    const int32_t q_start = m.joint_q_start[static_cast<size_t>(j_start)];
+    const int32_t dof_start = m.art_dof_start[static_cast<size_t>(art)];
+    const int32_t nd = m.art_dof_count[static_cast<size_t>(art)];
+
+    const Vec3f g = ws.gravity_for_art(art);
+    float grav[3] = {g.x, g.y, g.z};
+    float dt_in[1] = {dt};
+    std::vector<float> body_pos(static_cast<size_t>(3 * nb), 0.0f);
+    std::vector<float> body_rot(static_cast<size_t>(4 * nb), 0.0f);
+    std::vector<float> body_com(static_cast<size_t>(3 * nb), 0.0f);
+
+    jctx->fn(
+        s.q + q_start,
+        ws.qd_work.data() + dof_start,
+        s.target_pos + dof_start,
+        s.target_vel + dof_start,
+        s.applied_tau + dof_start,
+        grav,
+        dt_in,
+        body_pos.data(),
+        body_rot.data(),
+        body_com.data(),
+        ws.H_ptr(art),
+        ws.L_ptr(art),
+        ws.tau.data() + dof_start,
+        ws.v_hat.data() + dof_start);
+
+    for (int32_t lj = 0; lj < nb; ++lj) {
+        const int32_t child = m.joint_child[static_cast<size_t>(j_start + lj)];
+        ws.body_q[static_cast<size_t>(child)] = Transformf(
+            Vec3f(body_pos[static_cast<size_t>(3 * lj + 0)],
+                  body_pos[static_cast<size_t>(3 * lj + 1)],
+                  body_pos[static_cast<size_t>(3 * lj + 2)]),
+            Quatf(body_rot[static_cast<size_t>(4 * lj + 0)],
+                  body_rot[static_cast<size_t>(4 * lj + 1)],
+                  body_rot[static_cast<size_t>(4 * lj + 2)],
+                  body_rot[static_cast<size_t>(4 * lj + 3)]));
+        ws.body_com_world[static_cast<size_t>(child)] = Vec3f(
+            body_com[static_cast<size_t>(3 * lj + 0)],
+            body_com[static_cast<size_t>(3 * lj + 1)],
+            body_com[static_cast<size_t>(3 * lj + 2)]);
+    }
+    const int32_t root_child = m.joint_child[static_cast<size_t>(j_start)];
+    ws.art_origin[static_cast<size_t>(art)] = ws.body_com_world[static_cast<size_t>(root_child)];
+
+    motion_sweep_art<float>(
+        m, art, s.q, ws.qd_work.data(),
+        ws.body_q.data(), ws.body_com_world.data(), ws.art_origin[static_cast<size_t>(art)],
+        ws.joint_s.data(), ws.body_v.data(), ws.body_a.data());
+
+    for (int32_t d = 0; d < nd; ++d) {
+        ws.v_out[static_cast<size_t>(dof_start + d)] = ws.v_hat[static_cast<size_t>(dof_start + d)];
+        ws.v_snap[static_cast<size_t>(dof_start + d)] = ws.v_hat[static_cast<size_t>(dof_start + d)];
+    }
+}
+
+// ── Test 1: End-to-End Auto-Compilation, Tape Eval, Live JIT, MSL/CUDA ────
+
+void test_end_to_end_auto_compilation_and_jit() {
+    std::printf("Running test_end_to_end_auto_compilation_and_jit...\n");
+    const float dt = 1.0f / 120.0f;
+
+    ModelData model = build_heterogeneous_3world_scene();
+    model.finalize_integrated();
+
+    // Verify worlds 0 & 1 have identical morphology hash and world 2 is distinct
+    CHECK(model.art_morphology_hash[0] == model.art_morphology_hash[1]);
+    CHECK(model.art_morphology_hash[2] != model.art_morphology_hash[0]);
+    CHECK(model.art_is_spatial_cable[2] == 1);
+    CHECK(!model.has_dahl_hysteresis);
+
+    Options opt;
+    opt.iterations = 20;
+    opt.observables = kObserveContactForce;
+
+    // 1. Constant folding & DCE verification on a traced tape
+    {
+        TraceTape dce_tape;
+        TraceTape::Scope scope(dce_tape);
+        const uint32_t in_x = dce_tape.add_input_slot("x", 2u);
+        const uint32_t out_y = dce_tape.add_output_slot("y", 1u);
+        const TraceScalar x0 = TraceScalar::input(in_x, 0u);
+        const TraceScalar x1 = TraceScalar::input(in_x, 1u);
+
+        // Constant folding & algebraic identity checks
+        const TraceScalar folded = TraceScalar(2.0) + TraceScalar(3.0);
+        CHECK(dce_tape.nodes()[folded.id].op == TraceOp::Const);
+        CHECK_NEAR(dce_tape.nodes()[folded.id].imm, 5.0, 1e-12);
+        const TraceScalar zero_mul = x0 * TraceScalar(0.0);
+        CHECK(zero_mul.id == dce_tape.zero_id());
+        const TraceScalar one_mul = x0 * TraceScalar(1.0);
+        CHECK(one_mul.id == x0.id);
+        const TraceScalar zero_add = x0 + TraceScalar(0.0);
+        CHECK(zero_add.id == x0.id);
+
+        // Build dead intermediate subgraph (never recorded to outputs)
+        TraceScalar dead = ops::sin(x1) * ops::cos(x1) + ops::exp(x0 * x1) - ops::sqrt(ops::abs(x1) + TraceScalar(1.0));
+        (void)dead;
+        const TraceScalar live_out = x0 * folded + TraceScalar(1.5);
+        dce_tape.record_output(out_y, 0u, live_out.id);
+
+        const size_t nodes_before_dce = dce_tape.nodes().size();
+        dce_tape.compact_dce();
+        const size_t nodes_after_dce = dce_tape.nodes().size();
+        CHECK(nodes_after_dce < nodes_before_dce);
+    }
+
+    // 2. Trace FK and full runtime-dt free-dynamics for the 4-link mixed robot (art 0)
+    BakedArticulationTape baked = bake_articulation(model, opt, 0);
+    CHECK(baked.morphology_hash == model.art_morphology_hash[0]);
+    CHECK(baked.art_dof_count == 8);
+    CHECK(baked.art_coord_count == 9);
+    CHECK(baked.art_joint_count == 4);
+    CHECK(!baked.fk_tape.nodes().empty());
+    CHECK(!baked.dynamics_tape.nodes().empty());
+
+    // Confirm DCE on a real dynamics trace strictly reduces node count when only H is kept
+    {
+        TraceTape partial;
+        TraceTape::Scope scope(partial);
+        const uint32_t s_q = partial.add_input_slot("q", 9u);
+        const uint32_t s_out = partial.add_output_slot("tip_pos", 3u);
+        std::vector<TraceScalar> q_sym(9);
+        for (int i = 0; i < 9; ++i) q_sym[static_cast<size_t>(i)] = TraceScalar::input(s_q, static_cast<uint32_t>(i));
+        std::vector<Transform<TraceScalar>> bq(4);
+        std::vector<Vec3<TraceScalar>> bc(4);
+        (void)forward_kinematics_art<TraceScalar>(model, 0, q_sym.data(), bq.data(), bc.data(), 0, 0);
+        // Only output link 3 position -> all body_com and link 0..2 unused intermediates are dead
+        partial.record_output(s_out, 0u, bq[3].pos.x.id);
+        partial.record_output(s_out, 1u, bq[3].pos.y.id);
+        partial.record_output(s_out, 2u, bq[3].pos.z.id);
+        const size_t before = partial.nodes().size();
+        partial.compact_dce();
+        const size_t after = partial.nodes().size();
+        CHECK(after < before);
+    }
+
+    // 3. Verify TraceTape::evaluate in BOTH float and double matches concrete RefSolver stages (< 1e-5)
+    {
+        RefSolver ref_solver(model, opt);
+        CHECK(ref_solver.is_valid());
+        OwnedState st(ref_solver.model());
+        st.applied_tau[0] = 1.5f;
+        st.applied_tau[1] = -0.8f;
+        st.applied_tau[5] = 0.7f;
+        StateView sv = st.view();
+        CHECK(ref_solver.prepare_step(sv, dt) == Status::Ok);
+
+        const float grav_f[3] = {model.gravity.x, model.gravity.y, model.gravity.z};
+        const float dt_f_in[1] = {dt};
+        const float* ins_f[7] = {
+            st.q.data(), st.qd.data(), st.target_pos.data(),
+            st.target_vel.data(), st.applied_tau.data(), grav_f, dt_f_in
+        };
+        std::vector<float> pos_f(12), rot_f(16), com_f(12), H_f(64), L_f(64), tau_f(8), vhat_f(8);
+        float* outs_f[7] = {pos_f.data(), rot_f.data(), com_f.data(), H_f.data(), L_f.data(), tau_f.data(), vhat_f.data()};
+        baked.dynamics_tape.evaluate(ins_f, outs_f);
+
+        // Also evaluate FK tape in float
+        const float* fk_in_f[1] = {st.q.data()};
+        std::vector<float> fk_pos_f(12), fk_rot_f(16), fk_com_f(12), fk_org_f(3);
+        float* fk_out_f[4] = {fk_pos_f.data(), fk_rot_f.data(), fk_com_f.data(), fk_org_f.data()};
+        baked.fk_tape.evaluate(fk_in_f, fk_out_f);
+
+        // Double evaluation
+        std::vector<double> q_d(9), qd_d(8), tp_d(8), tv_d(8), at_d(8);
+        for (size_t i = 0; i < 9; ++i) q_d[i] = static_cast<double>(st.q[i]);
+        for (size_t i = 0; i < 8; ++i) {
+            qd_d[i] = static_cast<double>(st.qd[i]);
+            tp_d[i] = static_cast<double>(st.target_pos[i]);
+            tv_d[i] = static_cast<double>(st.target_vel[i]);
+            at_d[i] = static_cast<double>(st.applied_tau[i]);
+        }
+        const double grav_d[3] = {
+            static_cast<double>(model.gravity.x),
+            static_cast<double>(model.gravity.y),
+            static_cast<double>(model.gravity.z)
+        };
+        const double dt_d_in[1] = {static_cast<double>(dt)};
+        const double* ins_d[7] = {q_d.data(), qd_d.data(), tp_d.data(), tv_d.data(), at_d.data(), grav_d, dt_d_in};
+        std::vector<double> pos_d(12), rot_d(16), com_d(12), H_d(64), L_d(64), tau_d(8), vhat_d(8);
+        double* outs_d[7] = {pos_d.data(), rot_d.data(), com_d.data(), H_d.data(), L_d.data(), tau_d.data(), vhat_d.data()};
+        baked.dynamics_tape.evaluate(ins_d, outs_d);
+
+        const Workspace& ws = ref_solver.workspace();
+        for (int b = 0; b < 4; ++b) {
+            const size_t bi = static_cast<size_t>(b);
+            CHECK_NEAR(pos_f[bi * 3 + 0], ws.body_q[bi].pos.x, 1e-5);
+            CHECK_NEAR(pos_f[bi * 3 + 1], ws.body_q[bi].pos.y, 1e-5);
+            CHECK_NEAR(pos_f[bi * 3 + 2], ws.body_q[bi].pos.z, 1e-5);
+            CHECK_NEAR(pos_d[bi * 3 + 0], ws.body_q[bi].pos.x, 1e-5);
+            CHECK_NEAR(pos_d[bi * 3 + 1], ws.body_q[bi].pos.y, 1e-5);
+            CHECK_NEAR(pos_d[bi * 3 + 2], ws.body_q[bi].pos.z, 1e-5);
+            CHECK_NEAR(fk_pos_f[bi * 3 + 2], ws.body_q[bi].pos.z, 1e-5);
+
+            CHECK_NEAR(com_f[bi * 3 + 0], ws.body_com_world[bi].x, 1e-5);
+            CHECK_NEAR(com_f[bi * 3 + 1], ws.body_com_world[bi].y, 1e-5);
+            CHECK_NEAR(com_f[bi * 3 + 2], ws.body_com_world[bi].z, 1e-5);
+            CHECK_NEAR(com_d[bi * 3 + 0], ws.body_com_world[bi].x, 1e-5);
+            CHECK_NEAR(com_d[bi * 3 + 1], ws.body_com_world[bi].y, 1e-5);
+            CHECK_NEAR(com_d[bi * 3 + 2], ws.body_com_world[bi].z, 1e-5);
+
+            const float qdot_f =
+                rot_f[bi * 4 + 0] * ws.body_q[bi].rot.x + rot_f[bi * 4 + 1] * ws.body_q[bi].rot.y +
+                rot_f[bi * 4 + 2] * ws.body_q[bi].rot.z + rot_f[bi * 4 + 3] * ws.body_q[bi].rot.w;
+            CHECK_NEAR(std::fabs(qdot_f), 1.0f, 1e-5);
+            const double qdot_d =
+                rot_d[bi * 4 + 0] * static_cast<double>(ws.body_q[bi].rot.x) +
+                rot_d[bi * 4 + 1] * static_cast<double>(ws.body_q[bi].rot.y) +
+                rot_d[bi * 4 + 2] * static_cast<double>(ws.body_q[bi].rot.z) +
+                rot_d[bi * 4 + 3] * static_cast<double>(ws.body_q[bi].rot.w);
+            CHECK_NEAR(std::fabs(qdot_d), 1.0, 1e-5);
+        }
+        CHECK_NEAR(fk_org_f[0], ws.art_origin[0].x, 1e-5);
+        CHECK_NEAR(fk_org_f[1], ws.art_origin[0].y, 1e-5);
+        CHECK_NEAR(fk_org_f[2], ws.art_origin[0].z, 1e-5);
+
+        const float* H_ref = ws.H_ptr(0);
+        const float* L_ref = ws.L_ptr(0);
+        for (size_t i = 0; i < 64; ++i) {
+            CHECK_NEAR(H_f[i], H_ref[i], 1e-5);
+            CHECK_NEAR(H_d[i], H_ref[i], 1e-5);
+            CHECK_NEAR(L_f[i], L_ref[i], 1e-5);
+            CHECK_NEAR(L_d[i], L_ref[i], 1e-5);
+        }
+        for (size_t i = 0; i < 8; ++i) {
+            CHECK_NEAR(tau_f[i], ws.tau[i], 1e-5);
+            CHECK_NEAR(tau_d[i], ws.tau[i], 1e-5);
+            CHECK_NEAR(vhat_f[i], ws.v_hat[i], 1e-5);
+            CHECK_NEAR(vhat_d[i], ws.v_hat[i], 1e-5);
+        }
+    }
+
+    // 4. Live JIT compile C++20 kernel, dlopen + dlsym, inject by morphology_hash, run 20 steps w/ StageVerifier
+    {
+        const std::string pid_suffix = std::to_string(static_cast<long long>(getpid()));
+        const std::string cpp_path = "/tmp/steel_ref_jit_kernel_" + pid_suffix + ".cpp";
+        const std::string dylib_path = "/tmp/steel_ref_jit_kernel_" + pid_suffix + ".dylib";
+
+        CodegenOptions cg_cpp;
+        cg_cpp.function_name = "jit_mixed_robot_prepare";
+        cg_cpp.target = CodegenTarget::Cpp20;
+        cg_cpp.single_precision = true;
+        cg_cpp.emit_extern_c = true;
+        cg_cpp.include_header = true;
+
+        const std::string cpp_src = emit_kernel(baked.dynamics_tape, cg_cpp);
+        CHECK(!cpp_src.empty());
+        CHECK(cpp_src.find("extern \"C\" void jit_mixed_robot_prepare(") != std::string::npos);
+        CHECK(cpp_src.find("in_dt") != std::string::npos);
+
+        {
+            std::ofstream ofs(cpp_path, std::ios::binary | std::ios::trunc);
+            CHECK(ofs.good());
+            ofs << cpp_src;
+        }
+
+        const std::string cmd =
+            "DEVELOPER_DIR=/Library/Developer/CommandLineTools clang++ -std=c++20 "
+            "-isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk "
+            "-O2 -shared -fPIC -Wall -Wextra -Wpedantic " +
+            cpp_path + " -o " + dylib_path;
+        const int rc = std::system(cmd.c_str());
+        CHECK(rc == 0);
+
+        void* dl = dlopen(dylib_path.c_str(), RTLD_NOW);
+        CHECK(dl != nullptr);
+        if (dl != nullptr) {
+            void* sym = dlsym(dl, "jit_mixed_robot_prepare");
+            CHECK(sym != nullptr);
+
+            JitArtContext jctx;
+            std::memcpy(&jctx.fn, &sym, sizeof(jctx.fn));
+            CHECK(jctx.fn != nullptr);
+
+            ArticulationKernelSet jit_ks;
+            jit_ks.fused_prepare = &jit_fused_prepare_adapter;
+            jit_ks.user_ctx = &jctx;
+
+            std::vector<VerificationReport> reports;
+            SpecializationRegistry reg;
+            reg.register_morphology(baked.morphology_hash, jit_ks);
+            reg.verifier.enabled = true;
+            reg.verifier.abs_tol = 1e-5;
+            reg.verifier.rel_tol = 1e-4;
+            reg.verifier.abort_on_failure = false;
+            reg.verifier.reports = &reports;
+
+            RefSolver jit_solver(model, opt, Capacity{}, ContactStorageMode::Compatible, ContactResponse::Immediate, &reg);
+            RefSolver ref_solver(model, opt, Capacity{}, ContactStorageMode::Compatible, ContactResponse::Immediate, nullptr);
+            CHECK(jit_solver.is_valid() && ref_solver.is_valid());
+
+            OwnedState st_jit(jit_solver.model());
+            OwnedState st_ref(ref_solver.model());
+            StateView sv_jit = st_jit.view();
+            StateView sv_ref = st_ref.view();
+
+            int steps_with_contacts = 0;
+            for (int step = 0; step < 20; ++step) {
+                CHECK(jit_solver.step(sv_jit, dt) == Status::Ok);
+                CHECK(ref_solver.step(sv_ref, dt) == Status::Ok);
+                if (!jit_solver.contact_forces().empty()) {
+                    ++steps_with_contacts;
+                }
+            }
+            CHECK(steps_with_contacts > 0);
+
+            // Both world 0 (art 0) and world 1 (art 1) executed JIT kernel; world 2 cable (art 2) used reference!
+            CHECK(jctx.calls_per_art[0] == 20);
+            CHECK(jctx.calls_per_art[1] == 20);
+            CHECK(jctx.calls_per_art[2] == 0);
+
+            // StageVerifier reported 20 * 2 = 40 reports with ZERO failures!
+            CHECK(reports.size() == 40u);
+            size_t failures = 0;
+            for (const auto& r : reports) {
+                if (!r.passed) ++failures;
+            }
+            CHECK(failures == 0u);
+
+            // Final q and qd across ALL 3 worlds match unspecialized RefSolver to < 1e-5!
+            for (size_t i = 0; i < st_ref.q.size(); ++i) {
+                CHECK_NEAR(st_jit.q[i], st_ref.q[i], 1e-5);
+            }
+            for (size_t i = 0; i < st_ref.qd.size(); ++i) {
+                CHECK_NEAR(st_jit.qd[i], st_ref.qd[i], 1e-5);
+            }
+
+            dlclose(dl);
+        }
+
+        std::remove(cpp_path.c_str());
+        std::remove(dylib_path.c_str());
+    }
+
+    // 5. Verify MetalSL and CUDA codegen emit well-formed kernels with expected qualifiers
+    {
+        CodegenOptions cg_msl;
+        cg_msl.function_name = "robot_prepare_msl";
+        cg_msl.target = CodegenTarget::MetalSL;
+        cg_msl.single_precision = true;
+        const std::string msl = emit_kernel(baked.dynamics_tape, cg_msl);
+        CHECK(msl.size() > 200u);
+        CHECK(msl.find("#include <metal_stdlib>") != std::string::npos);
+        CHECK(msl.find("using namespace metal;") != std::string::npos);
+        CHECK(msl.find("device float*") != std::string::npos);
+        CHECK(msl.find("robot_prepare_msl(") != std::string::npos);
+        CHECK(std::count(msl.begin(), msl.end(), '{') == std::count(msl.begin(), msl.end(), '}'));
+
+        CodegenOptions cg_cuda;
+        cg_cuda.function_name = "robot_prepare_cuda";
+        cg_cuda.target = CodegenTarget::Cuda;
+        cg_cuda.single_precision = true;
+        const std::string cuda = emit_kernel(baked.dynamics_tape, cg_cuda);
+        CHECK(cuda.size() > 200u);
+        CHECK(cuda.find("__device__") != std::string::npos);
+        CHECK(cuda.find("robot_prepare_cuda(") != std::string::npos);
+        CHECK(cuda.find("__restrict__") != std::string::npos);
+        CHECK(std::count(cuda.begin(), cuda.end(), '{') == std::count(cuda.begin(), cuda.end(), '}'));
+    }
+}
+
+// ── Test 2: Agentic Compilation, Scene-Size Rules, Verifier Failure Catch ──
+
+struct CustomFkCtx {
+    int calls = 0;
+    float perturb_b1_z = 0.0f;
+};
+
+Status custom_small_scene_fk_hook(StepContext& ctx, void* user_ctx) {
+    auto* c = static_cast<CustomFkCtx*>(user_ctx);
+    c->calls += 1;
+    for (int32_t art = 0; art < ctx.model.articulation_count; ++art) {
+        if (ctx.ws.art_active[static_cast<size_t>(art)] == 0) continue;
+        ctx.ws.art_origin[static_cast<size_t>(art)] = forward_kinematics_art<float>(
+            ctx.model, art, ctx.state.q, ctx.ws.body_q.data(), ctx.ws.body_com_world.data());
+    }
+    if (c->perturb_b1_z != 0.0f && ctx.ws.body_q.size() > 1u) {
+        ctx.ws.body_q[1].pos.z += c->perturb_b1_z;
+    }
+    return Status::Ok;
+}
+
+struct CustomMassCtx {
+    int calls = 0;
+    float perturb_h11 = 0.0f;
+};
+
+void custom_art_mass_matrix_fn(const ModelData& m, int32_t art, Workspace& ws, void* user_ctx) {
+    auto* c = static_cast<CustomMassCtx*>(user_ctx);
+    c->calls += 1;
+    mass_matrix_art<float>(
+        m, art, ws.joint_s.data(), ws.body_is.data(), ws.drive_k.data(),
+        ws.body_ic.data(), ws.H_ptr(art),
+        ws.cable_material_blocks.empty() ? nullptr : ws.cable_material_blocks.data());
+    if (c->perturb_h11 != 0.0f && m.art_dof_count[static_cast<size_t>(art)] >= 2) {
+        const int32_t n = m.art_dof_count[static_cast<size_t>(art)];
+        ws.H_ptr(art)[1 * n + 1] += c->perturb_h11;
+    }
+}
+
+void test_agentic_scene_specialization_and_verifier() {
+    std::printf("Running test_agentic_scene_specialization_and_verifier...\n");
+    const float dt = 1.0f / 120.0f;
+
+    ModelData small_model = build_small_3dof_chain();
+    Options opt;
+    opt.iterations = 16;
+
+    CustomFkCtx fk_ctx;
+    CustomMassCtx mass_ctx;
+    std::vector<VerificationReport> reports;
+    std::vector<StageCheckpoint> checkpoints;
+
+    SpecializationRegistry reg;
+    SceneSpecializationRule small_rule;
+    small_rule.name = "small_scene_fast_fk";
+    small_rule.matcher = [](const SceneDescriptor& desc) {
+        return desc.max_art_dofs <= 6;
+    };
+    small_rule.ops.set(StageId::ForwardKinematics, &custom_small_scene_fk_hook, &fk_ctx);
+    reg.register_scene_rule(std::move(small_rule));
+
+    ArticulationKernelSet custom_ks;
+    custom_ks.mass_matrix = &custom_art_mass_matrix_fn;
+    custom_ks.user_ctx = &mass_ctx;
+    reg.register_articulation(0, custom_ks);
+
+    reg.verifier.enabled = true;
+    reg.verifier.abs_tol = 1e-5;
+    reg.verifier.rel_tol = 1e-4;
+    reg.verifier.abort_on_failure = false;
+    reg.verifier.reports = &reports;
+    reg.checkpoint_sink = &checkpoints;
+
+    // 1. Accurate custom kernels pass StageVerifier & StageCheckpoint captures all stages!
+    {
+        RefSolver solver(small_model, opt, Capacity{}, ContactStorageMode::Compatible, ContactResponse::Immediate, &reg);
+        CHECK(solver.is_valid());
+        CHECK(solver.scene_descriptor().max_art_dofs == 3);
+
+        OwnedState st(solver.model());
+        StateView sv = st.view();
+        CHECK(solver.step(sv, dt) == Status::Ok);
+
+        CHECK(fk_ctx.calls == 1);
+        CHECK(mass_ctx.calls == 1);
+        CHECK(reports.size() == 2u);
+        for (const auto& r : reports) {
+            CHECK(r.passed);
+        }
+
+        // Verify StageCheckpoint captured every stage across the substep!
+        CHECK(checkpoints.size() == static_cast<size_t>(StageId::Count));
+        for (size_t s = 0; s < static_cast<size_t>(StageId::Count); ++s) {
+            CHECK(checkpoints[s].stage == static_cast<StageId>(s));
+            CHECK(checkpoints[s].body_q.size() == 3u);
+            CHECK(checkpoints[s].H.size() == 9u);
+            CHECK(checkpoints[s].L.size() == 9u);
+            CHECK(checkpoints[s].q.size() == 3u);
+            CHECK(checkpoints[s].qd.size() == 3u);
+        }
+        // Final checkpoint matches post-step state
+        const StageCheckpoint& last_cp = checkpoints.back();
+        for (size_t i = 0; i < 3; ++i) {
+            CHECK_NEAR(last_cp.q[i], st.q[i], 1e-6);
+            CHECK_NEAR(last_cp.qd[i], st.qd[i], 1e-6);
+            CHECK_NEAR(last_cp.v_out[i], solver.workspace().v_out[i], 1e-6);
+        }
+    }
+
+    // 2. Inject a deliberate 1e-2 perturbation in BOTH the custom FK hook AND custom mass_matrix kernel!
+    //    Verify StageVerifier actively catches both with accurate worst_index and max_abs_err!
+    {
+        reports.clear();
+        checkpoints.clear();
+        fk_ctx.calls = 0;
+        fk_ctx.perturb_b1_z = 1.0e-2f;
+        mass_ctx.calls = 0;
+        mass_ctx.perturb_h11 = 1.0e-2f;
+
+        RefSolver solver(small_model, opt, Capacity{}, ContactStorageMode::Compatible, ContactResponse::Immediate, &reg);
+        OwnedState st(solver.model());
+        StateView sv = st.view();
+        CHECK(solver.step(sv, dt) == Status::Ok);
+
+        CHECK(reports.size() == 2u);
+        const VerificationReport* fk_rep = nullptr;
+        const VerificationReport* mass_rep = nullptr;
+        for (const auto& r : reports) {
+            if (r.stage == StageId::ForwardKinematics) fk_rep = &r;
+            if (r.stage == StageId::MassMatrix) mass_rep = &r;
+        }
+        CHECK(fk_rep != nullptr && !fk_rep->passed);
+        if (fk_rep != nullptr) {
+            CHECK(!fk_rep->diffs.empty());
+            const BufferDiff& bq_diff = fk_rep->diffs[0];
+            CHECK(bq_diff.buffer_name == "body_q");
+            CHECK(!bq_diff.passed);
+            // body_q packs 7 floats per body (pos.x, pos.y, pos.z, rot.x, rot.y, rot.z, rot.w) -> body 1 pos.z is index 9
+            CHECK(bq_diff.worst_index == 9);
+            CHECK_NEAR(bq_diff.max_abs_err, 1.0e-2, 1e-5);
+        }
+
+        CHECK(mass_rep != nullptr && !mass_rep->passed);
+        if (mass_rep != nullptr) {
+            CHECK(!mass_rep->diffs.empty());
+            const BufferDiff& h_diff = mass_rep->diffs[0];
+            CHECK(h_diff.buffer_name == "H");
+            CHECK(!h_diff.passed);
+            // 3x3 H entry (1,1) is flat index 4
+            CHECK(h_diff.worst_index == 4);
+            CHECK_NEAR(h_diff.max_abs_err, 1.0e-2, 1e-5);
+        }
+
+        // Verify abort_on_failure=true returns Status::InternalError immediately on mismatch
+        reg.verifier.abort_on_failure = true;
+        CHECK(solver.step(sv, dt) == Status::InternalError);
+        reg.verifier.abort_on_failure = false;
+    }
+
+    // 3. Verify the small-scene rule does NOT match a large scene (max_art_dofs > 6)
+    {
+        ModelData large_model = build_heterogeneous_3world_scene();
+        fk_ctx.calls = 0;
+        fk_ctx.perturb_b1_z = 0.0f;
+        SpecializationRegistry rule_only;
+        SceneSpecializationRule small_only;
+        small_only.name = "small_only";
+        small_only.matcher = [](const SceneDescriptor& desc) { return desc.max_art_dofs <= 6; };
+        small_only.ops.set(StageId::ForwardKinematics, &custom_small_scene_fk_hook, &fk_ctx);
+        rule_only.register_scene_rule(std::move(small_only));
+
+        RefSolver large_solver(large_model, opt, Capacity{}, ContactStorageMode::Compatible, ContactResponse::Immediate, &rule_only);
+        CHECK(large_solver.scene_descriptor().max_art_dofs > 6);
+        OwnedState lst(large_solver.model());
+        StateView lsv = lst.view();
+        CHECK(large_solver.step(lsv, dt) == Status::Ok);
+        CHECK(fk_ctx.calls == 0);
+    }
+}
+
+// ── Test 3: P1 #1 Regression — Runtime-dt Symbolic Baking ──────────────────
+
+ModelData build_single_free_box_model(bool ground_enabled, float init_z) {
+    ModelData m;
+    m.world_count = 1;
+    m.articulation_count = 1;
+    m.body_count = 1;
+    m.joint_count = 1;
+    m.coord_count = 7;
+    m.dof_count = 6;
+    m.ground_enabled = ground_enabled;
+    m.ground_friction = 0.8f;
+    m.ground_restitution = 0.0f;
+    m.gravity = Vec3f(0.0f, 0.0f, -9.81f);
+
+    m.world_art_start = {0, 1};
+    m.world_body_start = {0, 1};
+    m.world_joint_start = {0, 1};
+    m.world_coord_start = {0, 7};
+    m.world_dof_start = {0, 6};
+
+    m.art_joint_start = {0, 1};
+    m.art_dof_start = {0, 6};
+    m.art_world = {0};
+    m.art_dof_count = {6};
+    m.art_root_is_free = {1};
+
+    m.joint_q_start = {0, 7};
+    m.joint_qd_start = {0, 6};
+    m.joint_type = {static_cast<int32_t>(JointType::Free)};
+    m.joint_parent = {-1};
+    m.joint_child = {0};
+    m.joint_ancestor = {-1};
+    m.joint_art = {0};
+    m.joint_xp = {Transformf::identity()};
+    m.joint_xc = {Transformf::identity()};
+    m.joint_axis = {Vec3f::unit(0)};
+
+    m.body_mass = {2.0f};
+    m.body_inertia = {Vec3f(0.15f, 0.15f, 0.15f)};
+    m.body_com = {Vec3f::zero()};
+    m.body_shape = {ShapeDesc{ShapeType::Box, Vec3f(0.25f, 0.25f, 0.25f)}};
+    m.body_friction = {0.8f};
+    m.body_restitution = {0.0f};
+    m.body_world = {0};
+
+    m.initial_q = {0.0f, 0.0f, init_z, 0.0f, 0.0f, 0.0f, 1.0f};
+    m.initial_qd.assign(6, 0.0f);
+    m.initial_target_pos.assign(6, 0.0f);
+    m.initial_target_vel.assign(6, 0.0f);
+    m.finalize_integrated();
+    return m;
+}
+
+void test_p1_1_baked_articulation_runtime_dt() {
+    std::printf("Running test_p1_1_baked_articulation_runtime_dt...\n");
+    ModelData model = build_single_free_box_model(/*ground_enabled=*/false, /*init_z=*/2.0f);
+
+    Options opt;
+    opt.angular_damping = 0.0f;
+
+    // Exercise all 3 baking/registration combinations:
+    //  0: runtime-dt overload + by_articulation_index
+    //  1: runtime-dt overload + by_morphology_hash
+    //  2: legacy bake_articulation(..., 0.01f) overload + by_morphology_hash (dt_hint must NOT be baked!)
+    for (int mode = 0; mode < 3; ++mode) {
+        BakedArticulationTape baked = (mode == 2)
+            ? bake_articulation(model, opt, 0, 0.01f)
+            : bake_articulation(model, opt, 0);
+
+        std::vector<VerificationReport> reports;
+        SpecializationRegistry reg;
+        const ArticulationKernelSet ks = make_tape_backed_kernels(&baked);
+        if (mode == 0) {
+            reg.register_articulation(0, ks);
+        } else {
+            reg.register_morphology(baked.morphology_hash, ks);
+        }
+        reg.verifier.enabled = true;
+        reg.verifier.abs_tol = 1e-5;
+        reg.verifier.rel_tol = 1e-4;
+        reg.verifier.abort_on_failure = true;
+        reg.verifier.reports = &reports;
+
+        RefSolver solver(model, opt, Capacity{},
+                         ContactStorageMode::Compatible,
+                         ContactResponse::Immediate, &reg);
+        CHECK(solver.is_valid());
+
+        // Step 1 from rest at dt = 0.01f -> qd[2] == -0.0981
+        {
+            OwnedState st(solver.model());
+            StateView sv = st.view();
+            CHECK(solver.step(sv, 0.01f) == Status::Ok);
+            CHECK_NEAR(st.qd[2], -0.0981f, 1e-5);
+        }
+
+        // Step 2 from rest at dt = 0.02f using the SAME baked tape -> qd[2] == -0.1962
+        {
+            OwnedState st(solver.model());
+            StateView sv = st.view();
+            CHECK(solver.step(sv, 0.02f) == Status::Ok);
+            CHECK_NEAR(st.qd[2], -0.1962f, 1e-5);
+        }
+
+        // Continuous multi-dt step (0.01f followed by 0.02f) -> qd[2] == -0.2943
+        {
+            OwnedState st(solver.model());
+            StateView sv = st.view();
+            CHECK(solver.step(sv, 0.01f) == Status::Ok);
+            CHECK(solver.step(sv, 0.02f) == Status::Ok);
+            CHECK_NEAR(st.qd[2], -0.2943f, 2e-5);
+        }
+
+        CHECK(reports.size() == 4u);
+        size_t failures = 0;
+        for (const auto& r : reports) {
+            if (!r.passed) ++failures;
+        }
+        CHECK(failures == 0u);
+    }
+}
+
+// ── Test 4: P1 #2 Regression — Full StageVerifier Coverage of Stages 7..13 ─
+
+Status noop_stage_hook(StepContext& /*ctx*/, void* /*user_ctx*/) {
+    return Status::Ok;
+}
+
+void test_p1_2_all_downstream_stages_verified_against_noop() {
+    std::printf("Running test_p1_2_all_downstream_stages_verified_against_noop...\n");
+    const float dt = 1.0f / 120.0f;
+    // Box resting on ground with slight penetration (half.z = 0.25, init_z = 0.245 -> phi = -0.005)
+    // so CollideAndReduce, BuildRows, ComputeResponses, ComputeRhs (non-zero Baumgarte bias),
+    // and SleepAndObservables (contact forces) all produce strictly non-zero outputs.
+    ModelData model = build_single_free_box_model(/*ground_enabled=*/true, /*init_z=*/0.245f);
+
+    Options opt;
+    opt.iterations = 20;
+    opt.observables = kObserveContactForce;
+
+    const StageId stages_to_check[5] = {
+        StageId::CollideAndReduce,
+        StageId::BuildRows,
+        StageId::ComputeResponses,
+        StageId::ComputeRhs,
+        StageId::SleepAndObservables,
+    };
+
+    for (StageId stage : stages_to_check) {
+        // 1. Non-aborting verification: report.passed == false and !report.diffs.empty()
+        {
+            std::vector<VerificationReport> reports;
+            SpecializationRegistry reg;
+            reg.register_stage(stage, &noop_stage_hook, nullptr);
+            reg.verifier.enabled = true;
+            reg.verifier.abs_tol = 1e-5;
+            reg.verifier.rel_tol = 1e-4;
+            reg.verifier.abort_on_failure = false;
+            reg.verifier.reports = &reports;
+
+            RefSolver solver(model, opt, Capacity{},
+                             ContactStorageMode::Compatible,
+                             ContactResponse::Immediate, &reg);
+            CHECK(solver.is_valid());
+            OwnedState st(solver.model());
+            StateView sv = st.view();
+            CHECK(solver.step(sv, dt) == Status::Ok);
+            CHECK(reports.size() == 1u);
+            if (!reports.empty()) {
+                CHECK(reports[0].stage == stage);
+                CHECK(!reports[0].passed);
+                CHECK(!reports[0].diffs.empty());
+            }
+        }
+
+        // 2. Aborting verification: step() returns Status::InternalError immediately!
+        {
+            std::vector<VerificationReport> reports;
+            SpecializationRegistry reg;
+            reg.register_stage(stage, &noop_stage_hook, nullptr);
+            reg.verifier.enabled = true;
+            reg.verifier.abs_tol = 1e-5;
+            reg.verifier.rel_tol = 1e-4;
+            reg.verifier.abort_on_failure = true;
+            reg.verifier.reports = &reports;
+
+            RefSolver solver(model, opt, Capacity{},
+                             ContactStorageMode::Compatible,
+                             ContactResponse::Immediate, &reg);
+            CHECK(solver.is_valid());
+            OwnedState st(solver.model());
+            StateView sv = st.view();
+            CHECK(solver.step(sv, dt) == Status::InternalError);
+            CHECK(reports.size() == 1u);
+            if (!reports.empty()) {
+                CHECK(reports[0].stage == stage);
+                CHECK(!reports[0].passed);
+                CHECK(!reports[0].diffs.empty());
+            }
+        }
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_end_to_end_auto_compilation_and_jit();
+    test_agentic_scene_specialization_and_verifier();
+    test_p1_1_baked_articulation_runtime_dt();
+    test_p1_2_all_downstream_stages_verified_against_noop();
+
+    std::printf("test_tracing_and_specialization: %d checks passed, %d failed\n", g_passed, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}

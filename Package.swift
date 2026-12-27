@@ -15,6 +15,8 @@ let package = Package(
     name: "steel-metal",
     platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
+        .library(name: "SteelRef", targets: ["SteelRefBase", "SteelRefCollision", "SteelRefSolver"]),
+        .library(name: "SteelRefTools", targets: ["SteelRefTools"]),
         .library(name: "Utils", targets: ["Utils"]),
         .library(name: "Geometry", targets: ["Geometry"]),
         .library(name: "Scene", targets: ["Scene"]),
@@ -27,13 +29,41 @@ let package = Package(
         .executable(name: "steel-bench", targets: ["steel-bench"]),
     ],
     targets: [
+        // Unified C/C++20 CPU reference with compiler-enforced layering matching Metal:
+        // SteelRefBase (math + canonical contact ABI) -> SteelRefCollision -> SteelRefSolver,
+        // plus optional SteelRefTools (symbolic tracing, codegen, specialization injection).
+        .target(
+            name: "SteelRefBase",
+            path: "Sources/SteelRef/base",
+            publicHeadersPath: "include"),
+        .target(
+            name: "SteelRefCollision",
+            dependencies: ["SteelRefBase"],
+            path: "Sources/SteelRef/collision",
+            publicHeadersPath: "include"),
+        .target(
+            name: "SteelRefSolver",
+            dependencies: ["SteelRefBase", "SteelRefCollision"],
+            path: "Sources/SteelRef/solver",
+            publicHeadersPath: "include"),
+        .target(
+            name: "SteelRefTools",
+            dependencies: ["SteelRefBase", "SteelRefSolver"],
+            path: "Sources/SteelRef/tools",
+            publicHeadersPath: "include"),
         .target(name: "Utils"),
         .target(name: "Geometry", dependencies: ["Utils"], swiftSettings: editorGeometrySettings),
         .target(name: "Scene", dependencies: ["Utils", "Geometry"]),
         // Broad and narrow phase producing the solver's contact stream on the CPU and on Metal
-        // (Documentation/Collision.md). Depends on Scene's contact ABI only, not on the solver.
-        .target(name: "Collision", dependencies: ["Utils", "Geometry", "Scene"], resources: [.copy("Shaders")]),
-        .target(name: "Solver", dependencies: ["Utils", "Geometry", "Scene", "Collision"], resources: [.copy("Shaders")]),
+        // (Documentation/Collision.md). Depends on Base + Collision only, never on the solver.
+        .target(
+            name: "Collision",
+            dependencies: ["SteelRefBase", "SteelRefCollision", "Utils", "Geometry", "Scene"],
+            resources: [.copy("Shaders")]),
+        .target(
+            name: "Solver",
+            dependencies: ["SteelRefBase", "SteelRefCollision", "SteelRefSolver", "SteelRefTools", "Utils", "Geometry", "Scene", "Collision"],
+            resources: [.copy("Shaders")]),
         .target(name: "Assets", dependencies: ["Utils", "Geometry", "Scene", "Solver"]),
         // The C ABI: CSteel holds the public header (steel.h), SteelC implements it in Swift.
         .target(name: "CSteel", path: "Sources/SteelC/CSteel"),
@@ -62,5 +92,6 @@ let package = Package(
             name: "SteelCTests",
             dependencies: ["CSteel", "SteelC"]),
     ],
-    swiftLanguageVersions: [.v5]
+    swiftLanguageVersions: [.v5],
+    cxxLanguageStandard: .cxx20
 )
