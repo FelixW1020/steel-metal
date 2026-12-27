@@ -1850,13 +1850,16 @@ struct Solve {
                     total += reduction[i];
                 }
                 const float k = (total < 0 || iteration == 0u) ? 0.0f : momentum[0].x + 1.0f;
-                momentum[0] = float2(k, k > 1.0f ? (k - 1.0f) / (k + 2.0f) : 0.0f);
+                const float next_beta = k > 1.0f ? (k - 1.0f) / (k + 2.0f) : 0.0f;
+                momentum[0] = float2(k, next_beta);
+                reduction[0] = next_beta;
             }
         } else if (worker == 0u) {
             momentum[0] = float2(0);
+            reduction[0] = 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float beta = momentum[0].y;
+        const float beta = reduction[0];
         if (iteration == 0u || beta == 0.0f) {
             for (uint slot = worker; slot < row_total; slot += solve_threads) {
                 const uint o = row_in_order(slot) * ROWS;
@@ -1865,88 +1868,24 @@ struct Solve {
             }
             return;
         }
-        if (BIG == 0u && WIDE == 0u && tg_shared_acc != nullptr && shared_bodies == 0u) {
-            // Pure Jacobi extrapolation in ONE flat pass (0 color barriers) using TG fixed-point accumulators.
-            for (uint slot_i = worker; slot_i < row_total; slot_i += solve_threads) {
-                const Slot sl = slot_at(slot_i);
-                const uint row = sl.row;
-                const uint o = row * ROWS;
-                const float4 lambda = rows[o + 6u];
-                const float3 y = lambda.xyz + beta * (lambda.xyz - rows[o + MO].xyz);
-                const float3 e = y - lambda.xyz;
-                rows[o + MO] = float4(lambda.xyz, 0);
-                rows[o + MO + 1u] = float4(e, 0);
-                if (all(e == float3(0))) {
-                    continue;
-                }
-                rows[o + 6u] = float4(y, lambda.w);
-                Twist ta{float3(0), float3(0)}, tb{float3(0), float3(0)};
-                const Sides s{side(sl.a, sl.link_a, not_shared, 1.0f),
-                              side(sl.b, sl.link_b, not_shared, 1.0f)};
-                const RowFrame f = frame(row);
-                apply(ta, tb, s, f, row, response_normal, e.x);
-                apply(ta, tb, s, f, row, response_tangent1, e.y);
-                apply(ta, tb, s, f, row, response_tangent2, e.z);
-                if (sl.writes_a) {
-                    accumulate(uint(sl.a), 0u, ta.linear, velocity_quantum);
-                    accumulate(uint(sl.a), 3u, ta.angular, velocity_quantum);
-                }
-                if (sl.writes_b) {
-                    accumulate(uint(sl.b), 0u, tb.linear, velocity_quantum);
-                    accumulate(uint(sl.b), 3u, tb.angular, velocity_quantum);
-                }
-                if (NA > 0u) {
-                    const float3 fn = f.n * e.x, ft = f.t1 * e.y + f.t2 * e.z;
-                    if (sl.link_a >= 0) {
-                        const float2 qa = impulse_quanta(sl.link_a);
-                        accumulate(uint(sl.link_a), 6u, -fn - ft, qa.x);
-                        accumulate(uint(sl.link_a), 9u, -cross(f.ra, fn) - cross(f.fra, ft), qa.y);
-                    }
-                    if (sl.link_b >= 0) {
-                        const float2 qb = impulse_quanta(sl.link_b);
-                        accumulate(uint(sl.link_b), 6u, fn + ft, qb.x);
-                        accumulate(uint(sl.link_b), 9u, cross(f.rb, fn) + cross(f.frb, ft), qb.y);
-                    }
-                }
+        const uint first_batch = exact_colors;
+        const uint tail = tail_index();
+        for (uint color = 0; color < NCOL && color < colors; color++) {
+            const uint begin = color_start[color], end = color_start[color + 1u];
+            if (BIG == 0u && WIDE == 0u && color > 0u && color < first_batch && begin == end) continue;
+            // The tail's rows may share bodies: one thread takes them in order.
+            const uint step = color == tail ? 1u : solve_threads;
+            for (uint slot = begin + (color == tail ? 0u : worker);
+                 slot < end && (color != tail || worker == 0u); slot += step) {
+                const uint row = row_in_order(slot);
+                extrapolate_row(unit_of_row(row), row, beta, false);
+            }
+            if (!(BIG == 0u && WIDE == 0u && (color < first_batch || tg_shared_acc != nullptr))) {
+                threadgroup_barrier(mem_flags::mem_device);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint body = worker; body < NB; body += solve_threads) {
-                const float3 dv = take(body, 0u, velocity_quantum);
-                const float3 dw = take(body, 3u, velocity_quantum);
-                if (any(dv != float3(0)) || any(dw != float3(0))) {
-                    record_dv(dv);
-                    record_dv(dw);
-                    body_twist[body * 2u] += float4(dv, 0);
-                    body_twist[body * 2u + 1u] += float4(dw, 0);
-                }
-                if (NA > 0u && bodies().kind(int(body)) == body_link) {
-                    const float2 quanta = impulse_quanta(int(body));
-                    link_impulse[body * 2u] += float4(take(body, 6u, quanta.x), 0);
-                    link_impulse[body * 2u + 1u] += float4(take(body, 9u, quanta.y), 0);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_device);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        } else {
-            const uint first_batch = exact_colors;
-            const uint tail = tail_index();
-            for (uint color = 0; color < NCOL && color < colors; color++) {
-                const uint begin = color_start[color], end = color_start[color + 1u];
-                if (BIG == 0u && WIDE == 0u && color > 0u && color < first_batch && begin == end) continue;
-                // The tail's rows may share bodies: one thread takes them in order.
-                const uint step = color == tail ? 1u : solve_threads;
-                for (uint slot = begin + (color == tail ? 0u : worker);
-                     slot < end && (color != tail || worker == 0u); slot += step) {
-                    const uint row = row_in_order(slot);
-                    extrapolate_row(unit_of_row(row), row, beta, false);
-                }
-                if (!(BIG == 0u && WIDE == 0u && (color < first_batch || tg_shared_acc != nullptr))) {
-                    threadgroup_barrier(mem_flags::mem_device);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (color >= first_batch && color != tail) {
-                    fold_shared(worker);
-                }
+            if (color >= first_batch && color != tail) {
+                fold_shared(worker);
             }
         }
         if (NA > 0u) {

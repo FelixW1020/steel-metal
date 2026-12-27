@@ -657,4 +657,59 @@ final class ColoredContactDetectionTests: XCTestCase {
             XCTAssertLessThan(maxLateVerticalSpeed, 0.02, "\(label) cylinder bounced: max late |vz| \(maxLateVerticalSpeed) m/s")
         }
     }
+
+    /// High-speed contact response on a small body produces angular velocities well above ±512 rad/s
+    /// (the 2^-22 signed 32-bit fixed-point limit). Single-group and sequenced (WIDE == 1) Nesterov
+    /// solves must agree on both linear and angular velocities without fixed-point overflow or
+    /// unfenced beta reads.
+    func testNesterovHighAngularVelocityMatchesSequencedSolve() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let half: Float = 0.005
+        let mass: Float = 0.1
+        let inertiaScalar = mass * (2 * half) * (2 * half) / 6
+        let identity = Quat(real: 1, imag: .zero)
+        for velocity in [F3(50, 0, -100), F3(100, 0, -200)] {
+            var results: [(linear: F3, angular: F3)] = []
+            for sequenced in [false, true] {
+                let cube = SteelBody(
+                    mass: mass, inertia: F3(repeating: inertiaScalar),
+                    shape: .box(F3(repeating: half)), friction: 0.4)
+                let art = SteelArticulation(bodies: [cube], joints: [
+                    SteelJoint(type: .free, parent: -1, child: 0,
+                               parentAnchor: Transform(position: F3(0, 0, half - 1e-4), rotation: identity),
+                               armature: 0)
+                ])
+                var model = SteelModel(articulations: [art], worlds: 1, gravity: .zero)
+                model.groundEnabled = true
+                model.groundFriction = 0.4
+                var state = SteelState(model: model)
+                state.qd[0] = velocity.x
+                state.qd[1] = velocity.y
+                state.qd[2] = velocity.z
+                var options = SteelOptions()
+                options.nesterovMomentum = true
+                options.frictionModel = .point
+                options.iterations = 3
+                options.omega = 0.5
+                options.velocityIterations = 0
+                var input = try ColoredSceneInput(
+                    name: "nesterov high angular", model: model, state: state,
+                    options: options, frameDuration: 1.0 / 48000.0, substeps: 1)
+                input.options.sequenced = sequenced
+
+                let packed = try ColoredScenePacker.pack(input)
+                XCTAssertEqual(packed.constants["WIDE"], sequenced ? 1 : 0)
+                let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+                try advance(solver)
+                try solver.checkCapacity()
+                let twists = try solver.bodyTwists(world: 0)
+                results.append((twists[0].linear, twists[0].angular))
+            }
+            let dv = simd_length(results[0].linear - results[1].linear)
+            let dw = simd_length(results[0].angular - results[1].angular)
+            XCTAssertGreaterThan(simd_length(results[0].angular), 512, "test must exceed ±512 rad/s fixed-point range")
+            XCTAssertLessThan(dv, 1e-3, "linear velocity mismatch for v=\(velocity): \(results[0].linear) vs \(results[1].linear)")
+            XCTAssertLessThan(dw, 1e-2, "angular velocity mismatch for v=\(velocity): \(results[0].angular) vs \(results[1].angular)")
+        }
+    }
 }
