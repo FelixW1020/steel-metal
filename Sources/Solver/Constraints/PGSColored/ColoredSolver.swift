@@ -806,30 +806,6 @@ public final class ColoredSolver {
         initialRates = qd
     }
 
-    private static func makePipeline(_ stage: ColoredStage, kernel: String, in library: MTLLibrary,
-                                     maxThreads: Int, label: String,
-                                     device: MTLDevice) throws -> MTLComputePipelineState {
-        guard let fn = library.makeFunction(name: kernel) else {
-            throw ColoredShaderError.missingKernel(stage)
-        }
-        let descriptor = MTLComputePipelineDescriptor()
-        descriptor.computeFunction = fn
-        descriptor.maxTotalThreadsPerThreadgroup = maxThreads
-        descriptor.label = label
-        do { return try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil) }
-        catch { throw ColoredShaderError.compile(stage: stage, message: "\(error)") }
-    }
-
-    private static func makePipeline(_ stage: ColoredStage, threads: MTLSize, shaders: ColoredShaders,
-                                     device: MTLDevice) throws -> MTLComputePipelineState {
-        let descriptor = MTLComputePipelineDescriptor()
-        descriptor.computeFunction = try shaders.function(stage, device: device)
-        descriptor.maxTotalThreadsPerThreadgroup = threads.width * threads.height
-        descriptor.label = stage.rawValue
-        do { return try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil) }
-        catch { throw ColoredShaderError.compile(stage: stage, message: "\(error)") }
-    }
-
     /// The buffer holding body poses: for body b, its centre of mass at float4 index `2 b` and its
     /// orientation (x, y, z, w) at `2 b + 1`.
     var poses: MTLBuffer { buffers[.poses]! }
