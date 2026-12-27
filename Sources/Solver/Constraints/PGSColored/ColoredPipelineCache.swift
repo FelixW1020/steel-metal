@@ -112,6 +112,7 @@ final class ColoredPipelineCache: @unchecked Sendable {
         let shardURL = dir?.appendingPathComponent("\(psoKey).metallib")
         let pipeline: MTLComputePipelineState
         var archiveHit = false
+        var replaceExisting = false
 
         if let shardURL, FileManager.default.fileExists(atPath: shardURL.path) {
             let archiveDesc = MTLBinaryArchiveDescriptor()
@@ -124,6 +125,9 @@ final class ColoredPipelineCache: @unchecked Sendable {
                     pipeline = hit
                     archiveHit = true
                 } else {
+                    // Readable archive missed this pipeline (stale, mismatched, or OS-incompatible
+                    // binary); recompile and atomically replace the shard.
+                    replaceExisting = true
                     descriptor.binaryArchives = nil
                     do {
                         pipeline = try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
@@ -132,8 +136,9 @@ final class ColoredPipelineCache: @unchecked Sendable {
                     }
                 }
             } else {
-                // Corrupt or OS-incompatible shard: remove and recompile.
+                // Corrupt or unreadable shard: remove and recompile.
                 try? FileManager.default.removeItem(at: shardURL)
+                replaceExisting = true
                 do {
                     pipeline = try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
                 } catch {
@@ -153,10 +158,11 @@ final class ColoredPipelineCache: @unchecked Sendable {
         lock.unlock()
 
         if let shardURL, !archiveHit {
-            // Write an immutable shard for this key on a background queue so concurrent processes
-            // never overwrite each other's compiled pipelines.
+            // Write an immutable shard for new keys (or atomically replace a confirmed miss)
+            // on a background queue so concurrent processes never discard each other's pipelines.
+            let shouldReplace = replaceExisting
             saveQueue.async {
-                Self.writeShard(device: device, descriptor: descriptor, to: shardURL)
+                Self.writeShard(device: device, descriptor: descriptor, to: shardURL, replaceExisting: shouldReplace)
             }
         }
         return pipeline
@@ -202,8 +208,10 @@ final class ColoredPipelineCache: @unchecked Sendable {
         return dir
     }
 
-    private static func writeShard(device: MTLDevice, descriptor: MTLComputePipelineDescriptor, to url: URL) {
-        if FileManager.default.fileExists(atPath: url.path) { return }
+    private static func writeShard(
+        device: MTLDevice, descriptor: MTLComputePipelineDescriptor, to url: URL, replaceExisting: Bool
+    ) {
+        if !replaceExisting && FileManager.default.fileExists(atPath: url.path) { return }
         let archiveDesc = MTLBinaryArchiveDescriptor()
         guard let archive = try? device.makeBinaryArchive(descriptor: archiveDesc) else { return }
         descriptor.binaryArchives = nil
@@ -211,11 +219,24 @@ final class ColoredPipelineCache: @unchecked Sendable {
         let tmp = url.appendingPathExtension("tmp.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString)")
         do {
             try archive.serialize(to: tmp)
-            do {
-                try FileManager.default.moveItem(at: tmp, to: url)
-            } catch {
-                // Another writer published this identical immutable shard first.
-                try? FileManager.default.removeItem(at: tmp)
+            if replaceExisting {
+                do {
+                    _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
+                } catch {
+                    // Target may have been removed concurrently; fall back to atomic move.
+                    do {
+                        try FileManager.default.moveItem(at: tmp, to: url)
+                    } catch {
+                        try? FileManager.default.removeItem(at: tmp)
+                    }
+                }
+            } else {
+                do {
+                    try FileManager.default.moveItem(at: tmp, to: url)
+                } catch {
+                    // Another writer published this identical immutable shard first.
+                    try? FileManager.default.removeItem(at: tmp)
+                }
             }
         } catch {
             try? FileManager.default.removeItem(at: tmp)

@@ -101,4 +101,45 @@ final class ColoredPipelineCacheTests: XCTestCase {
         cache.waitForPendingSaves()
         XCTAssertEqual(cache.memoryEntryCount, 2)
     }
+
+    func testReadableMismatchedShardRecoversOnMiss() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let dir = try tempDir()
+        let (lib, libKey) = try SteelShaderResources.libraryWithKey(device: device, source: trivialSource, options: nil)
+
+        // First compile k1 into a real shard, then copy it over k0's shard path so k0's path holds
+        // a readable archive that misses k0.
+        let seed = ColoredPipelineCache(cacheRoot: dir, isDisabled: { false })
+        _ = try seed.pipeline(
+            device: device, library: lib, libraryKey: libKey,
+            kernel: "k1", maxThreads: 64, label: "k1", stage: .shapePoses)
+        seed.waitForPendingSaves()
+
+        let subdirs = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        let shardDir = try XCTUnwrap(subdirs.first)
+        let k0Key = ColoredPipelineCache.digestKey(
+            deviceID: device.registryID, libraryKey: libKey, kernel: "k0", maxThreads: 64)
+        let k1Key = ColoredPipelineCache.digestKey(
+            deviceID: device.registryID, libraryKey: libKey, kernel: "k1", maxThreads: 64)
+        let k0URL = shardDir.appendingPathComponent("\(k0Key).metallib")
+        let k1URL = shardDir.appendingPathComponent("\(k1Key).metallib")
+        try FileManager.default.copyItem(at: k1URL, to: k0URL)
+
+        // Fresh cache instance loads k0, misses in the mismatched archive, compiles, and replaces it.
+        let reader = ColoredPipelineCache(cacheRoot: dir, isDisabled: { false })
+        _ = try reader.pipeline(
+            device: device, library: lib, libraryKey: libKey,
+            kernel: "k0", maxThreads: 64, label: "k0", stage: .shapePoses)
+        reader.waitForPendingSaves()
+
+        // Reloading k0's shard with .failOnBinaryArchiveMiss must now hit.
+        let archiveDesc = MTLBinaryArchiveDescriptor()
+        archiveDesc.url = k0URL
+        let archive = try device.makeBinaryArchive(descriptor: archiveDesc)
+        let desc = MTLComputePipelineDescriptor()
+        desc.computeFunction = try XCTUnwrap(lib.makeFunction(name: "k0"))
+        desc.maxTotalThreadsPerThreadgroup = 64
+        desc.binaryArchives = [archive]
+        _ = try device.makeComputePipelineState(descriptor: desc, options: [.failOnBinaryArchiveMiss], reflection: nil)
+    }
 }
