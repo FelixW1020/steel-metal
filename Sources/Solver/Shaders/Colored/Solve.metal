@@ -1858,7 +1858,7 @@ struct Solve {
             momentum[0] = float2(0);
             reduction[0] = 0.0f;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
         const float beta = reduction[0];
         if (iteration == 0u || beta == 0.0f) {
             for (uint slot = worker; slot < row_total; slot += solve_threads) {
@@ -2492,21 +2492,15 @@ struct Solve {
         if (WIDE == 0u) {
             begin_slots(worker, solve_threads);
         }
-        if (NEST == 1u && tg_shared_acc != nullptr && shared_bodies == 0u) {
-            for (uint i = worker; i < NB * 12u; i += solve_threads) {
-                atomic_store_explicit(&tg_shared_acc[i], 0u, memory_order_relaxed);
-            }
-        } else {
-            for (uint i = worker; i < shared_bodies; i += solve_threads) {
-                const uint body = atomic_load_explicit(&schedule[S_SHLIST + i], memory_order_relaxed);
-                if (tg_shared_acc != nullptr) {
-                    for (uint k = 0; k < 12u; k++) {
-                        atomic_store_explicit(&tg_shared_acc[body * 12u + k], 0u, memory_order_relaxed);
-                    }
-                } else {
-                    for (uint k = 0; k < 12u; k++) {
-                        atomic_store_explicit(&schedule[S_SHACC + body * 12u + k], 0u, memory_order_relaxed);
-                    }
+        for (uint i = worker; i < shared_bodies; i += solve_threads) {
+            const uint body = atomic_load_explicit(&schedule[S_SHLIST + i], memory_order_relaxed);
+            if (tg_shared_acc != nullptr) {
+                for (uint k = 0; k < 12u; k++) {
+                    atomic_store_explicit(&tg_shared_acc[body * 12u + k], 0u, memory_order_relaxed);
+                }
+            } else {
+                for (uint k = 0; k < 12u; k++) {
+                    atomic_store_explicit(&schedule[S_SHACC + body * 12u + k], 0u, memory_order_relaxed);
                 }
             }
         }
