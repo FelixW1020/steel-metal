@@ -289,7 +289,6 @@ public final class MetalSparseContext {
     private var didOps: Bool = false
     private var eventValue: UInt64 = 0
     private var attachedQueues: Set<ObjectIdentifier> = []
-    private var lastWaitedEventByQueue: [ObjectIdentifier: UInt64] = [:]
 
     fileprivate func addResidencyAllocation(_ allocation: MTLAllocation) {
         residencyLock.lock()
@@ -448,49 +447,39 @@ public final class MetalSparseContext {
         return value
     }
 
-    /// Ensure `commandBuffer`'s queue waits for all sparse mapping ops performed so far
-    /// before executing subsequent dispatches or blits, even when multiple `MTLCommandQueue`s
-    /// share this `MetalSparseContext`.
+    /// Ensure `commandBuffer` waits for all sparse mapping ops performed so far
+    /// before executing subsequent dispatches or blits. Encodes the latest required
+    /// wait on every independently submitted command buffer so discarded or
+    /// out-of-order buffers (or distinct queues sharing this context) can never skip
+    /// the mapping wait.
     public func syncBeforeSubmit(to commandBuffer: MTLCommandBuffer) {
-        let queueID = ObjectIdentifier(commandBuffer.commandQueue as AnyObject)
-        let waitValue: UInt64?
+        let waitValue: UInt64
         stateLock.lock()
         if didOps {
             didOps = false
             eventValue += 1
             sparseQueue.signalEvent(sparseEvent, value: eventValue)
         }
-        if eventValue > (lastWaitedEventByQueue[queueID] ?? 0) {
-            lastWaitedEventByQueue[queueID] = eventValue
-            waitValue = eventValue
-        } else {
-            waitValue = nil
-        }
+        waitValue = eventValue
         stateLock.unlock()
-        if let value = waitValue {
-            commandBuffer.encodeWaitForEvent(sparseEvent, value: value)
+        if waitValue > 0 {
+            commandBuffer.encodeWaitForEvent(sparseEvent, value: waitValue)
         }
     }
 
     /// Ensure a Metal 4 compute queue waits for all sparse mapping ops performed so far.
     public func syncBeforeSubmit(to queue: MTL4CommandQueue) {
-        let queueID = ObjectIdentifier(queue as AnyObject)
-        let waitValue: UInt64?
+        let waitValue: UInt64
         stateLock.lock()
         if didOps {
             didOps = false
             eventValue += 1
             sparseQueue.signalEvent(sparseEvent, value: eventValue)
         }
-        if eventValue > (lastWaitedEventByQueue[queueID] ?? 0) {
-            lastWaitedEventByQueue[queueID] = eventValue
-            waitValue = eventValue
-        } else {
-            waitValue = nil
-        }
+        waitValue = eventValue
         stateLock.unlock()
-        if let value = waitValue {
-            queue.waitForEvent(sparseEvent, value: value)
+        if waitValue > 0 {
+            queue.waitForEvent(sparseEvent, value: waitValue)
         }
     }
 

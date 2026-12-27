@@ -237,4 +237,82 @@ final class MetalSparseBufferTests: XCTestCase {
         XCTAssertEqual(context.heaps.livePageCount, 0)
         XCTAssertEqual(context.heaps.activeHeapCount, 0)
     }
+
+    func testDiscardedCommandBufferDoesNotSkipSparseWaitOnReplacement() throws {
+        guard #available(macOS 26.0, iOS 26.0, *) else {
+            throw XCTSkip("Metal 4 placement sparse buffers require macOS 26+")
+        }
+        guard let device = MTLCreateSystemDefaultDevice(), MetalSparseContext.isSupported(on: device) else {
+            throw XCTSkip("Metal device does not support placement sparse buffers")
+        }
+
+        let context = try MetalSparseContext(device: device, pageSize: .size64, pagesPerHeap: 16)
+        guard let queue = device.makeCommandQueue(),
+              let gateEvent = device.makeSharedEvent(),
+              let markerEvent = device.makeSharedEvent()
+        else {
+            XCTFail("could not create Metal queue or shared events")
+            return
+        }
+        context.attach(to: queue)
+        defer { gateEvent.signaledValue = 1 }
+
+        // Hold the sparse mapping queue behind an initially closed gate.
+        context.sparseQueue.waitForEvent(gateEvent, value: 1)
+
+        let sparse = try context.makeBuffer(capacity: 256 * 1024, label: "test sparse discarded wait")
+        let count = 16 * 1024 // 64 KiB = 1 page
+        try sparse.map(until: count * 4)
+
+        // Encode the wait onto a first command buffer and discard it without committing.
+        do {
+            let discarded = try XCTUnwrap(queue.makeCommandBuffer())
+            context.syncBeforeSubmit(to: discarded)
+            _ = discarded
+        }
+
+        // Submit a replacement command buffer on the same queue with no new mappings.
+        let library = try device.makeLibrary(source: Self.testShaderSource, options: nil)
+        let writePSO = try device.makeComputePipelineState(function: library.makeFunction(name: "sparse_write_range")!)
+        let readback = try XCTUnwrap(device.makeBuffer(length: count * 4, options: .storageModeShared))
+        let listener = MTLSharedEventListener()
+        let markerFired = DispatchSemaphore(value: 0)
+        markerEvent.notify(listener, atValue: 1) { _, _ in
+            markerFired.signal()
+        }
+
+        let replacement = try XCTUnwrap(queue.makeCommandBuffer())
+        context.syncBeforeSubmit(to: replacement)
+        let enc = try XCTUnwrap(replacement.makeComputeCommandEncoder())
+        enc.setComputePipelineState(writePSO)
+        enc.setBuffer(sparse.mtlBuffer, offset: 0, index: 0)
+        var range = SIMD2<UInt32>(0, UInt32(count))
+        enc.setBytes(&range, length: MemoryLayout<SIMD2<UInt32>>.size, index: 1)
+        enc.dispatchThreads(MTLSize(width: count, height: 1, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        enc.endEncoding()
+        let blit = try XCTUnwrap(replacement.makeBlitCommandEncoder())
+        blit.copy(from: sparse.mtlBuffer, sourceOffset: 0, to: readback, destinationOffset: 0, size: count * 4)
+        blit.endEncoding()
+        replacement.encodeSignalEvent(markerEvent, value: 1)
+        replacement.commit()
+
+        // While the gate is closed, the replacement command buffer must remain blocked.
+        XCTAssertEqual(
+            markerFired.wait(timeout: .now() + .milliseconds(150)),
+            .timedOut,
+            "Replacement command buffer must wait for pending sparse mappings after first buffer is discarded")
+        XCTAssertEqual(markerEvent.signaledValue, 0)
+
+        // Open the gate; the mapping finishes, then the replacement completes with valid writes.
+        gateEvent.signaledValue = 1
+        XCTAssertEqual(markerFired.wait(timeout: .now() + .seconds(5)), .success)
+        replacement.waitUntilCompleted()
+        XCTAssertNil(replacement.error)
+        XCTAssertEqual(markerEvent.signaledValue, 1)
+
+        let ptr = readback.contents().assumingMemoryBound(to: Float.self)
+        XCTAssertEqual(ptr[0], 1.0)
+        XCTAssertEqual(ptr[count - 1], Float(count))
+    }
 }
