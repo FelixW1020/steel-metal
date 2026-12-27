@@ -28,11 +28,11 @@ extension SteelScene {
         return requiresImmediate && joints.articulation.contains { $0 < 0 }
     }
 
-    /// Response when a tool opens this folder in colored mode. A colored scene's
-    /// own selector takes precedence over the mode default.
+    /// Response when a tool opens this folder in colored mode. An explicit
+    /// `articulated_contact_response` takes precedence over the mode default.
     public var coloredResponse: SteelArticulatedContactResponse {
         let selectors = solver.newtonSelectors
-        if selectors.mode == "colored" && solver.hasExplicitResponse {
+        if solver.hasExplicitResponse {
             return selectors.response == "immediate" ? .immediate : .propagation
         }
         return requiresImmediateClosures ? .immediate : .propagation
