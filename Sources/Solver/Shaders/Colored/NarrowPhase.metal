@@ -432,14 +432,6 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
     // queue fills, the pair's original lane finishes its own patch immediately.
     jobs = batch_plane(jobs, planeStrides[19], group.z);
     constexpr uint capacity = MAXC * 6u * sizeof(float4) / sizeof(ManifoldJob);
-#if BUILD_MANIFOLDS
-    const uint count = min(load(&counters[15]), capacity);
-    for (uint i = group.x * threads.x + lane; i < count; i += groups.x * threads.x) {
-        narrow.job = jobs[i];
-        narrow.run_manifold();
-    }
-    return;
-#endif
 #endif
     // The host dispatches a number of threadgroups it chooses, without knowing how many pairs the
     // broad phase found (reading that back would make the frame wait for the CPU). Each
@@ -466,4 +458,46 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
         }
     }
 }
+
+#if PACK_MANIFOLDS
+kernel void build_manifolds(const device float4* scene_f [[buffer(0)]],
+                            const device uint* scene_u [[buffer(1)]],
+                            const device float4* poses [[buffer(2)]],
+                            const device float4* twists [[buffer(3)]],
+                            device atomic_uint* counters [[buffer(4)]],
+                            const device uint2* pairs [[buffer(5)]],
+                            device float4* raw [[buffer(6)]],
+                            constant StepParams& params [[buffer(15)]],
+                            uint3 group [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_threadgroup]],
+                            uint simd_width [[threads_per_simdgroup]],
+                            device ManifoldJob* jobs [[buffer(19)]],
+                            uint3 groups [[threadgroups_per_grid]],
+                            uint3 threads [[threads_per_threadgroup]],
+                            constant ulong* planeStrides [[buffer(20)]]) {
+    scene_f = batch_const_plane(scene_f, planeStrides[0], group.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], group.z);
+    poses = batch_const_plane(poses, planeStrides[2], group.z);
+    twists = batch_const_plane(twists, planeStrides[3], group.z);
+    counters = batch_plane(counters, planeStrides[4], group.z);
+    pairs = batch_const_plane(pairs, planeStrides[5], group.z);
+    raw = batch_plane(raw, planeStrides[6], group.z);
+    jobs = batch_plane(jobs, planeStrides[19], group.z);
+    threadgroup float lane_value[32];
+    threadgroup uint lane_index[32];
+    threadgroup float2 shared_best;
+    threadgroup EdgeQuery shared_edge;
+    threadgroup uint shared_flag;
+    threadgroup SegmentQuery shared_segment;
+    PackedNarrowPhase<ColoredPackedScene> narrow{
+        ColoredPackedScene{scene_f, scene_u, poses, twists, params, pairs, counters, raw},
+        simd_width == lanes, lane_value, lane_index, &shared_best, &shared_edge, &shared_flag, &shared_segment, ManifoldJob{}};
+    constexpr uint capacity = MAXC * 6u * sizeof(float4) / sizeof(ManifoldJob);
+    const uint count = min(load(&counters[15]), capacity);
+    for (uint i = group.x * threads.x + lane; i < count; i += groups.x * threads.x) {
+        narrow.job = jobs[i];
+        narrow.run_manifold();
+    }
+}
+#endif
 #endif

@@ -55,12 +55,11 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     /// after the shared header.
     public var sourceFiles: [String] {
         switch self {
-        case .shapePoses: return ["Shapes.metal"]
-        case .gridCount, .gridOffsets, .gridFill, .broadPhase: return ["BroadPhase.metal"]
+        case .shapePoses, .gridCount, .gridOffsets, .gridFill, .broadPhase,
+            .reductionKeys, .reductionWinners, .contactSortBlocks, .contactSortMerge:
+            return ["Shapes.metal", "BroadPhase.metal", "ReductionRuns.metal", "ContactSort.metal"]
         case .narrowPhase, .buildManifolds: return ["NarrowPhase.metal"]
         case .meshSDFContacts: return ["NarrowPhase.metal"]
-        case .reductionKeys, .reductionWinners: return ["ReductionRuns.metal"]
-        case .contactSortBlocks, .contactSortMerge: return ["ContactSort.metal"]
         case .contactRefresh, .contactRefreshWide, .contactUpdate: return ["ContactRefresh.metal"]
         case .contactReduce, .contactReduceWide: return ["Articulation.metal", "Prepare.metal"]
         case .prepare, .prepareWide: return ["Articulation.metal", "Prepare.metal"]
@@ -116,7 +115,8 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .gridOffsets: return "grid_offsets"
         case .gridFill: return "grid_fill"
         case .broadPhase: return "broad_phase"
-        case .narrowPhase, .meshSDFContacts, .buildManifolds: return "narrow_phase"
+        case .narrowPhase, .meshSDFContacts: return "narrow_phase"
+        case .buildManifolds: return "build_manifolds"
         case .reductionKeys: return "key_contact_runs"
         case .reductionWinners: return "certify_contact_runs"
         case .contactSortBlocks: return "contact_sort_blocks"
@@ -244,7 +244,10 @@ public struct ColoredShaders {
             headers += ["Shared/SleepPolicy", "Shared/ContactReduction", "Shared/SupportPolygon"]
         }
         if stage.sourceFiles.contains("ReductionRuns.metal") { headers.append("Shared/ContactReduction") }
-        if stage.sourceFiles.contains("Solve.metal") { headers += ["Shared/ContactCone", "Shared/GyroscopicVelocity", "Shared/PinchBlockCore"] }
+        if stage.sourceFiles.contains("Solve.metal") {
+            headers += ["Shared/ContactCone", "Shared/GyroscopicVelocity"]
+            if constants["PINCH_BLOCKS"] == 1 { headers.append("Shared/PinchBlockCore") }
+        }
         if stage.sourceFiles.contains("FreeMotion.metal") { headers.append("Shared/GyroscopicVelocity") }
         var files = ["Common.metal"]
         if stage.sourceFiles.contains("Prepare.metal") || stage.sourceFiles.contains("ReductionRuns.metal") {
@@ -270,7 +273,7 @@ public struct ColoredShaders {
         try function(stage, kernel: stage.kernel, device: device)
     }
 
-    func library(_ stage: ColoredStage, device: MTLDevice) throws -> MTLLibrary {
+    func libraryAndKey(_ stage: ColoredStage, device: MTLDevice) throws -> (library: MTLLibrary, key: String) {
         let options = MTLCompileOptions()
         options.languageVersion = .version3_1
         // Fast math is always on for this backend.
@@ -286,17 +289,21 @@ public struct ColoredShaders {
             options.preprocessorMacros?["NPC_TRIANGLE_SUPPORT"] = "1" as NSString
         }
         options.preprocessorMacros?["MESH_SDF_PASS"] = (stage.usesMeshSDF ? "1u" : "0u") as NSString
-        options.preprocessorMacros?["BUILD_MANIFOLDS"] = (stage == .buildManifolds ? "1u" : "0u") as NSString
         // The packed narrow phase keeps the historical colored GJK contract (SupportMapping.metal),
         // leaving NPC_COLD as __attribute__((noinline)) so binaries and compile times stay compact.
         if !stage.usesMeshSDF {
             options.preprocessorMacros?["NPC_GJK_PROVEN_SEPARATION"] = "0" as NSString
         }
         do {
-            return try SteelShaderResources.library(device: device, source: source(of: stage), options: options)
+            let src = try source(of: stage)
+            return try SteelShaderResources.libraryWithKey(device: device, source: src, options: options)
         } catch {
             throw ColoredShaderError.compile(stage: stage, message: "\(error)")
         }
+    }
+
+    func library(_ stage: ColoredStage, device: MTLDevice) throws -> MTLLibrary {
+        try libraryAndKey(stage, device: device).library
     }
 
     func function(_ stage: ColoredStage, kernel: String, device: MTLDevice) throws -> MTLFunction {
