@@ -206,8 +206,8 @@ public final class MetalSparseHeapPool {
             }
             remaining -= take
         }
-        lock.unlock()
-
+        // Commit new heaps to the residency set BEFORE unlocking `lock` so no concurrent
+        // thread can allocate from `nonFullHeaps` or free/retire a heap before residency is active.
         if !newHeapsForResidency.isEmpty, let set = residencySet {
             residencyLock?.lock()
             for heap in newHeapsForResidency {
@@ -217,6 +217,7 @@ public final class MetalSparseHeapPool {
             set.requestResidency()
             residencyLock?.unlock()
         }
+        lock.unlock()
         return batches
     }
 
@@ -247,14 +248,13 @@ public final class MetalSparseHeapPool {
                 }
             }
         }
-        lock.unlock()
-
         if let retired = retiredHeap, let set = residencySet {
             residencyLock?.lock()
             set.removeAllocation(retired)
             set.commit()
             residencyLock?.unlock()
         }
+        lock.unlock()
     }
 
     private static func insertCoalesced(_ range: Range<Int>, into ranges: inout [Range<Int>]) {
@@ -289,6 +289,7 @@ public final class MetalSparseContext {
     private var didOps: Bool = false
     private var eventValue: UInt64 = 0
     private var attachedQueues: Set<ObjectIdentifier> = []
+    private var lastWaitedEventByQueue: [ObjectIdentifier: UInt64] = [:]
 
     fileprivate func addResidencyAllocation(_ allocation: MTLAllocation) {
         residencyLock.lock()
@@ -403,9 +404,29 @@ public final class MetalSparseContext {
         try MetalSparseBuffer(context: self, capacity: capacity, label: label)
     }
 
-    /// Record that one or more sparse mapping operations were enqueued on `sparseQueue`.
-    fileprivate func markDidOps() {
+    /// Atomically enqueue page map operations on `sparseQueue` under `stateLock` and mark `didOps`.
+    fileprivate func mapPages(
+        buffer: MTLBuffer,
+        batches: [MetalSparsePageBatch],
+        startPage: Int
+    ) {
+        guard !batches.isEmpty else { return }
         stateLock.lock()
+        var currentPage = startPage
+        for batch in batches {
+            let count = batch.pageRange.count
+            let op = MTL4UpdateSparseBufferMappingOperation(
+                mode: .map,
+                bufferRange: NSRange(location: currentPage, length: count),
+                heapOffset: batch.pageRange.lowerBound
+            )
+            sparseQueue.updateMappings(
+                buffer: buffer,
+                heap: batch.heap,
+                operations: [op]
+            )
+            currentPage += count
+        }
         didOps = true
         stateLock.unlock()
     }
@@ -427,28 +448,50 @@ public final class MetalSparseContext {
         return value
     }
 
-    /// If any sparse mapping ops occurred since the last sync, signal `sparseEvent` on
-    /// `sparseQueue` and encode a wait on `commandBuffer` before compute dispatches execute.
+    /// Ensure `commandBuffer`'s queue waits for all sparse mapping ops performed so far
+    /// before executing subsequent dispatches or blits, even when multiple `MTLCommandQueue`s
+    /// share this `MetalSparseContext`.
     public func syncBeforeSubmit(to commandBuffer: MTLCommandBuffer) {
-        if let value = flushPendingMappings() {
+        let queueID = ObjectIdentifier(commandBuffer.commandQueue as AnyObject)
+        let waitValue: UInt64?
+        stateLock.lock()
+        if didOps {
+            didOps = false
+            eventValue += 1
+            sparseQueue.signalEvent(sparseEvent, value: eventValue)
+        }
+        if eventValue > (lastWaitedEventByQueue[queueID] ?? 0) {
+            lastWaitedEventByQueue[queueID] = eventValue
+            waitValue = eventValue
+        } else {
+            waitValue = nil
+        }
+        stateLock.unlock()
+        if let value = waitValue {
             commandBuffer.encodeWaitForEvent(sparseEvent, value: value)
         }
     }
 
-    /// If any sparse mapping ops occurred since the last sync, synchronize `sparseQueue` with
-    /// a Metal 4 compute queue via `sparseEvent`.
+    /// Ensure a Metal 4 compute queue waits for all sparse mapping ops performed so far.
     public func syncBeforeSubmit(to queue: MTL4CommandQueue) {
+        let queueID = ObjectIdentifier(queue as AnyObject)
+        let waitValue: UInt64?
         stateLock.lock()
-        guard didOps else {
-            stateLock.unlock()
-            return
+        if didOps {
+            didOps = false
+            eventValue += 1
+            sparseQueue.signalEvent(sparseEvent, value: eventValue)
         }
-        didOps = false
-        eventValue += 1
-        let value = eventValue
-        sparseQueue.signalEvent(sparseEvent, value: value)
+        if eventValue > (lastWaitedEventByQueue[queueID] ?? 0) {
+            lastWaitedEventByQueue[queueID] = eventValue
+            waitValue = eventValue
+        } else {
+            waitValue = nil
+        }
         stateLock.unlock()
-        queue.waitForEvent(sparseEvent, value: value)
+        if let value = waitValue {
+            queue.waitForEvent(sparseEvent, value: value)
+        }
     }
 
     /// Execute an unmap operation on `sparseQueue` and retain `keepAlive` until the GPU completes
@@ -567,22 +610,7 @@ public final class MetalSparseBuffer {
         let newPages = min(requestedPages, tailMappedStartPage ?? totalPages)
         if newPages > oldPages {
             let newBatches = try context.heaps.allocate(pages: newPages - oldPages)
-            var currentPage = oldPages
-            for batch in newBatches {
-                let count = batch.pageRange.count
-                let op = MTL4UpdateSparseBufferMappingOperation(
-                    mode: .map,
-                    bufferRange: NSRange(location: currentPage, length: count),
-                    heapOffset: batch.pageRange.lowerBound
-                )
-                context.sparseQueue.updateMappings(
-                    buffer: mtlBuffer,
-                    heap: batch.heap,
-                    operations: [op]
-                )
-                currentPage += count
-            }
-            context.markDidOps()
+            context.mapPages(buffer: mtlBuffer, batches: newBatches, startPage: oldPages)
             batches.append(contentsOf: newBatches)
             mappedPages = newPages
             BufferLedger.adjustResident(label, delta: (newPages - oldPages) * pageBytes)
@@ -603,22 +631,7 @@ public final class MetalSparseBuffer {
         guard startPage < currentEnd else { return }
         let count = currentEnd - startPage
         let newBatches = try context.heaps.allocate(pages: count)
-        var currentPage = startPage
-        for batch in newBatches {
-            let len = batch.pageRange.count
-            let op = MTL4UpdateSparseBufferMappingOperation(
-                mode: .map,
-                bufferRange: NSRange(location: currentPage, length: len),
-                heapOffset: batch.pageRange.lowerBound
-            )
-            context.sparseQueue.updateMappings(
-                buffer: mtlBuffer,
-                heap: batch.heap,
-                operations: [op]
-            )
-            currentPage += len
-        }
-        context.markDidOps()
+        context.mapPages(buffer: mtlBuffer, batches: newBatches, startPage: startPage)
         tailBatches.append(contentsOf: newBatches)
         tailMappedStartPage = startPage
         BufferLedger.adjustResident(label, delta: count * pageBytes)

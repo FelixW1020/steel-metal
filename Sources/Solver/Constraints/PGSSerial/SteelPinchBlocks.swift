@@ -123,7 +123,8 @@ final class SteelPinchBlocks {
         if solver.isHeterogeneousWorlds {
             enc.setBuffer(solver.bModel["worldDofStart"]!, offset: 0, index: 24)
         }
-        let worldDofs = max(solver.maxWorldDofs, 1)
+        let rawWorldDofs = max(solver.maxWorldDofs, 1)
+        let worldDofs = solver.isHeterogeneousWorlds ? ((rawWorldDofs + 3) / 4 * 4) : rawWorldDofs
         let denseFloats = max(worldDofs, 2 * solver.rowBlockDofs)
         let detectSimdgroups = (4 * denseFloats * 4 <= 8192) ? 4 : 1
         let denseBytes = ((detectSimdgroups * denseFloats * 4) + 15) / 16 * 16

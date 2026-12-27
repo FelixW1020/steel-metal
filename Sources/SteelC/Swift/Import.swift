@@ -32,7 +32,24 @@ final class SteelImportedModel {
         self.lenient = lenient
         let layoutDescription = description.worldCount > 1 ? try description.localWorld(0) : description
         layout = try SteelImportedModel.compile(layoutDescription, worlds: 1, contacts: .automatic, lenient: lenient)
-        let lines = entries + layout.issues.map { ("approximated", $0.location, $0.feature.rawValue, $0.detail) }
+        let compileIssues: [SceneCompileIssue]
+        if description.worldCount > 1 {
+            do {
+                let batched = try SceneCompiler.compileBatched(
+                    description, options: SceneCompileOptions(lenient: lenient, contacts: .automatic))
+                compileIssues = batched.issues
+            } catch let error as SceneCompileError {
+                throw SteelCError(
+                    Int32(STEEL_ERROR_UNSUPPORTED_FEATURE),
+                    "unsupported feature \(error.feature.rawValue) at \(error.issue.location): \(error.issue.detail)",
+                    element: error.issue.location)
+            } catch let error as SceneDescriptionError {
+                throw SteelCError(Int32(STEEL_ERROR_INVALID_ARGUMENT), error.description, element: error.path)
+            }
+        } else {
+            compileIssues = layout.issues
+        }
+        let lines = entries + compileIssues.map { ("approximated", $0.location, $0.feature.rawValue, $0.detail) }
         report = strdup(
             lines.map { [$0.0, $0.1, $0.2, $0.3].map(Self.clean).joined(separator: "\t") }.joined(separator: "\n"))
         updateShapeLinks()
@@ -42,7 +59,8 @@ final class SteelImportedModel {
     func edit(_ change: (inout SceneDescription) throws -> Void) throws {
         var d = description
         try change(&d)
-        let compiled = try Self.compile(d, worlds: 1, contacts: .automatic, lenient: lenient)
+        let layoutDescription = d.worldCount > 1 ? try d.localWorld(0) : d
+        let compiled = try Self.compile(layoutDescription, worlds: 1, contacts: .automatic, lenient: lenient)
         description = d
         layout = compiled
         updateShapeLinks()
@@ -175,8 +193,8 @@ final class SteelImportedModel {
             let sceneBody = layout.sceneBodyOfSteelBody[body]
             let sceneJoint = layout.sceneJointOfSteelJoint[j]
             return SteelLinkRecord(
-                desc: desc, name: names.intern(description.bodies[sceneBody].name),
-                jointName: names.intern(description.joints[sceneJoint].name),
+                desc: desc, name: names.intern(layout.bodyNames[sceneBody]),
+                jointName: names.intern(layout.jointNames[sceneJoint]),
                 articulation: Int(m.jointArticulation[j]), parent: Int(m.jointParent[j]))
         }
     }

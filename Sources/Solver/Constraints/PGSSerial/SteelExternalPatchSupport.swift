@@ -284,11 +284,23 @@ extension SteelMetalSolver {
 
     func updatePatchLeafFriction(_ friction: Float, shapes: Set<Int>, worlds: Set<Int>) {
         model.preparePatchLeafDefaults()
+        let packed = externalPatchLeafSupport?.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        if model.contactBodyOfShapeIsGlobal {
+            for s in shapes {
+                guard model.contactPatchLeaves.indices.contains(s) else { continue }
+                let owner = Int(model.contactBodyOfShape[s])
+                if owner >= 0 && owner < model.bodyWorld.count && !worlds.contains(Int(model.bodyWorld[owner])) {
+                    continue
+                }
+                model.contactPatchLeaves[s].dynamicFriction = friction
+                packed?[2 * s + 1].x = friction
+            }
+            return
+        }
         if worlds.count < model.worldCount { model.separateContactPatchWorlds() }
         let n = externalPatchLeafStride
         for w in worlds {
             let base = model.contactPatchLeaves.count == n ? 0 : w * n
-            let packed = externalPatchLeafSupport?.contents().assumingMemoryBound(to: SIMD4<Float>.self)
             for s in shapes {
                 model.contactPatchLeaves[base + s].dynamicFriction = friction
                 packed?[2 * (w * n + s) + 1].x = friction

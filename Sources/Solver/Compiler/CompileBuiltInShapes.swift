@@ -287,8 +287,12 @@ extension CompileBuilder {
     }
 
     static func capacity(model: SteelModel, closuresPerWorld: Int) -> SteelCapacity {
-        let perWorld = model.bodyCount / model.worldCount
-        let shaped = (0..<perWorld).filter { model.bodyShape[$0] != .none }.count
+        var shaped = 0
+        for w in 0..<model.worldCount {
+            let b0 = Int(model.worldBodyStart[w]), b1 = Int(model.worldBodyStart[w + 1])
+            let count = (b0..<b1).filter { model.bodyShape[$0] != .none }.count
+            if count > shaped { shaped = count }
+        }
         let partners = model.staticShapes.count + (model.groundEnabled ? 1 : 0) + max(shaped - 1, 0)
         let pairs = max(shaped * partners, 1)
         let dofs = max(2 * model.maxWorldDofs, potentialJointRows(model))

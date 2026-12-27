@@ -1275,50 +1275,84 @@ public final class ColoredSolver {
         sparseScratchMapped = false
     }
 
+    /// Validates intervals, step capacity, and ensures sparse scratch pages are mapped before
+    /// acquiring `inFlight` in a multi-bucket `ColoredBatchedSolver.step()`.
+    package func prepareEncodedFrame() throws {
+        try validateAmortizationIntervals()
+        try checkStepCapacity()
+        try ensureSparseScratchPagesMapped()
+    }
+
+    package func acquireInFlight() {
+        inFlight.wait()
+    }
+
+    package func releaseInFlight() {
+        inFlight.signal()
+    }
+
     /// Encodes one full frame of this solver into a caller-supplied command buffer (and optional
     /// compute encoder), advancing frame clocks and observations without committing.
+    /// When `manageInFlight` is `true` (standalone external command buffer), acquires `inFlight`
+    /// before writing the parameter ring slot and attaches a completion handler to signal it.
     package func encodeFrame(
         into commandBuffer: MTLCommandBuffer,
         encoder existingEncoder: MTLComputeCommandEncoder? = nil,
         useExternalQueueHeaps: Bool = false,
-        syncSparseEvent: Bool = true
+        syncSparseEvent: Bool = true,
+        manageInFlight: Bool = true
     ) throws {
         try validateAmortizationIntervals()
-        try checkStepCapacity()
-        if syncSparseEvent {
-            try ensureSparseScratchMapped(for: commandBuffer)
-        } else {
-            try ensureSparseScratchPagesMapped()
+        var acquired = false
+        if manageInFlight {
+            inFlight.wait()
+            acquired = true
         }
-        let encoder: MTLComputeCommandEncoder
-        let ownsEncoder: Bool
-        if let existingEncoder {
-            encoder = existingEncoder
-            ownsEncoder = false
-        } else {
-            guard let created = commandBuffer.makeComputeCommandEncoder() else {
-                throw ColoredSolverError.device("no compute command encoder")
+        do {
+            try checkStepCapacity()
+            if syncSparseEvent {
+                try ensureSparseScratchMapped(for: commandBuffer)
+            } else {
+                try ensureSparseScratchPagesMapped()
             }
-            created.label = "colored step"
-            encoder = created
-            ownsEncoder = true
+            let encoder: MTLComputeCommandEncoder
+            let ownsEncoder: Bool
+            if let existingEncoder {
+                encoder = existingEncoder
+                ownsEncoder = false
+            } else {
+                guard let created = commandBuffer.makeComputeCommandEncoder() else {
+                    throw ColoredSolverError.device("no compute command encoder")
+                }
+                created.label = "colored step"
+                encoder = created
+                ownsEncoder = true
+            }
+            if useExternalQueueHeaps {
+                useSparseHeaps(on: encoder)
+            }
+            chooseDispatchSizes()
+            let block = frame % (Self.framesInFlight + 1)
+            for substep in 0..<substeps {
+                let slot = block * ColoredScenePacker.Capacity.substeps + substep
+                encodeSubstep(substep, parameterBuffer: parameters, parameterSlot: slot, into: encoder)
+            }
+            if ownsEncoder {
+                encoder.endEncoding()
+            }
+            if manageInFlight {
+                commandBuffer.addCompletedHandler { [weak self] _ in
+                    self?.inFlight.signal()
+                }
+            }
+            recordObservationClock()
+            frame += 1
+            phase += frameDuration
+            time += frameDuration
+        } catch {
+            if acquired { inFlight.signal() }
+            throw error
         }
-        if useExternalQueueHeaps {
-            useSparseHeaps(on: encoder)
-        }
-        chooseDispatchSizes()
-        let block = frame % (Self.framesInFlight + 1)
-        for substep in 0..<substeps {
-            let slot = block * ColoredScenePacker.Capacity.substeps + substep
-            encodeSubstep(substep, parameterBuffer: parameters, parameterSlot: slot, into: encoder)
-        }
-        if ownsEncoder {
-            encoder.endEncoding()
-        }
-        recordObservationClock()
-        frame += 1
-        phase += frameDuration
-        time += frameDuration
     }
 
     /// Encodes and commits one frame; returns without waiting for the GPU. Blocks only when the

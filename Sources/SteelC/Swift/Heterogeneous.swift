@@ -86,13 +86,16 @@ extension SteelModelBuilder {
                 if desc.target_ke > 0 || desc.target_kd > 0 {
                     dof.drive = .init(
                         stiffness: Double(desc.target_ke), damping: Double(desc.target_kd),
-                        maxForce: desc.effort_limit.isFinite ? Double(desc.effort_limit) : nil)
+                        maxForce: (desc.effort_limit.isFinite && desc.effort_limit > 0) ? Double(desc.effort_limit) : nil)
                 }
                 dof.drive?.clampsExplicitEffort = desc.clamp_explicit_drive_effort != 0
                 joint.dofs = [dof]
             } else if kind == .ball {
                 for k in joint.dofs.indices {
                     joint.dofs[k].armature = Double(desc.armature)
+                    joint.dofs[k].passiveDamping = Double(desc.passive_damping)
+                    joint.dofs[k].friction = Double(desc.joint_friction)
+                    joint.dofs[k].frictionLoadCoefficient = Double(desc.joint_friction_load_coefficient)
                 }
             } else if desc.joint_type == STEEL_JOINT_D6 {
                 joint.dofs = desc.axes.map(\.sceneDof)
@@ -160,11 +163,13 @@ extension SteelModelBuilder {
         let groupRemap = Dictionary(uniqueKeysWithValues: sortedNonzeroGroups.enumerated().map { ($0.element, $0.offset + 1) })
         var nextWildcardGroup = -1
 
+        let defaultContactGap = Double(SteelOptions().contactMargin) * 0.5
+
         if ground.enabled {
             var plane = SceneDescription.Shape.ground(friction: Double(ground.friction))
             plane.material.restitution = Double(ground.restitution)
             plane.adhesion = Double(groundAdhesion)
-            if let gap = groundContactGap { plane.gap = Double(gap) }
+            plane.gap = groundContactGap.map(Double.init) ?? defaultContactGap
             plane.surfaceMargin = Double(groundSurfaceMargin)
             plane.minTorsionalPatchRadius = Double(groundTorsionRadius)
             plane.material.torsionalFriction = Double(groundAngularFriction.x)
@@ -198,7 +203,7 @@ extension SteelModelBuilder {
                 geometry: geom,
                 material: .init(friction: Double(s.friction), restitution: Double(s.restitution)))
             shape.adhesion = Double(s.adhesion)
-            if let gap = s.contactGap { shape.gap = Double(gap) }
+            shape.gap = s.contactGap.map(Double.init) ?? defaultContactGap
             shape.surfaceMargin = Double(s.surfaceMargin)
             shape.minTorsionalPatchRadius = Double(s.torsionRadius)
             shape.material.torsionalFriction = Double(s.angularFriction.x)

@@ -418,9 +418,10 @@ extension SteelCPUSolver {
         var stream = RigidContactStream(
             capacity:
                 capacity.maxContactPairsPerWorld * model.worldCount * 8)
-        let bodiesPerWorld = model.contactBodyOfShapeIsGlobal ? 0 : model.bodyCount / max(model.worldCount, 1)
+        let globalShape = model.contactBodyOfShapeIsGlobal || !model.isUniformWorldLayout
+        let bodiesPerWorld = globalShape ? 0 : model.bodyCount / max(model.worldCount, 1)
         func shape(of body: Int) -> Int32 {
-            let local = body % max(bodiesPerWorld, 1)
+            let local = globalShape ? body : (body % max(bodiesPerWorld, 1))
             guard model.contactShapeOfBody.indices.contains(local) else {
                 return Int32.min
             }

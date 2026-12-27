@@ -46,6 +46,8 @@ func steelClassify(_ error: Error) -> steel_status {
         switch error {
         case .unsupported: return steel_status(STEEL_ERROR_UNSUPPORTED)
         }
+    case is SceneCompileError: return steel_status(STEEL_ERROR_UNSUPPORTED_FEATURE)
+    case is SceneDescriptionError: return steel_status(STEEL_ERROR_INVALID_ARGUMENT)
     case is SteelMetalModelError: return steel_status(STEEL_ERROR_UNSUPPORTED)
     case is SteelInputError: return steel_status(STEEL_ERROR_INVALID_ARGUMENT)
     case is SteelShaderResourceError: return steel_status(STEEL_ERROR_METAL)
@@ -786,6 +788,10 @@ final class SteelSimulation {
 
     func setBucketInputs(_ enabled: Bool) throws {
         try synchronize()
+        if enabled && !bindings.isEmpty {
+            throw SteelCError.invalid(
+                "cannot enable bucket inputs while device input bindings are pending; step first")
+        }
         useBucketInputs = enabled
     }
 
@@ -803,6 +809,7 @@ final class SteelSimulation {
             case .serial(let serial, _): return serial
             case .batched(let batched, _):
                 if batched.buckets.count == 1 && batched.unifiedState.isZeroCopyAlias {
+                    try batched.synchronize()
                     return batched.buckets[0].residentSolver
                 }
                 throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "this operation requires a single-bucket homogeneous simulation")
@@ -952,20 +959,38 @@ final class SteelSimulation {
                 descCopy.solver.options = options
                 descCopy.solver.articulatedContactResponse = response
                 descCopy.solver.solveMode = mode
-                let compiledBatch = try SceneCompiler.compileBatched(
-                    descCopy,
-                    options: SceneCompileOptions(lenient: imported.lenient, contacts: contacts))
+                let compiledBatch: CompiledBatchScene
+                do {
+                    compiledBatch = try SceneCompiler.compileBatched(
+                        descCopy,
+                        options: SceneCompileOptions(lenient: imported.lenient, contacts: contacts))
+                } catch let error as SceneCompileError {
+                    throw SteelCError(
+                        Int32(STEEL_ERROR_UNSUPPORTED_FEATURE),
+                        "unsupported feature \(error.feature.rawValue) at \(error.issue.location): \(error.issue.detail)",
+                        element: error.issue.location)
+                } catch let error as SceneDescriptionError {
+                    throw SteelCError(Int32(STEEL_ERROR_INVALID_ARGUMENT), error.description, element: error.path)
+                }
                 let firstModel = compiledBatch.buckets[0].compiled.model
-                let cap: SteelCapacity? = (desc.max_rows_per_world != 0 || desc.max_contact_pairs_per_world != 0 || familyLimits != nil)
-                    ? resolvedCapacity(for: firstModel) : nil
+                let capOverride: CompiledBatchScene.CapacityOverride? =
+                    (desc.max_rows_per_world != 0 || desc.max_contact_pairs_per_world != 0 || familyLimits != nil)
+                    ? CompiledBatchScene.CapacityOverride(
+                        maxRowsPerWorld: desc.max_rows_per_world == 0 ? nil : Int(desc.max_rows_per_world),
+                        maxContactPairsPerWorld: desc.max_contact_pairs_per_world == 0 ? nil : Int(desc.max_contact_pairs_per_world),
+                        constraintFamilies: familyLimits)
+                    : nil
                 let batchedSolver = try compiledBatch.makeResidentSolver(
                     device: device,
                     configuration: configuration,
-                    capacity: cap,
+                    capacityOverride: capOverride,
                     failurePolicy: policy)
                 let resolvedContacts: steel_contacts = compiledBatch.plan.resolvedContactSource == .producer
                     ? steel_contacts(STEEL_CONTACTS_PIPELINE) : steel_contacts(STEEL_CONTACTS_BUILT_IN)
                 backend = .batched(batchedSolver, contacts: resolvedContacts)
+                if batchedSolver.unifiedState.isZeroCopyAlias {
+                    principalRotation = compiledBatch.buckets[0].compiled.principalRotation
+                }
                 links = builder.links
                 shapeLinks = builder.shapeLinks
                 names = builder.names
@@ -1143,10 +1168,24 @@ final class SteelSimulation {
         }
         guard desc.iterations >= 1 else { throw SteelCError.invalid("iterations must be at least 1") }
         let mode = try desc.resolvedSolveMode()
-        let hasClosures = builders.contains { !$0.closures.isEmpty }
-        let (response, requestedOptions) = try desc.solverSettings(
+        let hasClosures = builders.contains {
+            !$0.closures.isEmpty || ($0.imported?.description.joints.contains(where: \.isLoopClosure) == true)
+        }
+        let hasCableLinks = builders.contains { b in
+            b.links.contains { $0.desc.joint_type == STEEL_JOINT_CABLE }
+                || (b.imported?.description.joints.contains {
+                    if case .cable = $0.kind { return true }
+                    return false
+                } == true)
+        }
+        let (rawResponse, requestedOptions) = try desc.solverSettings(
             scene: builders.first?.imported?.description, mode: mode, closureWarmStart: closureWarmStart,
             builderHasClosures: hasClosures)
+        let response: SteelArticulatedContactResponse =
+            (desc.contact_response == steel_contact_response(STEEL_RESPONSE_AUTO)
+                && mode == .serial && hasCableLinks && !hasClosures)
+            ? .propagation
+            : rawResponse
         let familyLimits = try desc.constraintFamilyLimits() ?? requestedOptions.constraintFamilies
         if familyLimits?.propagation != nil && response != .propagation {
             throw SteelCError.invalid("propagation_constraint_max requires the propagation response")
@@ -1199,33 +1238,42 @@ final class SteelSimulation {
                 }
             }
         }
-        var combined = try SceneDescription.combining(worldScenes, name: "steel_heterogeneous")
-        combined.solver.options = options
-        combined.solver.articulatedContactResponse = response
-        combined.solver.solveMode = mode
-        let compiledBatch = try SceneCompiler.compileBatched(
-            combined,
-            options: SceneCompileOptions(lenient: anyLenient, contacts: contacts))
-        let firstModel = compiledBatch.buckets[0].compiled.model
-        let cap: SteelCapacity?
-        if desc.max_rows_per_world != 0 || desc.max_contact_pairs_per_world != 0 || familyLimits != nil {
-            let auto = SteelCapacity.recommended(for: firstModel, constraintFamilies: familyLimits)
-            cap = SteelCapacity(
-                maxRowsPerWorld: desc.max_rows_per_world == 0 ? auto.maxRowsPerWorld : Int(desc.max_rows_per_world),
-                maxContactPairsPerWorld: desc.max_contact_pairs_per_world == 0
-                    ? auto.maxContactPairsPerWorld : Int(desc.max_contact_pairs_per_world),
-                constraintFamilies: familyLimits)
-        } else {
-            cap = nil
+        let compiledBatch: CompiledBatchScene
+        do {
+            var combined = try SceneDescription.combining(worldScenes, name: "steel_heterogeneous")
+            combined.solver.options = options
+            combined.solver.articulatedContactResponse = response
+            combined.solver.solveMode = mode
+            compiledBatch = try SceneCompiler.compileBatched(
+                combined,
+                options: SceneCompileOptions(lenient: anyLenient, contacts: contacts))
+        } catch let error as SceneCompileError {
+            throw SteelCError(
+                Int32(STEEL_ERROR_UNSUPPORTED_FEATURE),
+                "unsupported feature \(error.feature.rawValue) at \(error.issue.location): \(error.issue.detail)",
+                element: error.issue.location)
+        } catch let error as SceneDescriptionError {
+            throw SteelCError(Int32(STEEL_ERROR_INVALID_ARGUMENT), error.description, element: error.path)
         }
+        let firstModel = compiledBatch.buckets[0].compiled.model
+        let capOverride: CompiledBatchScene.CapacityOverride? =
+            (desc.max_rows_per_world != 0 || desc.max_contact_pairs_per_world != 0 || familyLimits != nil)
+            ? CompiledBatchScene.CapacityOverride(
+                maxRowsPerWorld: desc.max_rows_per_world == 0 ? nil : Int(desc.max_rows_per_world),
+                maxContactPairsPerWorld: desc.max_contact_pairs_per_world == 0 ? nil : Int(desc.max_contact_pairs_per_world),
+                constraintFamilies: familyLimits)
+            : nil
         let batchedSolver = try compiledBatch.makeResidentSolver(
             device: device,
             configuration: configuration,
-            capacity: cap,
+            capacityOverride: capOverride,
             failurePolicy: policy)
         let resolvedContacts: steel_contacts = compiledBatch.plan.resolvedContactSource == .producer
             ? steel_contacts(STEEL_CONTACTS_PIPELINE) : steel_contacts(STEEL_CONTACTS_BUILT_IN)
         backend = .batched(batchedSolver, contacts: resolvedContacts)
+        if batchedSolver.unifiedState.isZeroCopyAlias {
+            principalRotation = compiledBatch.buckets[0].compiled.principalRotation
+        }
         links = builders[0].links
         shapeLinks = builders[0].shapeLinks
         names = builders[0].names
@@ -1305,7 +1353,14 @@ final class SteelSimulation {
                 batched.enableBodyWrenches()
                 return (u.controls, 3 * dofBlock, uniform ? [worlds, linksPerWorld, 6] : [u.totalBodies, 6], inputWritable)
             case STEEL_BUFFER_BODY_PARENT_F:
-                throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "body_parent_f is exposed per bucket on heterogeneous sims")
+                if batched.unifiedState.isZeroCopyAlias, let bucket = batched.buckets.first {
+                    guard observables.contains(.bodyParentForce),
+                          let buffer = bucket.residentSolver.bodyParentForceBuffer else {
+                        throw SteelCError.invalid("body_parent_f was not requested at construction")
+                    }
+                    return (buffer, 0, uniform ? [worlds, linksPerWorld, 6] : [u.totalBodies, 6], false)
+                }
+                throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "body_parent_f is exposed per bucket on multi-bucket heterogeneous sims")
             default:
                 throw SteelCError.invalid("unknown buffer id \(id)")
             }
@@ -1434,8 +1489,11 @@ final class SteelSimulation {
                 try batched.run(steps: substeps, dt: dt, syncUnifiedInputs: !useBucketInputs)
                 return
             }
-            // Drain any prior in-flight async/encoded command before reserving producers for a new command.
+            // Drain any prior in-flight async/encoded command and pre-map full sparse capacity
+            // BEFORE creating the command buffer so newly allocated placement heaps are committed
+            // to the queue residency set before the command buffer begins encoding.
             try batched.synchronize()
+            try batched.ensureFullSparseCapacity()
             guard let command = batched.queue.makeCommandBuffer() else {
                 throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot create a Metal command buffer")
             }
@@ -1561,6 +1619,30 @@ final class SteelSimulation {
         let coordinates = try source(q), velocities = try qd.map { try source($0) }
         if let colored {
             try colored.writeState(target, worlds: selected, coordinates: coordinates, velocities: velocities, dt: dt)
+        } else if let batched {
+            if batched.unifiedState.isZeroCopyAlias && batched.buckets.count == 1 {
+                try resident.writeState(target, worlds: selected, coordinates: coordinates, velocities: velocities)
+                if slot == STEEL_STATE_CURRENT { invalidateEndpoints(in: selected) }
+                return
+            }
+            guard case .host(let qValues) = coordinates else {
+                throw SteelCError(
+                    Int32(STEEL_ERROR_UNSUPPORTED),
+                    "device-buffer write_state requires a single-bucket homogeneous simulation; pass host arrays for multi-bucket or ragged sims")
+            }
+            let qdValues: [Float]?
+            if let velocities {
+                guard case .host(let values) = velocities else {
+                    throw SteelCError(
+                        Int32(STEEL_ERROR_UNSUPPORTED),
+                        "device-buffer write_state requires a single-bucket homogeneous simulation; pass host arrays for multi-bucket or ragged sims")
+                }
+                qdValues = values
+            } else {
+                qdValues = nil
+            }
+            try batched.writeState(target, worlds: selected, q: qValues, qd: qdValues)
+            if slot == STEEL_STATE_CURRENT { invalidateEndpoints(in: selected) }
         } else {
             try resident.writeState(target, worlds: selected, coordinates: coordinates, velocities: velocities)
             if slot == STEEL_STATE_CURRENT { invalidateEndpoints(in: selected) }
@@ -1939,11 +2021,29 @@ extension SteelSimulation {
         info.joint_type = record.desc.joint_type
         info.parent = Int32(record.parent)
         info.articulation = UInt32(record.articulation)
-        // Steel joint j of world 0 is model-wide link j.
-        info.coord_start = UInt32(model.jointQStart[link])
-        info.coord_count = UInt32(model.jointQStart[link + 1] - model.jointQStart[link])
-        info.dof_start = UInt32(model.jointQdStart[link])
-        info.dof_count = UInt32(model.jointQdStart[link + 1] - model.jointQdStart[link])
+        // Steel joint j of user world 0 is model-wide link j (for batched sims, look up
+        // user world 0 in its actual compiled bucket rather than assuming bucket 0 holds world 0).
+        if let batched {
+            let loc = batched.compiled.plan.bucketOfWorld[0]
+            let bm = batched.buckets[loc.bucket].compiled.model
+            let jBase = Int(bm.worldJointStart[loc.localWorld])
+            let jEnd = Int(bm.worldJointStart[loc.localWorld + 1])
+            let qBase = Int(bm.worldCoordStart[loc.localWorld])
+            let dBase = Int(bm.worldDofStart[loc.localWorld])
+            let j = jBase + link
+            guard j < jEnd else {
+                throw SteelCError.invalid("link \(link) is outside world 0 joint range 0..<\(jEnd - jBase)")
+            }
+            info.coord_start = UInt32(Int(bm.jointQStart[j]) - qBase)
+            info.coord_count = UInt32(bm.jointQStart[j + 1] - bm.jointQStart[j])
+            info.dof_start = UInt32(Int(bm.jointQdStart[j]) - dBase)
+            info.dof_count = UInt32(bm.jointQdStart[j + 1] - bm.jointQdStart[j])
+        } else {
+            info.coord_start = UInt32(model.jointQStart[link])
+            info.coord_count = UInt32(model.jointQStart[link + 1] - model.jointQStart[link])
+            info.dof_start = UInt32(model.jointQdStart[link])
+            info.dof_count = UInt32(model.jointQdStart[link + 1] - model.jointQdStart[link])
+        }
         info.shape_count = UInt32(shapeLinks.filter { $0 == link }.count)
         info.driven = (record.desc.target_ke != 0 || record.desc.target_kd != 0
             || record.desc.axes.contains { $0.target_ke != 0 || $0.target_kd != 0 }) ? 1 : 0

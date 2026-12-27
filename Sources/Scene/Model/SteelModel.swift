@@ -628,9 +628,23 @@ public struct SteelCapacity: Sendable, Equatable {
         constraintFamilies: SteelConstraintFamilyLimits? = nil
     ) -> SteelCapacity {
         let worlds = max(model.worldCount, 1)
-        let bodies = max(1, model.bodyCount / worlds)
-        let dofs = max(1, model.dofCount / worlds)
-        let colliders = max(bodies, model.contactBodyOfShape.count / worlds)
+        let bodies = max(1, model.maxWorldBodies)
+        let dofs = max(1, model.maxWorldDofs)
+        let maxColliders: Int
+        if model.contactBodyOfShapeIsGlobal && !model.contactBodyOfShape.isEmpty {
+            var counts = [Int](repeating: 0, count: worlds)
+            for b in model.contactBodyOfShape {
+                let bi = Int(b)
+                if bi >= 0 && bi < model.bodyWorld.count {
+                    let w = Int(model.bodyWorld[bi])
+                    if w >= 0 && w < worlds { counts[w] += 1 }
+                }
+            }
+            maxColliders = counts.max() ?? 0
+        } else {
+            maxColliders = model.contactBodyOfShape.count / worlds
+        }
+        let colliders = max(bodies, maxColliders)
         let rows: Int
         let pairs: Int
         if #available(macOS 26.0, iOS 26.0, *) {
@@ -1653,27 +1667,85 @@ public struct SteelModel: Sendable {
         maxWorldBodies = maxWorldBodiesAcc
         maxWorldArticulations = maxWorldArtsAcc
 
-        // Uniform layout check across all worlds.
+        // Uniform layout check across all worlds: counts AND per-world articulation, joint,
+        // body-shape-presence, and closure topology must match world 0 identically so
+        // equal-count heterogeneous worlds in a CSR bucket never take uniform-world fast paths.
         if worlds <= 1 {
             isUniformWorldLayout = true
         } else {
-            let a0 = worldArticulationStart[1] - worldArticulationStart[0]
-            let b0 = worldBodyStart[1] - worldBodyStart[0]
-            let j0 = worldJointStart[1] - worldJointStart[0]
-            let q0 = worldCoordStart[1] - worldCoordStart[0]
-            let d0 = worldDofStart[1] - worldDofStart[0]
-            let c0 = closureWorldStart[1] - closureWorldStart[0]
+            let a0 = Int(worldArticulationStart[1] - worldArticulationStart[0])
+            let b0 = Int(worldBodyStart[1] - worldBodyStart[0])
+            let j0 = Int(worldJointStart[1] - worldJointStart[0])
+            let q0 = Int(worldCoordStart[1] - worldCoordStart[0])
+            let d0 = Int(worldDofStart[1] - worldDofStart[0])
+            let c0 = Int(closureWorldStart[1] - closureWorldStart[0])
             var uniform = true
-            for w in 1..<worlds {
-                if (worldArticulationStart[w + 1] - worldArticulationStart[w]) != a0
-                    || (worldBodyStart[w + 1] - worldBodyStart[w]) != b0
-                    || (worldJointStart[w + 1] - worldJointStart[w]) != j0
-                    || (worldCoordStart[w + 1] - worldCoordStart[w]) != q0
-                    || (worldDofStart[w + 1] - worldDofStart[w]) != d0
-                    || (closureWorldStart[w + 1] - closureWorldStart[w]) != c0
+            worldCheck: for w in 1..<worlds {
+                let aBase = Int(worldArticulationStart[w])
+                let bBase = Int(worldBodyStart[w])
+                let jBase = Int(worldJointStart[w])
+                let qBase = Int(worldCoordStart[w])
+                let dBase = Int(worldDofStart[w])
+                let cBase = Int(closureWorldStart[w])
+                if Int(worldArticulationStart[w + 1]) - aBase != a0
+                    || Int(worldBodyStart[w + 1]) - bBase != b0
+                    || Int(worldJointStart[w + 1]) - jBase != j0
+                    || Int(worldCoordStart[w + 1]) - qBase != q0
+                    || Int(worldDofStart[w + 1]) - dBase != d0
+                    || Int(closureWorldStart[w + 1]) - cBase != c0
                 {
                     uniform = false
-                    break
+                    break worldCheck
+                }
+                for la in 0..<a0 {
+                    let a = aBase + la
+                    if articulationDofCount[a] != articulationDofCount[la]
+                        || (articulationJointStart[a + 1] - articulationJointStart[a])
+                            != (articulationJointStart[la + 1] - articulationJointStart[la])
+                        || (articulationDofStart[a] - Int32(dBase)) != articulationDofStart[la]
+                    {
+                        uniform = false
+                        break worldCheck
+                    }
+                }
+                for lj in 0..<j0 {
+                    let j = jBase + lj
+                    let pW = jointParent[j] < 0 ? Int32(-1) : (jointParent[j] - Int32(bBase))
+                    let p0 = jointParent[lj]
+                    if jointType[j] != jointType[lj]
+                        || pW != p0
+                        || (jointChild[j] - Int32(bBase)) != jointChild[lj]
+                        || (jointQStart[j] - Int32(qBase)) != jointQStart[lj]
+                        || (jointQdStart[j] - Int32(dBase)) != jointQdStart[lj]
+                        || jointD6LinearDofCount[j] != jointD6LinearDofCount[lj]
+                        || (jointQStart[j + 1] - jointQStart[j]) != (jointQStart[lj + 1] - jointQStart[lj])
+                        || (jointQdStart[j + 1] - jointQdStart[j]) != (jointQdStart[lj + 1] - jointQdStart[lj])
+                    {
+                        uniform = false
+                        break worldCheck
+                    }
+                }
+                for lb in 0..<b0 {
+                    let hasShapeW = bodyShape[bBase + lb] != .none
+                    let hasShape0 = bodyShape[lb] != .none
+                    if hasShapeW != hasShape0 {
+                        uniform = false
+                        break worldCheck
+                    }
+                }
+                for lc in 0..<c0 {
+                    let c = cBase + lc
+                    let aW = closureBodyA[c] < 0 ? Int32(-1) : (closureBodyA[c] - Int32(bBase))
+                    let bW = closureBodyB[c] < 0 ? Int32(-1) : (closureBodyB[c] - Int32(bBase))
+                    if closureLockRotation[c] != closureLockRotation[lc]
+                        || closureIsCable[c] != closureIsCable[lc]
+                        || (closureHingeAxisA[c] == .zero) != (closureHingeAxisA[lc] == .zero)
+                        || aW != closureBodyA[lc]
+                        || bW != closureBodyB[lc]
+                    {
+                        uniform = false
+                        break worldCheck
+                    }
                 }
             }
             isUniformWorldLayout = uniform

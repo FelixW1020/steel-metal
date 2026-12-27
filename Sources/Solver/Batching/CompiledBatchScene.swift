@@ -52,6 +52,23 @@ public struct CompiledBatchScene {
         plan.isSingleHomogeneousBucket && buckets.count == 1
     }
 
+    /// Optional per-field capacity overrides applied to each bucket on top of its own compiled
+    /// `scene.capacity` (leaving unspecified fields at each bucket's natural budget).
+    public struct CapacityOverride: Sendable {
+        public var maxRowsPerWorld: Int?
+        public var maxContactPairsPerWorld: Int?
+        public var constraintFamilies: SteelConstraintFamilyLimits?
+        public init(
+            maxRowsPerWorld: Int? = nil,
+            maxContactPairsPerWorld: Int? = nil,
+            constraintFamilies: SteelConstraintFamilyLimits? = nil
+        ) {
+            self.maxRowsPerWorld = maxRowsPerWorld
+            self.maxContactPairsPerWorld = maxContactPairsPerWorld
+            self.constraintFamilies = constraintFamilies
+        }
+    }
+
     /// Construct a GPU-resident batched solver sharing ONE `MTLCommandQueue`, ONE Metal 4
     /// `MetalSparseContext` / `MetalSparseHeapPool`, and ONE `SharedCollisionAssetStore` across
     /// all buckets.
@@ -59,6 +76,7 @@ public struct CompiledBatchScene {
         device: MTLDevice? = nil,
         configuration: SteelSolverConfiguration? = nil,
         capacity: SteelCapacity? = nil,
+        capacityOverride: CapacityOverride? = nil,
         failurePolicy: SteelResidentFailurePolicy = .strict,
         maxPairsPerBody: Int = RigidContactBinding.defaultMaxPairsPerBody,
         maxContactPairsPerBody: Int = 12,
@@ -70,6 +88,7 @@ public struct CompiledBatchScene {
             device: device,
             configuration: configuration,
             capacity: capacity,
+            capacityOverride: capacityOverride,
             failurePolicy: failurePolicy,
             maxPairsPerBody: maxPairsPerBody,
             maxContactPairsPerBody: maxContactPairsPerBody,

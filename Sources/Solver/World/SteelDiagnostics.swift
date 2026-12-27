@@ -151,10 +151,12 @@ extension SteelMetalSolver {
             let byteCount = floatCount * MemoryLayout<Float>.stride
             if buffer.storageMode == .private {
                 guard let staging = device.makeBuffer(length: byteCount, options: .storageModeShared),
-                      let cmd = queue.makeCommandBuffer(),
-                      let blit = cmd.makeBlitCommandEncoder()
+                      let cmd = queue.makeCommandBuffer()
                 else { return [Float](repeating: 0, count: floatCount) }
                 syncSparseMappings(to: cmd)
+                guard let blit = cmd.makeBlitCommandEncoder() else {
+                    return [Float](repeating: 0, count: floatCount)
+                }
                 blit.copy(from: buffer, sourceOffset: 0, to: staging, destinationOffset: 0, size: byteCount)
                 blit.endEncoding()
                 cmd.commit()

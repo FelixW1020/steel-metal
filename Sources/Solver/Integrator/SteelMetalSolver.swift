@@ -2385,6 +2385,9 @@ public final class SteelMetalSolver {
         guard propagation == nil else {
             throw SteelConfigurationError.unsupported("constraint solution recording requires the immediate solver")
         }
+        guard !usesCompactRows && !isHeterogeneousWorlds else {
+            throw SteelConfigurationError.unsupported("constraint solution recording requires uniform non-compacted row layout")
+        }
         guard constraintSolutionTape == nil else {
             throw SteelConfigurationError.unsupported("nested constraint solution recording")
         }
@@ -4298,6 +4301,22 @@ public final class SteelMetalSolver {
         enc.setBuffer(pairIdentity, offset: 0, index: 29)
         dispatch(enc, pairScanK, threads: model.worldCount)
 
+        // When using compacted Y rows, compute prefix sums and check compact-Y sparse capacity
+        // BEFORE `frictionPatchFillK` mutates `bFrictionPatches` in place so a compact-Y abort
+        // cannot stamp `history.meta.x = P.stepIndex` and lose persistent friction anchors on replay.
+        func encodeRowDispatchArgs() {
+            enc.setComputePipelineState(rowDispatchArgs)
+            bindPositionParameters()
+            enc.setBuffer(bRowCount, offset: 0, index: 1)
+            enc.setBuffer(bRowDispatchArgs, offset: 0, index: 2)
+            enc.dispatchThreadgroups(
+                MTLSize(width: 1, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        }
+        if usesCompactRows {
+            encodeRowDispatchArgs()
+        }
+
         // Contact rows (steel_friction_patch_fill).
         bindPositionParameters()
         for (index, buffer) in [
@@ -4351,14 +4370,11 @@ public final class SteelMetalSolver {
                 threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
         }
         try splitStage("Steel response")
-        // Compute active-row indirect dispatch arguments from rowCount[0..<worldCount].
-        enc.setComputePipelineState(rowDispatchArgs)
-        bindPositionParameters()
-        enc.setBuffer(bRowCount, offset: 0, index: 1)
-        enc.setBuffer(bRowDispatchArgs, offset: 0, index: 2)
-        enc.dispatchThreadgroups(
-            MTLSize(width: 1, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        // Compute active-row indirect dispatch arguments from rowCount[0..<worldCount]
+        // (already computed before frictionPatchFillK when usesCompactRows && articulatedTorsionK == nil).
+        if !usesCompactRows || articulatedTorsionK != nil {
+            encodeRowDispatchArgs()
+        }
 
 
         // K4 response + rhs.

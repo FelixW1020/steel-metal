@@ -55,7 +55,9 @@ extension SteelModel {
     func builtInShapeID(body: Int) -> Int {
         let bodies = max(bodyCount / max(worldCount, 1), 1)
         if body >= 0 {
-            let local = body % bodies
+            let globalTable = (!isUniformWorldLayout || contactBodyOfShapeIsGlobal)
+                && contactShapeOfBody.count == bodyCount
+            let local = globalTable ? body : (body % bodies)
             return contactShapeOfBody.indices.contains(local) ? Int(contactShapeOfBody[local]) : local
         }
         if body == -1 { return groundContactShape >= 0 ? Int(groundContactShape) : bodies }

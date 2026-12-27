@@ -327,3 +327,58 @@ def test_heterogeneous_body_awake_auto_reset_gravity_wrench_switch_budget_and_er
                 assert "1 of 25 worlds" in msg, msg
                 assert "world 24" in msg, msg
             assert bool(sim.last_step_failures[24]) and not bool(sim.last_step_failures[:24].any())
+
+
+def test_round4_review_regressions():
+    """Cover cycle-free BucketView teardown, body_parent_f, ragged set_state, overflow & timing."""
+    import weakref
+
+    box095 = sm.free_box(height=0.095, mass=1.0)
+    chain2 = sm.pendulum_chain(2, length=0.25, mass=1.0)
+
+    # 1. Sim <-> BucketView must have no reference cycle (freed immediately without gc.collect()).
+    sim = sm.Sim({chain2: 24, box095: 1}, dt=0.01, substeps=1, contacts="pipeline",
+                 observables="body_parent_f")
+    ref = weakref.ref(sim)
+    _ = sim.buckets  # force BucketView creation
+    box_bucket = next(b for b in sim.buckets if b.worlds == 1)
+    sim.step()
+    pf = box_bucket.body_parent_f.numpy()
+    assert pf.shape == (1, 1, 6)
+    assert np.isfinite(pf).all()
+    assert sim.constraint_overflow.shape == (26,)
+    assert int(sim.constraint_overflow.sum()) == 0
+    assert sim.serial_gpu_seconds >= 0.0
+
+    # 2. Ragged targeted set_state & set_reset_state across worlds from distinct buckets!
+    sim.set_state(
+        joint_q=np.array([0.25, -0.35, 0.0, 0.0, 0.55, 0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        joint_qd=np.array([0.1, -0.2, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        worlds=[0, 24],
+    )
+    sim.set_reset_state(
+        joint_q=np.array([0.25, -0.35, 0.0, 0.0, 0.55, 0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        worlds=[0, 24],
+    )
+    q = sim.q.numpy()
+    assert abs(float(q[0]) - 0.25) < 1e-6
+    assert abs(float(q[48 + 2]) - 0.55) < 1e-6
+    sim.step()
+    mask = np.zeros(25, dtype=np.bool_)
+    mask[[0, 24]] = True
+    sim.reset(mask)
+    q_reset = sim.q.numpy()
+    assert abs(float(q_reset[0]) - 0.25) < 1e-5
+    assert abs(float(q_reset[48 + 2]) - 0.55) < 1e-5
+
+    del box_bucket
+    del sim
+    assert ref() is None, "Sim <-> BucketView cycle prevented immediate deallocation"
+
+    # 3. Single-bucket homogeneous batched sim exposes unified sim.body_parent_f.
+    with sm.Sim({box095: 2}, dt=0.01, substeps=1, contacts="pipeline", observables="body_parent_f") as hsim:
+        hsim.step()
+        hpf = hsim.body_parent_f.numpy()
+        assert hpf.shape == (2, 1, 6)
+        assert np.isfinite(hpf).all()
+

@@ -396,42 +396,74 @@ public final class ColoredBatchedSolver {
     /// returns a lightweight completion command buffer that completes once all buckets finish.
     @discardableResult
     public func step() throws -> MTLCommandBuffer {
+        // Validate every bucket and ensure sparse scratch pages are mapped before acquiring
+        // `inFlight` or mutating any bucket frame clock, so a mid-loop error never leaves
+        // buckets partially committed or desynchronized.
+        for bucket in buckets {
+            try bucket.prepareEncodedFrame()
+        }
+
         let useParallel = buckets.count > 1
             && bucketQueues.count > 1
             && ProcessInfo.processInfo.environment["STEEL_BATCH_SERIAL_QUEUES"] != "1"
+
+        var acquired = 0
+        var committed = false
+        for bucket in buckets {
+            bucket.acquireInFlight()
+            acquired += 1
+        }
+        defer {
+            if !committed {
+                for i in 0..<acquired {
+                    buckets[i].releaseInFlight()
+                }
+            }
+        }
+
         if !useParallel {
             guard let commandBuffer = queue.makeCommandBuffer() else {
                 throw ColoredSolverError.device("no command buffer")
             }
             commandBuffer.label = "steel colored batched frame"
-            for bucket in buckets {
-                try bucket.ensureSparseScratchMapped(for: commandBuffer)
+            if #available(macOS 26.0, iOS 26.0, *), let ctx = sparseContext as? MetalSparseContext {
+                ctx.syncBeforeSubmit(to: commandBuffer)
+            } else {
+                for bucket in buckets {
+                    try bucket.ensureSparseScratchMapped(for: commandBuffer)
+                }
             }
             guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
                 throw ColoredSolverError.device("no compute command encoder")
             }
             encoder.label = "steel colored batched"
-            for (i, bucket) in buckets.enumerated() {
-                encoder.pushDebugGroup("colored bucket \(i)")
-                try bucket.encodeFrame(into: commandBuffer, encoder: encoder, syncSparseEvent: false)
-                encoder.popDebugGroup()
+            do {
+                for (i, bucket) in buckets.enumerated() {
+                    encoder.pushDebugGroup("colored bucket \(i)")
+                    try bucket.encodeFrame(
+                        into: commandBuffer, encoder: encoder, syncSparseEvent: false, manageInFlight: false)
+                    encoder.popDebugGroup()
+                }
+                encoder.endEncoding()
+            } catch {
+                encoder.endEncoding()
+                throw error
             }
-            encoder.endEncoding()
+            let bucketsToRelease = self.buckets
+            commandBuffer.addCompletedHandler { _ in
+                for bucket in bucketsToRelease {
+                    bucket.releaseInFlight()
+                }
+            }
+            committed = true
             commandBuffer.commit()
             return commandBuffer
         }
 
-        // Map any lazy sparse scratch pages across all buckets, then flush ONE sparse event.
-        for bucket in buckets {
-            try bucket.ensureSparseScratchPagesMapped()
-        }
-        var sparseWaitVal: UInt64? = nil
-        if #available(macOS 26.0, iOS 26.0, *), let ctx = sparseContext as? MetalSparseContext {
-            sparseWaitVal = ctx.flushPendingMappings()
-        }
-
         stepEventGen += 1
         let gen = stepEventGen
+        var bucketCmds: [MTLCommandBuffer] = []
+        bucketCmds.reserveCapacity(buckets.count)
         for (i, bucket) in buckets.enumerated() {
             let q = bucketQueues[i % bucketQueues.count]
             guard let cmd = q.makeCommandBuffer() else {
@@ -439,14 +471,14 @@ public final class ColoredBatchedSolver {
             }
             cmd.label = "steel colored bucket \(i)"
             if #available(macOS 26.0, iOS 26.0, *),
-               let sv = sparseWaitVal,
                let ctx = sparseContext as? MetalSparseContext
             {
-                cmd.encodeWaitForEvent(ctx.sparseEvent, value: sv)
+                ctx.syncBeforeSubmit(to: cmd)
             }
-            try bucket.encodeFrame(into: cmd, encoder: nil, useExternalQueueHeaps: true, syncSparseEvent: false)
+            try bucket.encodeFrame(
+                into: cmd, encoder: nil, useExternalQueueHeaps: true, syncSparseEvent: false, manageInFlight: false)
             cmd.encodeSignalEvent(bucketDoneEvents[i], value: gen)
-            cmd.commit()
+            bucketCmds.append(cmd)
         }
 
         guard let joinCmd = queue.makeCommandBuffer() else {
@@ -456,6 +488,15 @@ public final class ColoredBatchedSolver {
         for i in buckets.indices {
             joinCmd.encodeWaitForEvent(bucketDoneEvents[i], value: gen)
         }
+        // All command buffers encoded successfully; attach completion handlers and commit atomically.
+        for (i, cmd) in bucketCmds.enumerated() {
+            let bucket = buckets[i]
+            cmd.addCompletedHandler { _ in
+                bucket.releaseInFlight()
+            }
+            cmd.commit()
+        }
+        committed = true
         joinCmd.commit()
         return joinCmd
     }

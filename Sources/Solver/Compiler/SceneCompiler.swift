@@ -296,7 +296,10 @@ struct CompileBuilder {
                 solverOptions.propagationInterval = 1
             }
         }
-        if options.allowHeterogeneousWorlds && !model.isUniformWorldLayout {
+        let differingExclusions = worlds.dropFirst().contains {
+            $0.exclusions != worlds[0].exclusions || $0.staticExclusions != worlds[0].staticExclusions
+        }
+        if options.allowHeterogeneousWorlds && (!model.isUniformWorldLayout || differingExclusions) {
             var globalExcl = Set<UInt64>()
             var globalStaticExcl = Set<UInt64>()
             for (w, world) in worlds.enumerated() {
@@ -340,7 +343,8 @@ struct CompileBuilder {
                 steelBodyOfSceneBody: steelBodyOfSceneBody,
                 options: solverOptions, model: &model)
         } else {
-            model.contactShapeOfBody = worlds[0].sceneBody.map { b in
+            let shapeBodies = model.isUniformWorldLayout ? worlds[0].sceneBody : sceneBodyOfSteelBody
+            model.contactShapeOfBody = shapeBodies.map { b in
                 plan.bodyShape[b].map { Int32($0.sceneShape) } ?? -1
             }
             try applyStatics(plan, model: &model)
@@ -449,6 +453,17 @@ struct CompileBuilder {
                 model.closureArmature[g] = closure.armature
                 model.closureDamping[g] = closure.passiveDamping
                 model.closureEnabled[g] = closure.enabled
+                if let cable = closure.cable {
+                    model.closureCableParentRot[g] = cable.parentAnchorRotation.normalized
+                    model.closureCableChildRot[g] = cable.childAnchorRotation.normalized
+                    model.closureCableRestQ[g] = cable.restRotation.normalized
+                    for k in 0..<6 {
+                        model.closureCableKe[g * 6 + k] = cable.stiffness[k]
+                        model.closureCableKd[g * 6 + k] = cable.damping[k]
+                    }
+                    model.closureCableDahlEpsMax[g] = cable.dahlEpsMax
+                    model.closureCableDahlTau[g] = cable.dahlTau
+                }
             }
         }
     }

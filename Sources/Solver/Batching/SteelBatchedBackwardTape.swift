@@ -57,25 +57,29 @@ public final class SteelBatchedBackwardTape {
         }
         let batched = first.batched
         let bucketCount = batched.buckets.count
-        let resolvedHistories = histories ?? (0..<bucketCount).map { _ in SteelEndpointHistory() }
+        let resolvedHistories = histories ?? batched.endpointHistories
         guard resolvedHistories.count == bucketCount else {
             throw SteelConfigurationError.unsupported("endpoint history count mismatch")
         }
         for tape in tapes {
-            for (b, bt) in tape.bucketTapes.enumerated() {
-                let step = UInt64(batched.buckets[b].residentSolver.stepCount)
-                bt.prepareEndpoint(history: resolvedHistories[b], step: step)
-            }
-            // Record one step across all buckets cleanly using per-bucket SteelBackwardTape.record
-            // coordinated via the batched orchestrator's single command buffer.
-            try tape.recordSingleStep(dt: dt)
+            try tape.recordSingleStep(dt: dt, histories: resolvedHistories)
         }
     }
 
     /// Records one substep across all buckets in a single multi-bucket GPU submission.
     public func recordSingleStep(dt: Float) throws {
+        try recordSingleStep(dt: dt, histories: batched.endpointHistories)
+    }
+
+    private func recordSingleStep(dt: Float, histories: [SteelEndpointHistory]) throws {
         try batched.synchronize()
         try steelValidateTimeStep(dt)
+        // Pre-map full sparse capacity so `batched.run` never replays the substep and double-captures.
+        for (b, bucket) in batched.buckets.enumerated() {
+            try bucket.residentSolver.bucketEnsureFullSparseCapacity()
+            let step = UInt64(bucket.residentSolver.stepCount)
+            bucketTapes[b].prepareEndpoint(history: histories[b], step: step)
+        }
         // Arm each bucket's native tape, then run one multi-bucket step.
         // We delegate to each bucket's SteelBackwardTape.record with a shared barrier step.
         if bucketTapes.count == 1 {

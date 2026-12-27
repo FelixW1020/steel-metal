@@ -406,9 +406,13 @@ public final class SteelResidentSolver {
         try checkUsable("shape material update")
         try steelValidateContactMaterial(friction: friction, restitution: restitution)
         let worlds = world.map { Set([$0]) } ?? Set(0..<model.worldCount)
-        guard body >= -1, body < model.bodyCount / model.worldCount,
-              worlds.allSatisfy({ (0..<model.worldCount).contains($0) }) else {
+        guard body >= -1, worlds.allSatisfy({ (0..<model.worldCount).contains($0) }) else {
             throw SteelConfigurationError.unsupported("invalid body or world for shape material")
+        }
+        if body >= 0 {
+            guard worlds.allSatisfy({ Int(model.worldBodyStart[$0]) + body < Int(model.worldBodyStart[$0 + 1]) }) else {
+                throw SteelConfigurationError.unsupported("invalid body or world for shape material")
+            }
         }
         if solver.rodTree != nil, let r = restitution, r > 0 {
             throw SteelConfigurationError.unsupported("nonzero restitution is not supported on the active RodTree fast path; rebuild the solver")
@@ -603,6 +607,7 @@ public final class SteelResidentSolver {
     /// Producer checks and the failure policy for the runs since the
     /// diagnostics were last cleared.
     private func completeRuns() throws {
+        lastRunFailures = []
         if let preparation {
             let errorBits = preparation.errors.contents().assumingMemoryBound(to: UInt32.self).pointee
             if errorBits & 16 != 0 { stickyLegacyCapacity = .init(repeating: 8, count: model.worldCount + 1) }
@@ -702,6 +707,7 @@ public final class SteelResidentSolver {
         guard let encoder = command.makeComputeCommandEncoder() else {
             throw SteelMetalRunError.commandEncoderUnavailable
         }
+        solver.useSparseResources(on: encoder)
         producer?.useRigidSparseResources(on: encoder)
         return encoder
     }
@@ -836,6 +842,9 @@ public final class SteelResidentSolver {
         coordinates: SteelResidentSource, velocities: SteelResidentSource?
     ) throws {
         try checkUsable("state write")
+        guard model.isUniformWorldLayout else {
+            throw SteelResidentError.unsupported("writeState requires a uniform world layout; use writeWorldState for heterogeneous worlds")
+        }
         try checkWorlds(worlds, "state write")
         guard !worlds.isEmpty else { return }
         let rows = worlds.count
@@ -1434,10 +1443,10 @@ public final class SteelResidentSolver {
             }
         } catch {
             try producer?.cancelRigidEncoding(command)
-            solver.stepCounter = oldCounter
-            solver.simulationTime = oldTime
-            solver.massFactorTimeStep = oldFactorTimeStep
-            solver.pendingMassWorlds = oldPendingMassWorlds
+            solver.stepCounter = oldCounter + startStep
+            solver.simulationTime = oldTime + Double(startStep) * Double(dt)
+            solver.massFactorTimeStep = startStep == 0 ? oldFactorTimeStep : dt
+            if startStep == 0 { solver.pendingMassWorlds = oldPendingMassWorlds }
             throw error  // unsubmitted command is discarded; state/history unchanged
         }
         if let completionEvent { realCommand.encodeSignalEvent(completionEvent, value: UInt64(solver.stepCounter)) }
@@ -1598,6 +1607,7 @@ public final class SteelResidentSolver {
         for command in inFlight { command.waitUntilCompleted() }
         inFlight = []
         unsyncedRuns = false
+        pendingSparseRun = nil
         try solver.uploadChecked(state, resetSolverHistory: true)
         preparation?.resetHistory()
         for (source, target) in [(solver.bQ, resetQ), (solver.bQd, resetQd)] {
@@ -1666,19 +1676,23 @@ public final class SteelResidentSolver {
         producer?.setRigidContactTimeStep(dt * Float(snapshot.contactInterval))
     }
 
-    package func bucketEncodeClearDiagnostics(into clear: MTLBlitCommandEncoder) {
-        var diagnostics = [solver.bRunDiagnostics, solver.bInvalidExternalContact]
-        if let preparation { diagnostics.append(preparation.errors) }
-        if let contactGuard {
-            diagnostics.append(contactGuard.diagnostics)
-            contactGuard.encodeClearCounts(into: clear)
-        }
+    package func bucketEncodeClearDiagnostics(
+        into clear: MTLBlitCommandEncoder,
+        clearRunDiagnostics: Bool = true
+    ) {
         let growWordOffset = model.worldCount * 4 * 4
         clear.fill(buffer: solver.bRowCount, range: growWordOffset..<(growWordOffset + 4), value: 0)
         clear.fill(buffer: solver.bRowCount, range: (growWordOffset + 4)..<(growWordOffset + 8), value: 0xff)
         if solver.usesCompactRows {
             let compactOffset = (model.worldCount * 5 + 3) * 4
             clear.fill(buffer: solver.bRowCount, range: compactOffset..<(compactOffset + 4), value: 0)
+        }
+        guard clearRunDiagnostics else { return }
+        var diagnostics = [solver.bRunDiagnostics, solver.bInvalidExternalContact]
+        if let preparation { diagnostics.append(preparation.errors) }
+        if let contactGuard {
+            diagnostics.append(contactGuard.diagnostics)
+            contactGuard.encodeClearCounts(into: clear)
         }
         for buffer in diagnostics { clear.fill(buffer: buffer, range: 0..<buffer.length, value: 0) }
     }
@@ -1720,6 +1734,7 @@ public final class SteelResidentSolver {
         totalSteps: Int,
         hasResetMask: Bool,
         collides: Bool,
+        publishesParentWrenches: Bool? = nil,
         snapshot: inout BatchRunSnapshot
     ) throws {
         if let batch, let preparation {
@@ -1734,7 +1749,7 @@ public final class SteelResidentSolver {
             contactInterval: snapshot.contactInterval,
             reusesContacts: !collides && producer != nil,
             posesPublished: collides,
-            publishesParentWrenches: step == totalSteps - 1,
+            publishesParentWrenches: publishesParentWrenches ?? (step == totalSteps - 1),
             contacts: snapshot.stepContacts)
         solver.massFactorTimeStep = dt
         solver.stepCounter += 1
@@ -1745,12 +1760,28 @@ public final class SteelResidentSolver {
         encodePoses(into: encoder)
     }
 
-    package func bucketCancelAttempt(snapshot: BatchRunSnapshot, command: MTLCommandBuffer) {
+    package func bucketEncodePublishWorldPoses(into encoder: MTLComputeCommandEncoder) {
+        publication.encode(into: encoder, time: solver.simulationTime,
+            localPoses: producer == nil ? nil : (bodyPositions, bodyRotations))
+    }
+
+    package func bucketEncodePublishLinkRotations(into encoder: MTLComputeCommandEncoder) {
+        var shape = SIMD2<UInt32>(UInt32(model.bodyCount), linkFrames == nil ? 0 : 1)
+        encoder.setComputePipelineState(solver.publishLinkRotations)
+        encoder.setBuffer(bodyRotations, offset: 0, index: 0)
+        encoder.setBuffer(linkFrames ?? bodyRotations, offset: 0, index: 1)
+        encoder.setBuffer(linkRotations, offset: 0, index: 2)
+        encoder.setBytes(&shape, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 3)
+        solver.dispatch(encoder, solver.publishLinkRotations, threads: model.bodyCount)
+    }
+
+    package func bucketCancelAttempt(snapshot: BatchRunSnapshot, dt: Float, command: MTLCommandBuffer) {
         try? producer?.cancelRigidEncoding(command)
-        solver.stepCounter = snapshot.oldCounter
-        solver.simulationTime = snapshot.oldTime
-        solver.massFactorTimeStep = snapshot.oldFactorTimeStep
-        solver.pendingMassWorlds = snapshot.oldPendingMassWorlds
+        let done = snapshot.nextStep
+        solver.stepCounter = snapshot.oldCounter + done
+        solver.simulationTime = snapshot.oldTime + Double(done) * Double(dt)
+        solver.massFactorTimeStep = done == 0 ? snapshot.oldFactorTimeStep : dt
+        if done == 0 { solver.pendingMassWorlds = snapshot.oldPendingMassWorlds }
     }
 
     package func bucketCheckSparseGrowAfterCommand(

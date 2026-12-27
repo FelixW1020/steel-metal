@@ -1231,10 +1231,12 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                 let matTailBytes = mappedOverflowRowCapacity * matStride
                 guard let recStaging = device.makeBuffer(length: recInlineBytes + recTailBytes, options: .storageModeShared),
                       let matStaging = device.makeBuffer(length: matInlineBytes + matTailBytes, options: .storageModeShared),
-                      let cmd = queue.makeCommandBuffer(),
-                      let blit = cmd.makeBlitCommandEncoder()
+                      let cmd = queue.makeCommandBuffer()
                 else { throw ProducerError.commandBufferUnavailable }
                 syncRigidSparseMappings(to: cmd)
+                guard let blit = cmd.makeBlitCommandEncoder() else {
+                    throw ProducerError.commandBufferUnavailable
+                }
                 blit.copy(from: records, sourceOffset: 0, to: recStaging, destinationOffset: 0, size: recInlineBytes)
                 blit.copy(from: materials, sourceOffset: 0, to: matStaging, destinationOffset: 0, size: matInlineBytes)
                 if overflowRowCapacity > 0 {

@@ -91,11 +91,12 @@ class Buffer:
     * ``__dlpack__``: any DLPack consumer that accepts Metal arrays.
     """
 
-    def __init__(self, sim: "Sim", name: str, desc: Optional[native.BufferDesc] = None):
+    def __init__(self, sim: "Sim | _NativeSim", name: str, desc: Optional[native.BufferDesc] = None):
+        owner = sim if isinstance(sim, _NativeSim) else sim._native
         if desc is None:
             desc = native.BufferDesc()
-            native.check(native.lib.steel_sim_get_buffer(sim._handle, native.BUFFER[name], ctypes.byref(desc)))
-        self._owner = sim._native  # not the Sim: arrays that keep this Buffer alive must not keep the Sim
+            native.check(native.lib.steel_sim_get_buffer(owner.handle, native.BUFFER[name], ctypes.byref(desc)))
+        self._owner = owner  # not the Sim: arrays that keep this Buffer alive must not keep the Sim
         self.name = name
         self.shape = tuple(int(desc.shape[i]) for i in range(desc.ndim))
         self.dtype = np.float32
@@ -106,7 +107,7 @@ class Buffer:
         self.byte_offset = int(desc.byte_offset)  # of element 0 in mtl_buffer
         count = int(np.prod(self.shape)) if self.shape else 0
         storage = (ctypes.c_float * max(count, 1)).from_address(self.address)
-        storage._steel_owner = sim._native  # numpy views keep the simulator's memory alive
+        storage._steel_owner = owner  # numpy views keep the simulator's memory alive
         view = np.ctypeslib.as_array(storage)[:count].reshape(self.shape)
         view.flags.writeable = self.writable
         self._numpy = view
@@ -168,7 +169,7 @@ class BucketView:
         wids = (ctypes.c_uint32 * max(int(info.world_count), 1))()
         native.check(native.lib.steel_sim_bucket_info(
             sim._handle, bucket_index, ctypes.byref(info), wids, int(info.world_count)))
-        self._sim = sim
+        self._owner = sim._native  # hold _NativeSim, never Sim, to avoid a Sim <-> BucketView reference cycle
         self.index = int(info.bucket_index)
         self.worlds = int(info.world_count)
         self.is_pure_homogeneous = bool(info.is_pure_homogeneous)
@@ -184,8 +185,8 @@ class BucketView:
                      "body_position", "body_rotation"):
             desc = native.BufferDesc()
             native.check(native.lib.steel_sim_bucket_buffer(
-                sim._handle, bucket_index, native.BUFFER[name], ctypes.byref(desc)))
-            self._buffers[name] = Buffer(sim, f"bucket[{bucket_index}].{name}", desc=desc)
+                self._owner.handle, bucket_index, native.BUFFER[name], ctypes.byref(desc)))
+            self._buffers[name] = Buffer(self._owner, f"bucket[{bucket_index}].{name}", desc=desc)
 
     def __repr__(self) -> str:
         kind = "pure" if self.is_pure_homogeneous else "csr"
@@ -223,22 +224,34 @@ class BucketView:
     @property
     def body_wrench(self) -> Buffer:
         """Per-bucket world-frame force xyz and torque xyz at each body COM."""
-        self._sim._check_open()
+        self._owner.check_open()
         if "body_wrench" not in self._buffers:
             desc = native.BufferDesc()
             native.check(native.lib.steel_sim_bucket_buffer(
-                self._sim._handle, self.index, native.BUFFER["body_wrench"], ctypes.byref(desc)))
-            self._buffers["body_wrench"] = Buffer(self._sim, f"bucket[{self.index}].body_wrench", desc=desc)
+                self._owner.handle, self.index, native.BUFFER["body_wrench"], ctypes.byref(desc)))
+            self._buffers["body_wrench"] = Buffer(self._owner, f"bucket[{self.index}].body_wrench", desc=desc)
         return self._buffers["body_wrench"]
 
+    @property
+    def body_parent_f(self) -> Buffer:
+        """Per-bucket reaction wrench on each link's parent joint (when requested via observables)."""
+        self._owner.check_open()
+        if "body_parent_f" not in self._buffers:
+            desc = native.BufferDesc()
+            native.check(native.lib.steel_sim_bucket_buffer(
+                self._owner.handle, self.index, native.BUFFER["body_parent_f"], ctypes.byref(desc)))
+            self._buffers["body_parent_f"] = Buffer(self._owner, f"bucket[{self.index}].body_parent_f", desc=desc)
+        return self._buffers["body_parent_f"]
+
     def _refresh_input_writability(self) -> None:
+        self._owner.check_open()
         for name in ("target_pos", "target_vel", "joint_torque", "body_wrench"):
             buf = self._buffers.get(name)
             if buf is None:
                 continue
             desc = native.BufferDesc()
             native.check(native.lib.steel_sim_bucket_buffer(
-                self._sim._handle, self.index, native.BUFFER[name], ctypes.byref(desc)))
+                self._owner.handle, self.index, native.BUFFER[name], ctypes.byref(desc)))
             buf._set_writable(bool(desc.writable))
 
     @property
@@ -665,7 +678,10 @@ class Sim:
             self.world_body_start = w_idx * self.links_per_world
         self._buffers = {name: Buffer(self, name) for name in self.OUTPUTS + self.INPUTS if name != "body_wrench"}
         if "body_parent_f" in names and self.is_homogeneous:
-            self._buffers["body_parent_f"] = Buffer(self, "body_parent_f")
+            try:
+                self._buffers["body_parent_f"] = Buffer(self, "body_parent_f")
+            except UnsupportedModelError:
+                pass  # Multi-bucket uniform batch: body_parent_f is accessed per bucket via sim.buckets[k].body_parent_f
         bucket_count_fn = getattr(native.lib, "steel_sim_bucket_count", None)
         if bucket_count_fn is not None:
             n_buckets = int(bucket_count_fn(self._handle))
@@ -1236,8 +1252,25 @@ class Sim:
         if indices.size == 0:
             return
         keep: list = []
-        q = self._source(joint_q, indices.size, self.coords_per_world, keep)
-        qd = None if joint_qd is None else self._source(joint_qd, indices.size, self.dofs_per_world, keep)
+        if self.is_homogeneous:
+            q = self._source(joint_q, indices.size, self.coords_per_world, keep)
+            qd = None if joint_qd is None else self._source(joint_qd, indices.size, self.dofs_per_world, keep)
+        else:
+            def _flat_source(value, expected_count: int) -> native.Source:
+                arr = np.ascontiguousarray(
+                    np.asarray(np.array(value) if _is_mlx(value) else value, dtype=np.float32).reshape(-1))
+                if arr.size != expected_count:
+                    raise InvalidArgumentError(
+                        f"expected {expected_count} flat float32 values for selected ragged worlds, got {arr.size}")
+                keep.append(arr)
+                src = native.Source()
+                src.host = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                src.count = arr.size
+                return src
+            total_q = sum(int(self.world_q_start[w + 1] - self.world_q_start[w]) for w in indices)
+            total_qd = sum(int(self.world_qd_start[w + 1] - self.world_qd_start[w]) for w in indices)
+            q = _flat_source(joint_q, total_q)
+            qd = None if joint_qd is None else _flat_source(joint_qd, total_qd)
         native.check(native.lib.steel_sim_write_state(
             self._handle, slot, self._uint32_pointer(indices), indices.size, ctypes.byref(q),
             None if qd is None else ctypes.byref(qd)))

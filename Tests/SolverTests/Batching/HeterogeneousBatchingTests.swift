@@ -1171,4 +1171,107 @@ final class HeterogeneousBatchingTests: XCTestCase {
             XCTAssertEqual(batched.bodyPoses(world: zeroIdx)[2], 2.0, accuracy: 1e-5)
         }
     }
+
+    func testRound4ReviewRegressions() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+
+        // 1. Equal-count heterogeneous worlds ([rev, fixed] vs [fixed, rev]) must NOT be marked uniform!
+        func makeTwoLink(firstRevolute: Bool) -> SceneDescription {
+            var d = SceneDescription(name: firstRevolute ? "rev_fix" : "fix_rev")
+            d.bodies = [
+                .box(name: "l0", mass: 1.0, halfExtents: SIMD3(0.05, 0.05, 0.15)),
+                .box(name: "l1", mass: 1.0, halfExtents: SIMD3(0.05, 0.05, 0.15)),
+            ]
+            if firstRevolute {
+                d.joints = [
+                    .revolute("j0", parent: nil, child: 0,
+                              parentFrame: .translation(0, 0, 1.0), childFrame: .translation(0, 0, 0.15),
+                              axis: SIMD3(0, 1, 0)),
+                    .fixed("j1", parent: 0, child: 1,
+                           parentFrame: .translation(0, 0, -0.15), childFrame: .translation(0, 0, 0.15)),
+                ]
+            } else {
+                d.joints = [
+                    .fixed("j0", parent: nil, child: 0,
+                           parentFrame: .translation(0, 0, 1.0), childFrame: .translation(0, 0, 0.15)),
+                    .revolute("j1", parent: 0, child: 1,
+                              parentFrame: .translation(0, 0, -0.15), childFrame: .translation(0, 0, 0.15),
+                              axis: SIMD3(0, 1, 0)),
+                ]
+            }
+            return d
+        }
+        let wRF = makeTwoLink(firstRevolute: true)
+        let wFR = makeTwoLink(firstRevolute: false)
+        let equalCountCombined = try SceneDescription.combining([wRF, wFR], name: "equal_count_hetero")
+        let eqCompiled = try SceneCompiler.compileBatched(
+            equalCountCombined,
+            batchOptions: SteelBatchOptions(pureBucketThreshold: 16, maxBuckets: 1, allowHeterogeneousCSR: true))
+        XCTAssertEqual(eqCompiled.buckets.count, 1)
+        XCTAssertFalse(eqCompiled.buckets[0].compiled.model.isUniformWorldLayout,
+                       "Equal-count worlds with differing joint types must not be marked uniform")
+        let eqBatched = try eqCompiled.makeResidentSolver(device: device)
+        let eqCtrl = eqBatched.unifiedState.controls.contents().assumingMemoryBound(to: Float.self)
+        eqCtrl[2 * 2 + 0] = 1.5 // appliedTau for world 0
+        eqCtrl[2 * 2 + 1] = 1.5 // appliedTau for world 1
+        try eqBatched.run(steps: 4, dt: 1.0 / 240.0)
+        // World 0 accelerates two links (higher inertia) while world 1 accelerates only link 1 (lower inertia).
+        let qd0 = eqBatched.download(world: 0).qd[0]
+        let qd1 = eqBatched.download(world: 1).qd[0]
+        XCTAssertGreaterThan(abs(qd1), abs(qd0) * 2.0,
+                             "World 1 (single moving link) must accelerate faster than world 0 (two moving links)")
+
+        // 2. Heterogeneous PinchBlocks with maxWorldDofs % 4 != 0 (18-DOF + 6-DOF in one CSR bucket).
+        let chain18 = revoluteChainScene(name: "chain18", links: 18, mass: 0.5)
+        let box6 = freeBoxScene(name: "box6", mass: 1.0, height: 0.095)
+        let pinchCombined = try SceneDescription.combining([chain18, box6], name: "pinch_align")
+        let pinchCompiled = try SceneCompiler.compileBatched(
+            pinchCombined,
+            options: SceneCompileOptions(contacts: .producer),
+            batchOptions: SteelBatchOptions(pureBucketThreshold: 16, maxBuckets: 1, allowHeterogeneousCSR: true))
+        let pinchBatched = try pinchCompiled.makeResidentSolver(device: device)
+        try pinchBatched.run(steps: 4, dt: 1.0 / 240.0)
+        XCTAssertTrue(pinchBatched.download(world: 0).q.allSatisfy(\.isFinite))
+        XCTAssertGreaterThan(pinchBatched.download(world: 1).q[2], 0.09)
+
+        // 3. SteelBatchedBackwardTape multi-step recordSingleStep + pullEndpoints (persistent endpointHistories).
+        let c1 = revoluteChainScene(name: "tape_c1", links: 2, mass: 1.0)
+        let c2 = revoluteChainScene(name: "tape_c2", links: 3, mass: 1.2)
+        let tapeCombined = try SceneDescription.combining([c1, c2], name: "tape_multi")
+        let tapeCompiled = try SceneCompiler.compileBatched(
+            tapeCombined,
+            batchOptions: SteelBatchOptions(pureBucketThreshold: 1, allowHeterogeneousCSR: false))
+        let tapeBatched = try tapeCompiled.makeResidentSolver(device: device)
+        let totalDofs = tapeBatched.unifiedState.totalDofs
+        try tapeBatched.setControls(world: 0, appliedTau: [1.0, -0.5])
+        try tapeBatched.setControls(world: 1, appliedTau: [-0.8, 0.6, 0.3])
+        let tape0 = try SteelBatchedBackwardTape(batched: tapeBatched)
+        let tape1 = try SteelBatchedBackwardTape(batched: tapeBatched)
+        try tape0.recordSingleStep(dt: 1.0 / 120.0)
+        try tape1.recordSingleStep(dt: 1.0 / 120.0)
+        var seeds = [Float](repeating: 0, count: 2 * totalDofs)
+        for d in 0..<totalDofs { seeds[totalDofs + d] = 1.0 }
+        let stepGrads = try SteelBatchedBackwardTape.pullEndpoints([tape0, tape1], seeds: seeds)
+        XCTAssertEqual(stepGrads.count, 2)
+        XCTAssertTrue(stepGrads[0].allSatisfy(\.isFinite))
+        XCTAssertTrue(stepGrads[1].allSatisfy(\.isFinite))
+        XCTAssertTrue(stepGrads[0][(4 * totalDofs)..<(5 * totalDofs)].contains { abs($0) > 1e-4 })
+
+        // 4. encodeRollout rejects observationInterval <= 0 cleanly, and ColoredBatchedSolver releaseSparseScratch works.
+        guard let cmd = tapeBatched.queue.makeCommandBuffer() else {
+            XCTFail("no command buffer"); return
+        }
+        XCTAssertThrowsError(try tapeBatched.encodeRollout(into: cmd, steps: 2, dt: 1.0 / 120.0, observationInterval: 0))
+
+        var cbBox = freeBoxScene(name: "cb_box", mass: 1.0, height: 1.0)
+        cbBox.timing = SceneDescription.Timing(frameDuration: 1.0 / 60.0, substeps: 2)
+        let cbCombined = try SceneDescription.combining([cbBox, cbBox], name: "cb_release")
+        let cbSolver = try ColoredBatchedSolver(description: cbCombined, device: device)
+        let cb1 = try cbSolver.step()
+        cb1.waitUntilCompleted()
+        cbSolver.releaseSparseScratch()
+        let cb2 = try cbSolver.step()
+        cb2.waitUntilCompleted()
+        XCTAssertNil(cb2.error)
+    }
 }

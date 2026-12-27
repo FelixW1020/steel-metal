@@ -1003,4 +1003,172 @@ final class HeterogeneousCABITests: XCTestCase {
             XCTAssertTrue(againMsg.contains("24"), "Expected user world 24 in failedWorlds error: \(againMsg)")
         }
     }
+
+    func testHeterogeneousRound4ReviewRegressions() throws {
+        // 1. linkInfo must look up user world 0's actual bucket even when world 0 is NOT in bucket 0.
+        let chain2 = try makeChainModel(links: 2, mass: 1.0)
+        let box095 = try makeBoxModel(mass: 1.0, halfExtent: 0.1, height: 0.095)
+        defer { steel_model_destroy(chain2); steel_model_destroy(box095) }
+
+        var d1 = steel_sim_desc()
+        steel_sim_desc_init(&d1)
+        d1.dt = 1.0 / 240.0
+        d1.contacts = steel_contacts(STEEL_CONTACTS_PIPELINE)
+        d1.observables = UInt32(STEEL_OBSERVE_BODY_PARENT_F)
+        let m1: [OpaquePointer?] = [chain2, box095]
+        let c1: [UInt32] = [1, 24] // 24-box pure bucket sorts ahead of 1-chain bucket!
+        var h1: OpaquePointer?
+        m1.withUnsafeBufferPointer { mp in
+            c1.withUnsafeBufferPointer { cp in
+                XCTAssertEqual(steel_sim_create_heterogeneous(mp.baseAddress, cp.baseAddress, 2, &d1, &h1), ok,
+                               String(cString: steel_last_error_message()))
+            }
+        }
+        let sim1 = try XCTUnwrap(h1)
+        defer { steel_sim_destroy(sim1) }
+        var info1 = steel_sim_info()
+        XCTAssertEqual(steel_sim_get_info(sim1, &info1), ok)
+        XCTAssertEqual(info1.shapes_per_world, 0, "Ragged batched sim must report shapes_per_world == 0")
+
+        var li = steel_link_info()
+        li.struct_size = UInt32(MemoryLayout<steel_link_info>.stride)
+        XCTAssertEqual(steel_sim_get_link_info(sim1, 0, &li), ok)
+        XCTAssertEqual(li.joint_type, steel_joint_type(STEEL_JOINT_REVOLUTE),
+                       "linkInfo(0) must describe user world 0's revolute chain link, not bucket 0's free box")
+        XCTAssertEqual(steel_sim_get_link_info(sim1, 1, &li), ok)
+        XCTAssertEqual(li.joint_type, steel_joint_type(STEEL_JOINT_REVOLUTE))
+
+        // 2. Bucket BODY_PARENT_F, constraint_overflow, serial_gpu_time, and ragged targeted write_state!
+        XCTAssertEqual(steel_sim_step(sim1, 4), ok)
+        var overflowFlags = [UInt32](repeating: 0xDEAD, count: 26) // worldCount + 1
+        XCTAssertEqual(steel_sim_constraint_overflow(sim1, &overflowFlags, 26), ok)
+        XCTAssertTrue(overflowFlags.allSatisfy { $0 == 0 })
+        var gpuSecs: Double = -1
+        XCTAssertEqual(steel_sim_serial_gpu_time(sim1, &gpuSecs), ok)
+        XCTAssertGreaterThanOrEqual(gpuSecs, 0.0)
+
+        var chainBucket: UInt32 = 0
+        for b: UInt32 in 0..<steel_sim_bucket_count(sim1) {
+            var bi = steel_bucket_info()
+            XCTAssertEqual(steel_sim_bucket_info(sim1, b, &bi, nil, 0), ok)
+            if bi.world_count == 1 { chainBucket = b }
+        }
+        var bParentF = steel_buffer()
+        XCTAssertEqual(steel_sim_bucket_buffer(sim1, chainBucket, steel_buffer_id(STEEL_BUFFER_BODY_PARENT_F), &bParentF), ok,
+                       String(cString: steel_last_error_message()))
+        let pfCount = Int(bParentF.byte_length / 4)
+        XCTAssertEqual(pfCount, 2 * 6)
+        let pfPtr = bParentF.data.assumingMemoryBound(to: Float.self)
+        for k in 0..<pfCount { XCTAssertTrue(pfPtr[k].isFinite) }
+
+        // Targeted write_state across ragged worlds [0 (2 coords), 1 (7 coords)]:
+        let targets: [UInt32] = [0, 1]
+        let newQ: [Float] = [0.25, -0.35, 0.0, 0.0, 0.60, 0.0, 0.0, 0.0, 1.0]
+        let newQd: [Float] = [0.1, -0.2, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0]
+        newQ.withUnsafeBufferPointer { qp in
+            newQd.withUnsafeBufferPointer { qdp in
+                var qSrc = steel_source(host: qp.baseAddress, mtl_buffer: nil, byte_offset: 0, count: UInt64(newQ.count))
+                var qdSrc = steel_source(host: qdp.baseAddress, mtl_buffer: nil, byte_offset: 0, count: UInt64(newQd.count))
+                targets.withUnsafeBufferPointer { tp in
+                    XCTAssertEqual(
+                        steel_sim_write_state(sim1, steel_state_slot(STEEL_STATE_CURRENT), tp.baseAddress, 2, &qSrc, &qdSrc),
+                        ok, String(cString: steel_last_error_message()))
+                    XCTAssertEqual(
+                        steel_sim_write_state(sim1, steel_state_slot(STEEL_STATE_RESET), tp.baseAddress, 2, &qSrc, &qdSrc),
+                        ok, String(cString: steel_last_error_message()))
+                }
+            }
+        }
+        var uQ = steel_buffer(), uQd = steel_buffer()
+        XCTAssertEqual(steel_sim_get_buffer(sim1, steel_buffer_id(STEEL_BUFFER_JOINT_Q), &uQ), ok)
+        XCTAssertEqual(steel_sim_get_buffer(sim1, steel_buffer_id(STEEL_BUFFER_JOINT_QD), &uQd), ok)
+        let uqP = uQ.data.assumingMemoryBound(to: Float.self)
+        let uqdP = uQd.data.assumingMemoryBound(to: Float.self)
+        XCTAssertEqual(uqP[0], 0.25, accuracy: 1e-6)
+        XCTAssertEqual(uqP[1], -0.35, accuracy: 1e-6)
+        XCTAssertEqual(uqP[2 + 2], 0.60, accuracy: 1e-6)
+        XCTAssertEqual(uqdP[2 + 0], 0.5, accuracy: 1e-6)
+
+        // 3. Single-bucket homogeneous batched sim supports unified STEEL_BUFFER_BODY_PARENT_F & preserves readsBodyWrenches across set_state.
+        var dHom = steel_sim_desc()
+        steel_sim_desc_init(&dHom)
+        dHom.dt = 0.01
+        dHom.contacts = steel_contacts(STEEL_CONTACTS_PIPELINE)
+        dHom.observables = UInt32(STEEL_OBSERVE_BODY_PARENT_F)
+        let mHom: [OpaquePointer?] = [box095]
+        let cHom: [UInt32] = [2]
+        var hHom: OpaquePointer?
+        mHom.withUnsafeBufferPointer { mp in
+            cHom.withUnsafeBufferPointer { cp in
+                XCTAssertEqual(steel_sim_create_heterogeneous(mp.baseAddress, cp.baseAddress, 1, &dHom, &hHom), ok,
+                               String(cString: steel_last_error_message()))
+            }
+        }
+        let homSim = try XCTUnwrap(hHom)
+        defer { steel_sim_destroy(homSim) }
+        var homWrench = steel_buffer(), homPF = steel_buffer(), homQd = steel_buffer()
+        XCTAssertEqual(steel_sim_get_buffer(homSim, steel_buffer_id(STEEL_BUFFER_BODY_WRENCH), &homWrench), ok)
+        XCTAssertEqual(steel_sim_get_buffer(homSim, steel_buffer_id(STEEL_BUFFER_BODY_PARENT_F), &homPF), ok)
+        XCTAssertEqual(steel_sim_get_buffer(homSim, steel_buffer_id(STEEL_BUFFER_JOINT_QD), &homQd), ok)
+        // Call set_state AFTER enabling body_wrench; readsBodyWrenches must survive!
+        var resetQ: [Float] = [0, 0, 2.0, 0, 0, 0, 1,  0, 0, 2.0, 0, 0, 0, 1]
+        var resetQd = [Float](repeating: 0, count: 12)
+        XCTAssertEqual(steel_sim_set_state(homSim, &resetQ, 14, &resetQd, 12), ok)
+        homWrench.data.assumingMemoryBound(to: Float.self)[0] = 10.0
+        XCTAssertEqual(steel_sim_step(homSim, 1), ok)
+        XCTAssertEqual(homQd.data.assumingMemoryBound(to: Float.self)[0], 0.1, accuracy: 1e-4,
+                       "set_state must preserve readsBodyWrenches on batched sim")
+
+        // 4. Ball-joint damping/friction & effort_limit <= 0 parity between steel_sim_create and steel_sim_create_heterogeneous.
+        var ballPtr: OpaquePointer?
+        XCTAssertEqual(steel_model_create(&ballPtr), ok)
+        let ballModel = try XCTUnwrap(ballPtr)
+        defer { steel_model_destroy(ballModel) }
+        XCTAssertEqual(steel_model_begin_articulation(ballModel), ok)
+        var bl = steel_link_desc()
+        steel_link_desc_init(&bl)
+        bl.joint_type = steel_joint_type(STEEL_JOINT_BALL)
+        bl.parent = -1
+        bl.parent_anchor.position = (0, 0, 1.0)
+        bl.child_anchor.position = (0.3, 0, 0)
+        bl.mass = 1.0
+        bl.inertia = (0.02, 0.02, 0.02)
+        bl.passive_damping = 1.5
+        bl.joint_friction = 0.4
+        bl.effort_limit = 0.0 // <= 0 must map to unlimited (nil), not clamp torque to 0
+        var bOut: Int32 = -1
+        XCTAssertEqual(steel_model_add_link(ballModel, &bl, &bOut), ok)
+
+        var dBall = steel_sim_desc()
+        steel_sim_desc_init(&dBall)
+        dBall.dt = 1.0 / 240.0
+        dBall.worlds = 1
+        var sBallH: OpaquePointer?, bBallH: OpaquePointer?
+        XCTAssertEqual(steel_sim_create(ballModel, &dBall, &sBallH), ok)
+        let mBall: [OpaquePointer?] = [ballModel]
+        let cBall: [UInt32] = [1]
+        mBall.withUnsafeBufferPointer { mp in
+            cBall.withUnsafeBufferPointer { cp in
+                XCTAssertEqual(steel_sim_create_heterogeneous(mp.baseAddress, cp.baseAddress, 1, &dBall, &bBallH), ok)
+            }
+        }
+        let sBall = try XCTUnwrap(sBallH), bBall = try XCTUnwrap(bBallH)
+        defer { steel_sim_destroy(sBall); steel_sim_destroy(bBall) }
+        var sBTau = steel_buffer(), bBTau = steel_buffer()
+        XCTAssertEqual(steel_sim_get_buffer(sBall, steel_buffer_id(STEEL_BUFFER_JOINT_TORQUE), &sBTau), ok)
+        XCTAssertEqual(steel_sim_get_buffer(bBall, steel_buffer_id(STEEL_BUFFER_JOINT_TORQUE), &bBTau), ok)
+        sBTau.data.assumingMemoryBound(to: Float.self)[1] = 2.0
+        bBTau.data.assumingMemoryBound(to: Float.self)[1] = 2.0
+        XCTAssertEqual(steel_sim_step(sBall, 8), ok)
+        XCTAssertEqual(steel_sim_step(bBall, 8), ok)
+        var sBQd = steel_buffer(), bBQd = steel_buffer()
+        XCTAssertEqual(steel_sim_get_buffer(sBall, steel_buffer_id(STEEL_BUFFER_JOINT_QD), &sBQd), ok)
+        XCTAssertEqual(steel_sim_get_buffer(bBall, steel_buffer_id(STEEL_BUFFER_JOINT_QD), &bBQd), ok)
+        let sbQd = sBQd.data.assumingMemoryBound(to: Float.self)
+        let bbQd = bBQd.data.assumingMemoryBound(to: Float.self)
+        XCTAssertGreaterThan(abs(bbQd[1]), 0.1, "effort_limit == 0 must allow applied torque")
+        for k in 0..<3 {
+            XCTAssertEqual(bbQd[k], sbQd[k], accuracy: 1e-4, "Ball joint qd[\(k)] parity")
+        }
+    }
 }

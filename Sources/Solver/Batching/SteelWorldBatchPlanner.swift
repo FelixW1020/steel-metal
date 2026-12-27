@@ -265,6 +265,18 @@ public enum SteelWorldBatchPlanner {
         static let generalD6: UInt32 = 1 << 13
         static let breakableClosure: UInt32 = 1 << 14
         static let closureRotors: UInt32 = 1 << 15
+        static let hasInfinitePlane: UInt32 = 1 << 16
+    }
+
+    private struct PlaneMaterialKey: Equatable {
+        let friction: Double
+        let restitution: Double
+        let gap: Double
+        let adhesion: Double
+        let minTorsionalPatchRadius: Double
+        let torsionalFriction: Double
+        let rollingFriction: Double
+        let contactDimension: Int?
     }
 
     private struct CoalesceTierKey: Hashable {
@@ -583,7 +595,7 @@ public enum SteelWorldBatchPlanner {
             var shapedBodiesPerWorld = [Int](repeating: 0, count: d.worldCount)
             var activePlaneCountPerWorld = [Int](repeating: 0, count: d.worldCount)
             var sharedPlanes = 0
-            var firstPlaneKey: (Double, Double, Double, Double, Double)? = nil
+            var firstPlaneKey: PlaneMaterialKey? = nil
             for s in d.shapes where s.collisionGroup != 0 {
                 if s.surfaceMargin != 0 || s.gap < 0 { return .producer }
                 if let b = s.body {
@@ -593,17 +605,32 @@ public enum SteelWorldBatchPlanner {
                     if bw >= 0 { shapedBodiesPerWorld[bw] += 1 }
                     if s.pose != .identity { return .producer }
                     switch s.geometry {
-                    case .sphere, .box, .capsule: break
+                    case .sphere: break
+                    case .box, .capsule:
+                        // Off-diagonal body inertia rotates the compiled principal frame relative to the
+                        // authored shape frame; route to producer so boxes/capsules are never rejected by
+                        // built-in alignment checks.
+                        let inertia = d.bodies[b].inertia
+                        if inertia.count == 9 {
+                            let offDiag = abs(inertia[1]) + abs(inertia[2]) + abs(inertia[3])
+                                + abs(inertia[5]) + abs(inertia[6]) + abs(inertia[7])
+                            if offDiag > 1e-12 { return .producer }
+                        }
                     default: return .producer
                     }
                 } else {
                     switch s.geometry {
                     case .plane:
                         if s.pose != .identity { return .producer }
-                        let planeKey = (
-                            s.material.friction, s.material.restitution, s.gap,
-                            s.adhesion, s.minTorsionalPatchRadius
-                        )
+                        let planeKey = PlaneMaterialKey(
+                            friction: s.material.friction,
+                            restitution: s.material.restitution,
+                            gap: s.gap,
+                            adhesion: s.adhesion,
+                            minTorsionalPatchRadius: s.minTorsionalPatchRadius,
+                            torsionalFriction: s.material.torsionalFriction,
+                            rollingFriction: s.material.rollingFriction,
+                            contactDimension: s.material.contactDimension)
                         if let first = firstPlaneKey, first != planeKey { return .producer }
                         firstPlaneKey = planeKey
                         if let sw = s.world, sw >= 0 {
@@ -917,7 +944,16 @@ public enum SteelWorldBatchPlanner {
             }
 
             var localExcludedPairs: [UInt64] = []
-            var builtInExclusions: [UInt64] = []
+            var builtInExclusionsSet = Set<UInt64>()
+            var builtInStaticExclusionsSet = Set<UInt64>()
+            let sharedNonPlaneStatics: [(sceneShape: Int, staticSlot: Int)] = d.shapes.indices.compactMap { si in
+                let s = d.shapes[si]
+                guard s.body == nil, (s.world ?? -1) < 0, s.collisionGroup != 0 else { return nil }
+                if case .plane = s.geometry { return nil }
+                return si
+            }.enumerated().map { ($0.element, $0.offset) }
+            let sharedStaticSlotOfScene = Dictionary(uniqueKeysWithValues: sharedNonPlaneStatics.map { ($0.sceneShape, $0.staticSlot) })
+
             if !d.excludedShapePairs.isEmpty {
                 for pair in d.excludedShapePairs {
                     if let la = localShapeIdxOfScene[pair.a], let lb = localShapeIdxOfScene[pair.b] {
@@ -927,14 +963,44 @@ public enum SteelWorldBatchPlanner {
                             let ba = shapeOwnerLayout[la], bb = shapeOwnerLayout[lb]
                             if ba >= 0 && bb >= 0 && ba != bb {
                                 let blo = UInt64(min(ba, bb)), bhi = UInt64(max(ba, bb))
-                                builtInExclusions.append((blo << 32) | bhi)
+                                builtInExclusionsSet.insert((blo << 32) | bhi)
                             }
+                        }
+                    } else if contactSource == .builtIn {
+                        if let la = localShapeIdxOfScene[pair.a], let st = sharedStaticSlotOfScene[pair.b], shapeOwnerLayout[la] >= 0 {
+                            builtInStaticExclusionsSet.insert((UInt64(UInt32(shapeOwnerLayout[la])) << 32) | UInt64(UInt32(st)))
+                        } else if let lb = localShapeIdxOfScene[pair.b], let st = sharedStaticSlotOfScene[pair.a], shapeOwnerLayout[lb] >= 0 {
+                            builtInStaticExclusionsSet.insert((UInt64(UInt32(shapeOwnerLayout[lb])) << 32) | UInt64(UInt32(st)))
                         }
                     }
                 }
                 localExcludedPairs.sort()
-                builtInExclusions.sort()
             }
+            if contactSource == .builtIn {
+                if hasPlane { featureBits |= FeatureBits.hasInfinitePlane }
+                // Also capture collisionGroup-derived exclusions so worlds with differing built-in
+                // group filters are never collapsed into one pure homogeneous bucket.
+                for i in 0..<worldShapeIndices.count {
+                    let ba = shapeOwnerLayout[i]
+                    guard ba >= 0 else { continue }
+                    let ga = Int(shapeGroupLayout[i])
+                    for j in (i + 1)..<worldShapeIndices.count {
+                        let bb = shapeOwnerLayout[j]
+                        guard bb >= 0 && ba != bb else { continue }
+                        if !SceneDescription.Shape.groupsCollide(ga, Int(shapeGroupLayout[j])) {
+                            let blo = UInt64(min(ba, bb)), bhi = UInt64(max(ba, bb))
+                            builtInExclusionsSet.insert((blo << 32) | bhi)
+                        }
+                    }
+                    for (stScene, stSlot) in sharedNonPlaneStatics {
+                        if !SceneDescription.Shape.groupsCollide(ga, d.shapes[stScene].collisionGroup) {
+                            builtInStaticExclusionsSet.insert((UInt64(UInt32(ba)) << 32) | UInt64(UInt32(stSlot)))
+                        }
+                    }
+                }
+            }
+            let builtInExclusions = builtInExclusionsSet.sorted()
+            let builtInStaticExclusions = builtInStaticExclusionsSet.sorted()
 
             let sortedRadii = dynamicRadii.sorted()
             let medianR = sortedRadii.isEmpty ? 0.25 : sortedRadii[sortedRadii.count / 2]
@@ -948,7 +1014,7 @@ public enum SteelWorldBatchPlanner {
                 featureBits: featureBits,
                 builtInShapeKinds: builtInShapeKinds,
                 builtInExclusions: builtInExclusions,
-                builtInStaticExclusions: [],
+                builtInStaticExclusions: builtInStaticExclusions,
                 totalBodies: totalBodies,
                 totalJoints: totalJoints,
                 totalCoords: totalCoords,

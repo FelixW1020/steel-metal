@@ -47,7 +47,10 @@ public func steelModelSetGravity(_ model: OpaquePointer?, _ gravity: UnsafePoint
         let g = SIMD3(gravity[0], gravity[1], gravity[2])
         guard g.x.isFinite, g.y.isFinite, g.z.isFinite else { throw SteelCError.invalid("gravity must be finite") }
         builder.gravity = g
-        try builder.imported?.edit { $0.gravity = SIMD3<Double>(g) }
+        try builder.imported?.edit {
+            $0.gravity = SIMD3<Double>(g)
+            $0.worldGravities = []
+        }
     }
 }
 
@@ -131,7 +134,7 @@ public func steelSimGetInfo(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<s
         info.dt = simulation.dt
         info.time = simulation.time
         info.substep_count = simulation.substepCount
-        info.shapes_per_world = UInt32(simulation.shapeLinks.count)
+        info.shapes_per_world = simulation.isHomogeneous ? UInt32(simulation.shapeLinks.count) : 0
         info.contact_pipeline = simulation.contactPipeline
         info.contact_response = steel_contact_response(
             simulation.articulatedResponse == .propagation ? STEEL_RESPONSE_PROPAGATION : STEEL_RESPONSE_IMMEDIATE)
