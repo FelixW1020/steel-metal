@@ -1866,6 +1866,7 @@ struct Solve {
                 rows[o + MO] = float4(rows[o + 6u].xyz, 0);
                 rows[o + MO + 1u] = float4(0);
             }
+            threadgroup_barrier(mem_flags::mem_device);
             return;
         }
         const uint first_batch = exact_colors;
@@ -1917,7 +1918,7 @@ struct Solve {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
-            if (!(BIG == 0u && WIDE == 0u && NA == 0u && PATCH == 0u)) {
+            if (!(BIG == 0u && WIDE == 0u && NA == 0u && PATCH == 0u && TORS == 0u)) {
                 threadgroup_barrier(mem_flags::mem_device);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
