@@ -143,7 +143,6 @@ public final class SteelBatchedResidentSolver {
     private let scatterControlsPipeline: MTLComputePipelineState?
     private let scatterResetMaskPipeline: MTLComputePipelineState?
     private let gatherStatePipeline: MTLComputePipelineState?
-    private let scatterStatePipeline: MTLComputePipelineState?
     private var readsBodyWrenches: Bool = false
     private var pendingExternalCommands: [MTLCommandBuffer] = []
     package let endpointHistories: [SteelEndpointHistory]
@@ -237,12 +236,10 @@ public final class SteelBatchedResidentSolver {
             scatterControlsPipeline = try makePipe("batch_scatter_controls")
             scatterResetMaskPipeline = try makePipe("batch_scatter_reset_mask")
             gatherStatePipeline = try makePipe("batch_gather_state")
-            scatterStatePipeline = try makePipe("batch_scatter_state")
         } else {
             scatterControlsPipeline = nil
             scatterResetMaskPipeline = nil
             gatherStatePipeline = nil
-            scatterStatePipeline = nil
         }
 
         // 4. Allocate worker command queue pool & sync events for multi-queue parallel bucket execution.

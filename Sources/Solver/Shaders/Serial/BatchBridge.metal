@@ -117,26 +117,3 @@ kernel void batch_gather_state(
         userLinkRot[ub] = bucketLinkRot[bb];
     }
 }
-
-// Scatter unified user-order (q, qd) into one bucket's (q, qd).
-// Grid: (max(maxCoords, maxDofs), bucketWorlds, 1)
-kernel void batch_scatter_state(
-    const device BatchWorldMap* map [[buffer(0)]],
-    const device float* userQ [[buffer(1)]],
-    const device float* userQd [[buffer(2)]],
-    device float* bucketQ [[buffer(3)]],
-    device float* bucketQd [[buffer(4)]],
-    constant BatchBridgeParams& p [[buffer(5)]],
-    uint2 gid [[thread_position_in_grid]])
-{
-    const uint item = gid.x;
-    const uint lw = gid.y;
-    if (lw >= p.bucketWorlds) return;
-    const BatchWorldMap m = map[lw];
-    if (item < m.coordCount) {
-        bucketQ[m.bucketCoordBase + item] = userQ[m.userCoordBase + item];
-    }
-    if (item < m.dofCount) {
-        bucketQd[m.bucketDofBase + item] = userQd[m.userDofBase + item];
-    }
-}

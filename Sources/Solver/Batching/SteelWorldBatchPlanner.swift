@@ -744,14 +744,21 @@ public enum SteelWorldBatchPlanner {
             }
         }
 
-        // Pre-index shapes by body and local static world.
+        // Pre-index shapes by body, local static world, and shared non-plane statics.
         var shapesByBody = [[Int]](repeating: [], count: d.bodies.count)
         var localStaticShapesByWorld = [[Int]](repeating: [], count: W)
+        var sharedNonPlaneStatics: [(sceneShape: Int, staticSlot: Int)] = []
+        var sharedStaticSlotOfScene: [Int: Int] = [:]
         for (si, s) in d.shapes.enumerated() {
             if let b = s.body {
                 shapesByBody[b].append(si)
             } else if let sw = s.world, (0..<W).contains(sw) {
                 localStaticShapesByWorld[sw].append(si)
+            } else if (s.world ?? -1) < 0, s.collisionGroup != 0 {
+                if case .plane = s.geometry { continue }
+                let slot = sharedNonPlaneStatics.count
+                sharedNonPlaneStatics.append((si, slot))
+                sharedStaticSlotOfScene[si] = slot
             }
         }
 
@@ -946,13 +953,6 @@ public enum SteelWorldBatchPlanner {
             var localExcludedPairs: [UInt64] = []
             var builtInExclusionsSet = Set<UInt64>()
             var builtInStaticExclusionsSet = Set<UInt64>()
-            let sharedNonPlaneStatics: [(sceneShape: Int, staticSlot: Int)] = d.shapes.indices.compactMap { si in
-                let s = d.shapes[si]
-                guard s.body == nil, (s.world ?? -1) < 0, s.collisionGroup != 0 else { return nil }
-                if case .plane = s.geometry { return nil }
-                return si
-            }.enumerated().map { ($0.element, $0.offset) }
-            let sharedStaticSlotOfScene = Dictionary(uniqueKeysWithValues: sharedNonPlaneStatics.map { ($0.sceneShape, $0.staticSlot) })
 
             if !d.excludedShapePairs.isEmpty {
                 for pair in d.excludedShapePairs {
