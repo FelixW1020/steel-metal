@@ -113,6 +113,9 @@ static inline uint choose_palette(threadgroup atomic_uint* bodies_carrying) {
             largest = n;
         }
     }
+    if (largest <= NBATCH) {
+        return tail_color;
+    }
     const uint outliers = max(carrying / 50u, largest > limit ? 1u : 0u);
     // Walking down from the top bucket, bodies_over is the number of bodies carrying more than k.
     uint palette = min(largest, limit), bodies_over = 0u;
@@ -125,13 +128,13 @@ static inline uint choose_palette(threadgroup atomic_uint* bodies_carrying) {
         }
         bodies_over += atomic_load_explicit(&bodies_carrying[k], memory_order_relaxed);
     }
-    return max(palette, 1u);
+    return (NB <= 32u && palette >= largest) ? tail_color : max(palette, 1u);
 }
 
 // The batch of a contact that finds no exact color: the palette always leaves room for the
 // batches before the tail (choose_palette).
 static inline uint overflow_color(uint exact, uint contact) {
-    return exact + contact % NBATCH;
+    return exact <= tail_color - NBATCH ? exact + contact % NBATCH : tail_color;
 }
 
 // What a detection does to the candidates, as loops over every `stride`-th candidate or body from
@@ -241,8 +244,6 @@ struct Refresh {
                 (bodies.is_fixed(ids.b()) ? 0.0f : bodies.inverse_mass(ids.b()));
             const uint heaviness = compliance > 0
                 ? uint(clamp(32.0f - floor(2.0f * log2(compliance)), 1.0f, 62.0f)) : 63u;
-            // 26-bit odd-multiplier bijection over [0, 1 << 26) approximating the 31-bit
-            // 0x9e3779b1u spacing; heaviness is in [1, 63], so bid is always nonzero.
             uint bid = (heaviness << 26) | ((c * 0x00f1bbcdu) & 0x03ffffffu);
             if (live && c > 0u) {
                 const uint prev = o - candidate_records;

@@ -1274,7 +1274,8 @@ public enum ColoredScenePacker {
         // Per-body scratch (twists and link impulses in the solve, the masks and counters of the
         // coloring, the links a contact reaches) lives in threadgroup memory while it fits Metal's
         // limit there, and in device memory otherwise; BIG tells the kernels which.
-        let solveBytes = max(bodyCount, 1) * 2 * 16 * 2 + max(dofCount, 1) * 4 + (palette + 2) * 4 + 256 * 4 + 64
+        let linkImpulseBytes = articulationCount > 0 ? max(bodyCount, 1) * 2 * 16 : 16
+        let solveBytes = max(bodyCount, 1) * 2 * 16 + linkImpulseBytes + max(dofCount, 1) * 4 + (palette + 2) * 4 + 256 * 4 + 64
         let prepareBytes = 1024 * 4 + (palette + 2) * 4 + 32 * 4 + max(bodyCount, 1) * 4 + max(linkCount, 1) * 4 + 64
         let refreshBytes = max(bodyCount, 1) * (Capacity.colorWords + 1) * 4 + (palette + 1) * 4 + 32 * 4 + 64
         let scratchOnDevice = max(solveBytes, prepareBytes, refreshBytes) > Capacity.threadgroupBytes
