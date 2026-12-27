@@ -687,21 +687,69 @@ public final class ColoredSolver {
         // `narrow_phase` (Pass 2) and `mesh_sdf_chunks` (Pass 1) from that shared library.
         let plan = (collision.stages + solvePlan).filter { stages.compiled.contains($0.0) }
         let needsMeshChunks = meshChunkMaxPairs > 0 && meshChunkCount > 1
-        let built = try concurrentMap(plan.count) { index -> (MTLComputePipelineState, MTLComputePipelineState?) in
+        ColoredPipelineCache.shared.prepareArchiveAsync(device: device)
+        // Compile each unique Metal library once in parallel, starting the heaviest stages first
+        // (prepare, narrowPhase, solve) so small stages never delay the critical path.
+        struct LibraryGroupKey: Hashable {
+            let files: [String]
+            let usesMeshSDF: Bool
+            let isSolve: Bool
+        }
+        func groupKey(_ stage: ColoredStage) -> LibraryGroupKey {
+            LibraryGroupKey(files: stage.sourceFiles, usesMeshSDF: stage.usesMeshSDF, isSolve: stage == .solve || stage == .solveWide)
+        }
+        func compileWeight(_ stage: ColoredStage) -> Int {
+            switch stage {
+            case .prepare, .prepareWide, .contactReduce, .contactReduceWide: return 5
+            case .narrowPhase, .buildManifolds: return 4
+            case .solve, .solveWide: return 3
+            case .meshSDFContacts: return 2
+            case .contactRefresh, .contactRefreshWide, .contactUpdate: return 1
+            default: return 0
+            }
+        }
+        var uniqueStages: [(key: LibraryGroupKey, stage: ColoredStage)] = []
+        var seenKeys: Set<LibraryGroupKey> = []
+        for entry in plan {
+            let k = groupKey(entry.0)
+            if seenKeys.insert(k).inserted {
+                uniqueStages.append((k, entry.0))
+            }
+        }
+        uniqueStages.sort { compileWeight($0.stage) > compileWeight($1.stage) }
+        let compiledLibs = try concurrentMap(uniqueStages.count) { idx -> (LibraryGroupKey, MTLLibrary, String) in
+            let item = uniqueStages[idx]
+            let (lib, libKey) = try shaders.libraryAndKey(item.stage, device: device)
+            return (item.key, lib, libKey)
+        }
+        var libByKey: [LibraryGroupKey: (MTLLibrary, String)] = [:]
+        for (k, lib, libKey) in compiledLibs { libByKey[k] = (lib, libKey) }
+        // Build PSOs in parallel (heaviest stages first so cold compiles don't trail behind).
+        let sortedIndices = plan.indices.sorted { compileWeight(plan[$0].0) > compileWeight(plan[$1].0) }
+        let builtSorted = try concurrentMap(sortedIndices.count) { pos -> (Int, MTLComputePipelineState, MTLComputePipelineState?) in
+            let index = sortedIndices[pos]
             let stage = plan[index].0
             let threads = plan[index].3
+            let (lib, libKey) = libByKey[groupKey(stage)]!
             if stage.usesMeshSDF && needsMeshChunks {
-                let lib = try shaders.library(stage, device: device)
                 let pair = try concurrentMap(2) { which -> MTLComputePipelineState in
                     let kernelName = which == 0 ? stage.kernel : "mesh_sdf_chunks"
                     let maxThreads = which == 0 ? threads.width * threads.height : Self.meshChunkThreads
                     let label = which == 0 ? stage.rawValue : "meshSDFChunks"
-                    return try Self.makePipeline(stage, kernel: kernelName, in: lib, maxThreads: maxThreads, label: label, device: device)
+                    return try ColoredPipelineCache.shared.pipeline(
+                        device: device, library: lib, libraryKey: libKey,
+                        kernel: kernelName, maxThreads: maxThreads, label: label, stage: stage)
                 }
-                return (pair[0], pair[1])
+                return (index, pair[0], pair[1])
             }
-            return (try Self.makePipeline(stage, threads: threads, shaders: shaders, device: device), nil)
+            let pipe = try ColoredPipelineCache.shared.pipeline(
+                device: device, library: lib, libraryKey: libKey,
+                kernel: stage.kernel, maxThreads: threads.width * threads.height,
+                label: stage.rawValue, stage: stage)
+            return (index, pipe, nil)
         }
+        var built = [(MTLComputePipelineState, MTLComputePipelineState?)](repeating: (builtSorted[0].1, nil), count: plan.count)
+        for (index, pipe, chunk) in builtSorted { built[index] = (pipe, chunk) }
         meshChunkPipeline = built.compactMap(\.1).first
         for (index, (stage, uses, groups, threads)) in plan.enumerated() {
             let pipeline = built[index].0

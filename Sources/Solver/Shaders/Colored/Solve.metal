@@ -24,6 +24,7 @@
 // y = lambda / mu: the elliptic ball by a More-Sorensen trust region with a proximal fallback, the
 // pyramidal set by an accelerated projected gradient for the face and then weighted trust regions.
 // The answer is relaxed by omega and line-searched from the current impulses moved into the cone.
+#if ANG_ART && ANG
 struct Vector5 {
     float v[5];
 };
@@ -535,6 +536,7 @@ static inline Vector5 solve_angular_block(const thread Matrix5& H0,
     }
     return out;
 }
+#endif
 
 // The fixed-point unit of the shared bodies' accumulators: 2^-22 m/s (or rad/s).
 constant float velocity_quantum = 2.384185791015625e-07f;
@@ -1186,6 +1188,7 @@ struct Solve {
                 add_link_impulse(link_a, share_a, -f, -cross(fra, f));
                 add_link_impulse(link_b, share_b, f, cross(frb, f));
             }
+#if ANG_ART && ANG
             if (elliptic) {
                 // Articulated torsional and rolling friction: after the sliding pair, Steel's
                 // block over sliding, spin and rolling together.
@@ -1256,6 +1259,7 @@ struct Solve {
                     rows[o + row_angular + 2u] = float4(0.0f);
                 }
             }
+#endif
             rows[o + 6u] = lambda;
             if (ANG == 1u) {
                 // Spin within mu_t N and rolling within a disk of mu_r N. Under friction patches
@@ -1309,6 +1313,7 @@ struct Solve {
                        uint first,
                        uint end,
                        uint iteration) {
+#if TORS
         const uint L = first * ROWS;
         const float mu = rows[L + TO].w;
         float load = 0, slide = 0;
@@ -1356,8 +1361,10 @@ struct Solve {
             add_link_impulse(link_a, share_a, float3(0), -axis * ds);
             add_link_impulse(link_b, share_b, float3(0), axis * ds);
         }
+#endif
     }
 
+#if NA > 0
     void set_link_twist(uint link, Spatial v) {
         const uint body = uint(links.link_body(link));
         body_twist[body * 2u] = float4(v.linear, 0);
@@ -1780,6 +1787,13 @@ struct Solve {
         }
         return changed;
     }
+#else
+    void update_link_twists(uint) {}
+    void dense_phase(uint, uint, uint, uint) {}
+    void propagate_contact_impulses(uint) {}
+    void build_joint_response(uint) {}
+    bool solve_joint_rows(uint, bool, bool) { return false; }
+#endif
 
     uint row_in_order(uint slot) const { return atomic_load_explicit(&schedule[S_PORD + slot], memory_order_relaxed); }
     uint unit_of_row(uint row) const { return atomic_load_explicit(&schedule[S_RUNIT + row], memory_order_relaxed); }
@@ -1789,6 +1803,7 @@ struct Solve {
     // goes to the velocities through the row's own response, as a sweep update would. The row
     // record keeps lambda at the last extrapolation at MO and e at MO + 1.
     void extrapolate_row(uint unit, uint row, float beta, bool initialize) {
+#if NEST
         const uint o = row * ROWS;
         const float4 lambda = rows[o + 6u];
         if (initialize) {
@@ -1824,10 +1839,12 @@ struct Solve {
         add_link_impulse(slot.link_a, slot.share_a, -fn - ft, -cross(ra, fn) - cross(fa, ft));
         add_link_impulse(slot.link_b, slot.share_b, fn + ft, cross(rb, fn) + cross(fb, ft));
         finish_row(slot, ta, tb, start_a, start_b);
+#endif
     }
     // One momentum step at the start of a position sweep, with an O'Donoghue-Candes restart when
     // the last sweep's correction opposed its extrapolation or when friction switches on.
     void momentum_step(uint worker, uint colors, uint iteration) {
+#if NEST
         const uint row_total = color_start[NCOL + 1u];
         if (iteration > 0u) {
             float agreement = 0;
@@ -1875,6 +1892,7 @@ struct Solve {
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
     }
 
     // One sweep in Steel's interleaved order: joint rows, dense rows, the contact colors one after
@@ -1910,6 +1928,7 @@ struct Solve {
     // then go through their articulations, so the next color, and the contacts after the last,
     // meet twists that have them.
     void solve_closures(uint worker, uint mode) {
+#if NPIN > 0
         for (uint color = 0; color < NPINCOL; color++) {
             for (uint i = scene_u[SU_PINCOL + color] + worker; i < scene_u[SU_PINCOL + color + 1u];
                  i += solve_threads) {
@@ -1923,10 +1942,12 @@ struct Solve {
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+#endif
     }
     // One closure: the impulse that takes the relative velocity of its two bodies to what closes
     // its error, on top of what it has accumulated (Common.metal, ClosureRecord).
     void solve_closure(uint i, uint mode) {
+#if NPIN > 0
 #if FAMILY_STATUS
         if (!load(counters + family_pins + i)) return;
 #endif
@@ -2013,11 +2034,13 @@ struct Solve {
         // A link's articulation takes the impulse through its propagation, as a contact's.
         add_link_impulse(link_or_none(a), not_shared, -push, -cross(arm_a, push) - twist_by);
         add_link_impulse(link_or_none(b), not_shared, push, cross(arm_b, push) + twist_by);
+#endif
     }
     // After the last sweep: a closure that carried more than its breaking load is gone for good.
     // The load is its impulse over the step; the linear part counts where the scene says so, and
     // a weld's angular part always.
     void break_closures(uint worker) {
+#if NPIN > 0
         for (uint i = worker; i < NPIN; i += solve_threads) {
             const float4 head = scene_f[SF_PIN + i * 4u];
             device float4* row = pins + i * PINR;
@@ -2036,6 +2059,7 @@ struct Solve {
                 row[pin_impulse + 1u] = float4(0);
             }
         }
+#endif
     }
     // The color after the exact colors that holds the tail (Prepare.metal, place_tail).
     uint tail_index() const { return atomic_load_explicit(&schedule[S_META + 8u], memory_order_relaxed); }
@@ -2646,6 +2670,7 @@ struct Solve {
     }
     // The joints' new rates and coordinates, and the links' poses from them.
     void integrate_joints(uint worker) {
+#if NA > 0
         device float* art = links.art;
         const Bodies table = bodies();
         const uint block_len = max(params.amort.y, 1u);
@@ -2761,11 +2786,13 @@ struct Solve {
                 poses[P_BODY + body * 2u + 1u] = links.rotation(link);
             }
         }
+#endif
     }
 
     // Retain each loaded sticking anchor in the starting frame. The next prepare step
     // evaluates this substep's rigid displacement at its newly selected contact location.
     void advance_anchors(uint first, uint stride, uint contact_rows) {
+#if PATCH
         const Bodies table = bodies();
         device uint* values_buffer = reinterpret_cast<device uint*>(warm);
         for (uint i = first; i < contact_rows; i += stride) {
@@ -2830,6 +2857,7 @@ struct Solve {
                 }
             }
         }
+#endif
     }
 
     // After the substep, every `stride`-th body from `first` publishes its twist for the detection

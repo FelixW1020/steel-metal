@@ -395,7 +395,9 @@ struct Prepare {
              abs(dot(previous, poses[P_BODY + i + 1u])) < 0.9999999f);
     }
 
+    __attribute__((noinline))
     void sleep_islands(uint worker) {
+#if SLEEP
         device float* art = links.art;
         const Bodies table = bodies();
         const uint nodes = NB + NA;
@@ -641,6 +643,7 @@ struct Prepare {
                 fetch_add(&schedule[S_META + 5u], 1u);
             }
         }
+#endif
     }
 
     // Body-pair contact reduction (Newton's ContactReductionConfig with body pairs, no hysteresis).
@@ -687,7 +690,9 @@ struct Prepare {
     // One spin row per load group. TO+5 holds row indices (next group, next member,
     // last member, first active group); the exclusive end index terminates each list.
     // Build after the tangent rows so a torsion patch spends exactly its anchors' load.
+    __attribute__((noinline))
     void build_torsion(uint unit) {
+#if TORS
         const uint first = unit_start(unit);
         const uint end = first + min(unit_size(unit), MAXC - min(first, uint(MAXC)));
         if (first == end) return;
@@ -783,8 +788,10 @@ struct Prepare {
         rows[first * ROWS + TO + 5u].w = float(active);
         sides = int2(-2);
         multiplicity = float2(1.0f);
+#endif
     }
 
+#if PATCH
     // Each body pair exclusively owns its contiguous values for the duration of
     // prepare. Only the open-addressed directory and the point-warmstart table
     // need atomics. Ordinary reads let the shader coalesce history vectors.
@@ -997,6 +1004,7 @@ struct Prepare {
     // form a region; the region's friction acts at one or two anchors that share its load, and each
     // anchor carries its tangential displacement and impulse from the matching anchor of the
     // previous step.
+    __attribute__((noinline))
     void build_patch(uint unit) {
         const uint first_row = unit_start(unit);
         const uint n = min(unit_size(unit), MAXC - min(first_row, uint(MAXC)));
@@ -1167,6 +1175,7 @@ struct Prepare {
         return uint2(history_word(r + 20u), history_word(r + 21u));
     }
 
+    __attribute__((noinline))
     void build_region(friction_anchor::Footprint footprint, uint seed, uint end, uint kept, uint pair,
                       int a, int b, float3 ca, float3 cb, float4 qa, float r, float2 mu_seed, uint2 previous, bool cached) {
         const uint first = footprint.first;
@@ -1322,6 +1331,7 @@ struct Prepare {
     static inline float unsortable_float(uint u) {
         return as_type<float>(u ^ ((u >> 31u) != 0u ? 0x80000000u : 0xffffffffu));
     }
+    __attribute__((noinline))
     void build_patch_cooperative(uint worker, uint unit, bool publish) {
         const uint first_row = unit_start(unit);
         const uint n = min(unit_size(unit), MAXC - min(first_row, uint(MAXC)));
@@ -1839,6 +1849,7 @@ struct Prepare {
 #endif
         }
     }
+    __attribute__((noinline))
     void build_large_patches(uint worker, uint units, uint row_total, bool only_batched) {
         const uint large_count = min(load(&schedule[S_PATCH_COUNT + 1u]), uint(MAXU));
         for (uint idx = 0u; idx < large_count; ++idx) {
@@ -1850,6 +1861,13 @@ struct Prepare {
             build_patch_cooperative(worker, unit, !only_batched);
         }
     }
+#else
+    void cache_previous(uint, uint) {}
+    void cache_connections(uint, uint) {}
+    void build_patch(uint) {}
+    void list_patch_units(uint, uint) {}
+    void build_large_patches(uint, uint, uint, bool) {}
+#endif
     uint warm_word(uint o) const { return atomic_load_explicit(&warm[o], memory_order_relaxed); }
     float3 warm_vector(uint o) const {
         return float3(as_type<float>(warm_word(o)), as_type<float>(warm_word(o + 1u)),
@@ -1965,6 +1983,7 @@ struct Prepare {
     // One worker per articulation: velocity-limit prescale, the lists of limit and friction rows
     // that exist this step, then kinematics and the factorization.
     void prepare_articulation(uint a) {
+#if NA > 0
         device float* art = links.art;
         const uint4 info = links.articulation(a);
         if (info.y > 0u && bodies().is_inactive(links.link_body(info.x))) {
@@ -2051,6 +2070,7 @@ struct Prepare {
                 links.store_spatial(L + link_acceleration, from_parent + joint);
             }
         }
+#endif
     }
 
     // Free bodies: which velocity-limit rows exist this step.
@@ -2239,6 +2259,7 @@ struct Prepare {
     // contact-bearing links whose root path crosses joint j. Then the H^-1 diagonals of dofs that
     // can have a row.
     void link_responses(uint worker) {
+#if NA > 0
         device float* art = links.art;
         for (uint link = worker; link < NL; link += PWG) {
             const uint touched = atomic_load_explicit(&link_touched[uint(links.link_body(link))], memory_order_relaxed);
@@ -2298,6 +2319,7 @@ struct Prepare {
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
     }
 
     // Unit starts from unit sizes: a prefix sum over the units, in chunks of one per worker.
@@ -2592,6 +2614,7 @@ struct Prepare {
     // followed by the patch (PO), torsion (TO), elliptic (EO), compliance (CO) and friction-mode
     // (FMO) blocks the scene's options add. What the bodies answer to the row is not in the record
     // (Common.metal, ResponseBase).
+    __attribute__((noinline))
     void build_row(uint row, uint unit) {
         const Bodies table = bodies();
         const uint c = contact_of_row(row, unit);
@@ -2762,6 +2785,8 @@ struct Prepare {
     }
 
     // Torsional (about the normal) and rolling (about the tangents) rows: angular-only Jacobians.
+#if ANG
+    __attribute__((noinline))
     void build_angular_rows(uint o,
                             uint c,
                             int a,
@@ -2906,6 +2931,9 @@ struct Prepare {
             values[k] = A[k * 6u];
         }
     }
+#else
+    void build_angular_rows(uint, uint, int, int, float3, float3, thread const float3*, thread const Twist*, thread const Twist*) {}
+#endif
 
 #if FAMILY_STATUS
     // Newton colors one contact block at a time. Its size includes the normal, the friction
@@ -3134,7 +3162,9 @@ struct Prepare {
     // A contact between two links of one articulation: normal and friction over the articulation's
     // generalized coordinates at `slot`, and its torsion row at `torsion_slot` when it has one
     // (dense_torsion; regroup_contacts places them).
+    __attribute__((noinline))
     void build_dense_contact(uint c, uint slot, uint torsion_slot, threadgroup float* tg_scratch) {
+#if NA > 0
         device float* art = links.art;
         const Bodies table = bodies();
         const float4 c0 = contacts[c * 5u], c1 = contacts[c * 5u + 1u];
@@ -3273,6 +3303,7 @@ struct Prepare {
                 art[to + 23u] = float(slot);
             }
         }
+#endif
     }
 
     void disable_bilateral(uint slot) {
@@ -3284,6 +3315,8 @@ struct Prepare {
 
     // A loop closure: three point rows at the midpoint of the two anchors, plus two alignment rows
     // for a revolute closure. A world parent contributes no dofs.
+    __attribute__((noinline))
+#if NLOOP > 0
     void build_loop_closure(uint i, uint first_slot) {
         const float4 L0 = scene_f[SF_LOOP + i * 5u];
         const int parent = int(L0.x);
@@ -3371,8 +3404,11 @@ struct Prepare {
 #endif
         }
     }
+#endif
 
     // A mimic row: follower rate minus ratio times leader rate, with Baumgarte on the coordinates.
+#if NMIMIC > 0
+    __attribute__((noinline))
     void build_mimic(uint i, uint slot) {
         if (slot >= MAXDENSE) {
             return;
@@ -3401,6 +3437,7 @@ struct Prepare {
         links.art[row + DOBS] = -3.0f; // Mimic is generalized work, reported through the inbound joints.
 #endif
     }
+#endif
 
     // At a detection, before the candidates are stored (ContactRefresh.metal): groups the sorted
     // contacts into units, one per body pair, reduces each unit's contacts, and gives every contact
@@ -3503,6 +3540,7 @@ struct Prepare {
     // The links a closure holds answer it, so they need their responses like the links a contact
     // reaches. They are marked apart (link_needs_response): a closure's impulse is propagated
     // before the contacts' rows act, so it is not one of the rows the links share a sweep with.
+#if NPIN > 0
     void mark_closure_links(uint worker) {
         const Bodies table = bodies();
         for (uint i = worker; i < NPIN; i += PWG) {
@@ -3531,6 +3569,7 @@ struct Prepare {
     // A closure's row for this substep (Common.metal, ClosureRecord). Its directions are the
     // world axes for the held points and weld, or the two forbidden hinge directions.
     // An impulse acts on b and, reversed, on a.
+    __attribute__((noinline))
     void build_closure(uint i) {
         device float4* row = pins + i * PINR;
         if (row[pin_state].x != 0.0f) {
@@ -3661,6 +3700,10 @@ struct Prepare {
         row[pin_soft] = float4(soft[0], soft[1], soft[2], soft[3]);
         row[pin_soft + 1u] = float4(soft[4], soft[5], 0, 0);
     }
+#else
+    void mark_closure_links(uint) {}
+    void build_closure(uint) {}
+#endif
 
     // Every `stride`-th row from `first`.
     void build_rows(uint first, uint stride) {
@@ -4024,6 +4067,7 @@ struct Prepare {
         threadgroup_barrier(mem_flags::mem_device);
     }
 #endif
+    __attribute__((noinline))
     void close(uint worker, Share share, threadgroup float* dense_scratch, uint dense_scratch_floats) {
         const uint units = load(&schedule[S_META]);
 #if FAMILY_STATUS

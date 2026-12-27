@@ -814,6 +814,7 @@ struct PackedNarrowPhase {
     }
 
     // Sphere and capsule pairs (sphere first). A shared capsule contact line can support both ends.
+    __attribute__((noinline))
     void primitive_pair(uint sa, uint sb, float3 pa, float4 qa, float3 pb, float4 qb, float threshold) {
         const float4 A = scene.geometry_record(sa), B = scene.geometry_record(sb);
         const float3 ua = rotate(qa, float3(0, 0, A.z)), ub = rotate(qb, float3(0, 0, B.z));
@@ -883,6 +884,7 @@ struct PackedNarrowPhase {
 
     // A plane (normal = its local z) against a sphere, capsule, box or cylinder: Newton's analytic
     // routines. `flip` when the plane is shape B.
+    __attribute__((noinline))
     void
     plane_contacts(uint plane, uint other, float3 pp, float4 pq, float3 op, float4 oq, float threshold, bool flip) {
         const float3 n = rotate(pq, float3(0, 0, 1));
@@ -1090,6 +1092,7 @@ struct PackedNarrowPhase {
     }
     // Contacts of a segment on the reference face of a hull. hull_shape and segment_shape are the
     // shape ids for the key; `flip` when the hull is shape B (normals go from A to B).
+    __attribute__((noinline))
     void segment_on_face(uint hull_shape,
                          uint segment_shape,
                          uint hull,
@@ -1207,6 +1210,7 @@ struct PackedNarrowPhase {
     // Manifold of A (the frame of the computation) and B (pose rq, rt in A's frame) from the
     // witnesses wa, wb and the normal n (A to B): up to four polygon points, then the deepest
     // witness contact.
+    __attribute__((noinline))
     Manifold build_manifold(Geometry ga, Geometry gb, float4 rq, float3 rt, float3 wa, float3 wb, float3 n) const {
         Manifold out = {};
 #if HAS_CURVED
@@ -1486,6 +1490,7 @@ struct PackedNarrowPhase {
     // tilted enough that feature sampling finds only one end. Keep the deepest
     // vertex, then spread the remaining contacts over the near support patch.
     // Vertex-based keys keep an impulse attached to the same physical point.
+    __attribute__((noinline))
     void hull_on_plane(uint sa, uint sb, uint hull, float3 pa, float3 pb, float4 qb, float3 n, float threshold,
                        uint face) {
         const float3 local_n = rotate_inverse(qb, n);
@@ -1642,6 +1647,7 @@ struct PackedNarrowPhase {
     // for an overlap, GJK for a gap, then the manifold of the witnesses. A in its own frame, B at
     // (rBA, tBA); `a` and `b` are the shapes as the support maps read them. `reach` bounds the
     // witnesses' distance: the threshold, plus the radii a Minkowski core leaves out.
+    __attribute__((noinline))
     void support_mapped_pair(uint sa, uint sb, Geometry a, Geometry b, float3 pa, float4 qa, float4 rBA, float3 tBA,
                              float threshold, float reach) {
         NPCShape shapeA = scene.query_shape(sa, a, float3(0), float4(0, 0, 0, 1)),

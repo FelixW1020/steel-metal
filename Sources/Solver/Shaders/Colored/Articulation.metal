@@ -357,6 +357,7 @@ struct Articulations {
     float4 rotation(uint link) const {
         return float4(load3(block(link) + link_rotation), art[block(link) + link_rotation + 3u]);
     }
+#if NA > 0
     // The articulated inertia at offset o applied to a motion vector.
     Spatial apply_inertia(uint o, Spatial m) const {
         const float3x3 A = load_matrix(o), B = load_matrix(o + 9u), C = load_matrix(o + 18u);
@@ -1551,6 +1552,21 @@ struct Articulations {
             scratch[k] = dv;
         }
     }
+#else
+    float3 arm_from_parent(uint) const { return float3(0); }
+    void forward_kinematics(uint) {}
+    void factor(uint, float3) {}
+    uint path_to_root(uint, thread uint*) const { return 0u; }
+    void add_point_jacobian(uint, float3, float, float3, float3, float3, uint, device float*) const {}
+    void add_angular_jacobian(uint, float, float3, float3, uint, device float*) const {}
+    void solve_generalized(uint, thread const float*, thread float*) const {}
+    void solve_generalized_device(uint, const device float*, device float*) {}
+    void solve_generalized_tg(uint, const device float*, device float*, threadgroup float*) const {}
+    float inverse_inertia_diagonal(uint, uint) const { return 0.0f; }
+    void compute_response(uint, thread const uint*) {}
+    template <typename Sharing>
+    void compute_articulation_responses_simd(uint, uint, uint, Sharing) {}
+#endif
 
 };
 
@@ -1562,6 +1578,7 @@ kernel void read_articulated_twists(const device float4* scene_f [[buffer(0)]],
                                     device float4* output [[buffer(3)]],
                                     constant StepParams& params [[buffer(4)]],
                                     uint a [[thread_position_in_grid]]) {
+#if NA > 0
     if (a >= NA) return;
     Articulations links{scene_f, scene_u, art, params};
     links.forward_kinematics(a);
@@ -1581,4 +1598,5 @@ kernel void read_articulated_twists(const device float4* scene_f [[buffer(0)]],
         output[2 * b] = float4(v.linear, 0);
         output[2 * b + 1] = float4(v.angular, 0);
     }
+#endif
 }

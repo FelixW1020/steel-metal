@@ -106,6 +106,7 @@ public enum SteelShaderResources {
 
     private static let libraryLock = NSLock()
     nonisolated(unsafe) private static var libraries: [String: MTLLibrary] = [:]
+    nonisolated(unsafe) private static var inFlightLibraries: [String: DispatchGroup] = [:]
     nonisolated(unsafe) private static var backwardPipelines: [ObjectIdentifier: [String: MTLComputePipelineState]] = [:]
 
     static func backwardPipeline(
@@ -144,26 +145,50 @@ public enum SteelShaderResources {
     /// be shared by any number of solvers. Every library compiles with Metal
     /// 3.1 (`useMetal31`), whatever language `options` asks for.
     static func library(device: MTLDevice, source: String, options: MTLCompileOptions?) throws -> MTLLibrary {
+        try libraryWithKey(device: device, source: source, options: options).library
+    }
+
+    static func libraryWithKey(
+        device: MTLDevice, source: String, options: MTLCompileOptions?
+    ) throws -> (library: MTLLibrary, key: String) {
         let options = options ?? MTLCompileOptions()
         options.useMetal31()
         var key = "\(device.registryID)"
         let macros = (options.preprocessorMacros ?? [:]).map { "\($0.key)=\($0.value)" }.sorted()
-        key += "|\(options.fastMathEnabled)|\(options.languageVersion.rawValue)|" + macros.joined(separator: ",")
+        key += "|\(options.fastMathEnabled)|\(options.languageVersion.rawValue)|\(options.optimizationLevel.rawValue)|" + macros.joined(separator: ",")
         if #available(macOS 15.0, iOS 18.0, *) { key += "|\(options.mathMode.rawValue)" }
         key += "|" + source
-        libraryLock.lock()
-        if let cached = libraries[key] {
+        while true {
+            libraryLock.lock()
+            if let cached = libraries[key] {
+                libraryLock.unlock()
+                return (cached, key)
+            }
+            if let pending = inFlightLibraries[key] {
+                libraryLock.unlock()
+                pending.wait()
+                continue
+            }
+            let group = DispatchGroup()
+            group.enter()
+            inFlightLibraries[key] = group
             libraryLock.unlock()
-            return cached
+            do {
+                let library = try device.makeLibrary(source: source, options: options)
+                libraryLock.lock()
+                libraries[key] = library
+                inFlightLibraries.removeValue(forKey: key)
+                libraryLock.unlock()
+                group.leave()
+                return (library, key)
+            } catch {
+                libraryLock.lock()
+                inFlightLibraries.removeValue(forKey: key)
+                libraryLock.unlock()
+                group.leave()
+                throw error
+            }
         }
-        libraryLock.unlock()
-        // Compile outside the lock; a concurrent duplicate compile is harmless.
-        let library = try device.makeLibrary(source: source, options: options)
-        libraryLock.lock()
-        defer { libraryLock.unlock() }
-        if let cached = libraries[key] { return cached }
-        libraries[key] = library
-        return library
     }
 
     private static func shaders(in root: URL) -> URL? {
