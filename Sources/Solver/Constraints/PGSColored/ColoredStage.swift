@@ -141,6 +141,18 @@ enum ColoredStepCode {
     /// Threads of the solve's threadgroup, of the loops that run over many threadgroups, of the
     /// refresh stage's one threadgroup and of the grid's prefix sum.
     static let solveThreads = 256
+    static func solveThreads(for constants: [String: Double]) -> Int {
+        let nb = Int(constants["NB"] ?? 0)
+        let ns = Int(constants["NS"] ?? 0)
+        let wide = (constants["WIDE"] ?? 0) != 0
+        let big = (constants["BIG"] ?? 0) != 0
+        // Small scenes (few bodies and shapes) have < 16 contacts per color: a single 32-lane
+        // SIMD group eliminates cross-SIMD threadgroup barrier latency and cuts register pressure.
+        if !wide && !big && nb <= 32 && ns <= 256 {
+            return 32
+        }
+        return solveThreads
+    }
     static let wideThreads = 256, refreshThreads = 1024, gridOffsetThreads = 1024
     /// Contact-order runs one refresh worker can keep in registers.
     static let refreshRunsPerThread = 2
@@ -270,6 +282,7 @@ public struct ColoredShaders {
             macros[constant.key] =
                 (constant.key.hasPrefix("F_") ? "\(Float(constant.value))f" : "\(UInt32(constant.value))u") as NSString
         }.merging(ColoredStepCode.macros.mapValues { "\($0)u" as NSString }) { _, code in code }
+        options.preprocessorMacros?["solve_threads"] = "\(UInt32(ColoredStepCode.solveThreads(for: constants)))u" as NSString
         if stage.usesMeshSDF {
             // Curved shapes meet mesh triangles through SupportMapping's triangle kind.
             options.preprocessorMacros?["HAS_CURVED"] = "1u" as NSString

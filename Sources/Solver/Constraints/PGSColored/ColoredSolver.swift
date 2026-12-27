@@ -670,7 +670,7 @@ public final class ColoredSolver {
                     (0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (7, .schedule),
                     (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics),
                 ],
-                size(1), size(Code.solveThreads)
+                size(1), size(Code.solveThreads(for: scene.constants))
             ),
             (
                 .solveWide,
@@ -678,7 +678,7 @@ public final class ColoredSolver {
                     (0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (7, .schedule),
                     (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics),
                 ],
-                nil, size(Code.solveThreads)
+                nil, size(Code.solveThreads(for: scene.constants))
             ),
         ]
         let stages = ColoredStage.stages(constants: scene.constants)
