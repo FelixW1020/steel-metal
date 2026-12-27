@@ -64,6 +64,14 @@ inline uint64_t lookup_art_hash(const ModelData& m, int32_t art) noexcept {
 // ModelData Derived Metadata & Structural Morphology Hash
 // ════════════════════════════════════════════════════════════════════════════
 
+uint64_t Options::compute_dynamics_options_hash() const noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    fnv1a_mix_i32(h, scale_saturated_drives ? 1 : 0);
+    fnv1a_mix_f32(h, mass_matrix_relative_load);
+    fnv1a_mix_f32(h, angular_damping);
+    return h == 0 ? 1ULL : h;
+}
+
 uint64_t ModelData::compute_morphology_hash(int32_t art) const noexcept {
     uint64_t h = 14695981039346656037ULL;
     const size_t a = static_cast<size_t>(art);
@@ -123,7 +131,7 @@ uint64_t ModelData::compute_morphology_hash(int32_t art) const noexcept {
             fnv1a_mix_i32(h, static_cast<int32_t>(clamps_explicit_drive_effort[dd]));
         }
     }
-    return h;
+    return h == 0 ? 1ULL : h;
 }
 
 void ModelData::finalize_integrated() {
@@ -716,7 +724,8 @@ void dispatch_compute_tau_art(
     const SpecializationRegistry* reg
 ) {
     if (reg != nullptr) {
-        if (const auto* ks = reg->find_articulation_kernels(art, lookup_art_hash(m, art));
+        if (const auto* ks = reg->find_articulation_kernels(
+                art, lookup_art_hash(m, art), opt.compute_dynamics_options_hash());
             ks != nullptr && ks->compute_tau != nullptr) {
             ks->compute_tau(m, opt, s, dt, art, ws, ks->user_ctx);
             return;
@@ -757,7 +766,8 @@ void dispatch_factorize_art(
     const SpecializationRegistry* reg
 ) {
     if (reg != nullptr) {
-        if (const auto* ks = reg->find_articulation_kernels(art, lookup_art_hash(m, art));
+        if (const auto* ks = reg->find_articulation_kernels(
+                art, lookup_art_hash(m, art), opt.compute_dynamics_options_hash());
             ks != nullptr && ks->factorize != nullptr) {
             ks->factorize(m, opt, art, ws, ks->user_ctx);
             return;
@@ -799,7 +809,8 @@ bool dispatch_fused_prepare_art(
     const SpecializationRegistry* reg
 ) {
     if (reg != nullptr) {
-        if (const auto* ks = reg->find_articulation_kernels(art, lookup_art_hash(m, art));
+        if (const auto* ks = reg->find_articulation_kernels(
+                art, lookup_art_hash(m, art), opt.compute_dynamics_options_hash());
             ks != nullptr && ks->fused_prepare != nullptr) {
             ks->fused_prepare(m, opt, s, dt, art, ws, ks->user_ctx);
             return true;

@@ -56,11 +56,24 @@ steel_ref_tape* steel_ref_trace_articulation_fk(
     int32_t art
 );
 
+/* Traces forward kinematics directly from a solver's live authoritative model. */
+steel_ref_tape* steel_ref_trace_solver_articulation_fk(
+    const steel_ref_solver* solver,
+    int32_t art
+);
+
 /* Traces unconstrained articulation dynamics with runtime `dt` as an explicit
  * symbolic input slot `dt[1]`. */
 steel_ref_tape* steel_ref_trace_articulation_dynamics(
     const steel_ref_model* model,
     const steel_ref_options* opt,
+    int32_t art
+);
+
+/* Traces unconstrained articulation dynamics directly from a solver's live
+ * authoritative model and options. */
+steel_ref_tape* steel_ref_trace_solver_articulation_dynamics(
+    const steel_ref_solver* solver,
     int32_t art
 );
 
@@ -95,6 +108,14 @@ int32_t steel_ref_registry_register_baked_articulation(
     steel_ref_registry* reg,
     const steel_ref_model* model,
     const steel_ref_options* opt,
+    int32_t art,
+    bool by_morphology_hash
+);
+
+/* Bakes and registers directly from a solver's live authoritative model and options. */
+int32_t steel_ref_registry_register_baked_solver_articulation(
+    steel_ref_registry* reg,
+    const steel_ref_solver* solver,
     int32_t art,
     bool by_morphology_hash
 );

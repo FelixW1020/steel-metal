@@ -1042,6 +1042,32 @@ static void test_c_api_body_parent_forces_and_tools(void) {
             CHECK(steel_ref_registry_verifier_report_count(reg) == 2u);
             CHECK(steel_ref_registry_verifier_failure_count(reg) == 0u);
 
+            /* P1 live-edit invalidation via C API: double mass, step under zero gravity + 10 N force. */
+            {
+                steel_ref_vec3 zero_g = {0.0f, 0.0f, 0.0f};
+                steel_ref_set_gravity(free_solver, zero_g);
+                int32_t body0 = 0;
+                steel_ref_vec3 I2 = {0.2f, 0.2f, 0.2f};
+                CHECK(steel_ref_set_body_inertia(free_solver, &body0, 1, 2.0f, I2) == STEEL_REF_OK);
+
+                float force_x[6] = {10.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                memset(qd_free, 0, sizeof(qd_free));
+                sv_free.applied_tau = force_x;
+                CHECK(steel_ref_step(free_solver, &sv_free, 0.01f, true, &err) == STEEL_REF_OK);
+                /* Stale baked kernel must be bypassed: 10 N / 2 kg * 0.01 s == 0.05 m/s (NOT 0.10). */
+                CHECK_NEAR(qd_free[0], 0.05f, 1e-5);
+                CHECK(steel_ref_registry_verifier_report_count(reg) == 2u);
+
+                /* Re-bake directly from the solver's live authoritative model and verify. */
+                CHECK(steel_ref_registry_register_baked_solver_articulation(
+                    reg, free_solver, 0, by_hash != 0) == STEEL_REF_OK);
+                memset(qd_free, 0, sizeof(qd_free));
+                CHECK(steel_ref_step(free_solver, &sv_free, 0.01f, true, &err) == STEEL_REF_OK);
+                CHECK_NEAR(qd_free[0], 0.05f, 1e-5);
+                CHECK(steel_ref_registry_verifier_report_count(reg) == 3u);
+                CHECK(steel_ref_registry_verifier_failure_count(reg) == 0u);
+            }
+
             steel_ref_solver_destroy(free_solver);
             steel_ref_registry_destroy(reg);
         }

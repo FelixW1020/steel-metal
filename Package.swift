@@ -16,7 +16,7 @@ let package = Package(
     platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
         .library(name: "SteelRef", targets: ["SteelRefBase", "SteelRefCollision", "SteelRefSolver"]),
-        .library(name: "SteelRefTools", targets: ["SteelRefTools"]),
+        .library(name: "SteelRefTools", targets: ["SteelRefTools", "SolverTools"]),
         .library(name: "Utils", targets: ["Utils"]),
         .library(name: "Geometry", targets: ["Geometry"]),
         .library(name: "Scene", targets: ["Scene"]),
@@ -62,8 +62,11 @@ let package = Package(
             resources: [.copy("Shaders")]),
         .target(
             name: "Solver",
-            dependencies: ["SteelRefBase", "SteelRefCollision", "SteelRefSolver", "SteelRefTools", "Utils", "Geometry", "Scene", "Collision"],
+            dependencies: ["SteelRefBase", "SteelRefCollision", "SteelRefSolver", "Utils", "Geometry", "Scene", "Collision"],
             resources: [.copy("Shaders")]),
+        .target(
+            name: "SolverTools",
+            dependencies: ["Solver", "SteelRefBase", "SteelRefSolver", "SteelRefTools"]),
         .target(name: "Assets", dependencies: ["Utils", "Geometry", "Scene", "Solver"]),
         // The C ABI: CSteel holds the public header (steel.h), SteelC implements it in Swift.
         .target(name: "CSteel", path: "Sources/SteelC/CSteel"),
@@ -83,7 +86,7 @@ let package = Package(
             name: "CollisionTests", dependencies: ["Scene", "Collision"],
             resources: [.copy("Fixtures")]),
         .testTarget(
-            name: "SolverTests", dependencies: ["Scene", "Collision", "Solver"]),
+            name: "SolverTests", dependencies: ["Scene", "Collision", "Solver", "SolverTools"]),
         .testTarget(
             name: "AssetsTests",
             dependencies: ["Assets", "Scene", "Solver"],

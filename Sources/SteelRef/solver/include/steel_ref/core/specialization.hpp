@@ -252,6 +252,14 @@ struct ArticulationKernelSet {
     ArtSolveFn cholesky_solve = nullptr;
     ArtFusedDynamicsFn fused_prepare = nullptr;
     void* user_ctx = nullptr;
+    /// Non-zero when this kernel bakes articulation parameters (mass, inertia, COM, link frames,
+    /// DOF gains/armature, damping). Live model edits update `art_morphology_hash`, automatically
+    /// invalidating stale baked kernels regardless of index vs morphology registration.
+    uint64_t expected_morphology_hash = 0;
+    /// Non-zero when this kernel bakes dynamics options (`scale_saturated_drives`,
+    /// `mass_matrix_relative_load`, `angular_damping`). `set_options` changes automatically
+    /// invalidate stale baked kernels.
+    uint64_t expected_options_hash = 0;
 };
 
 struct SceneDescriptor {
@@ -343,12 +351,31 @@ public:
         scene_rules.push_back(std::move(rule));
     }
 
-    const ArticulationKernelSet* find_articulation_kernels(int32_t art, uint64_t hash) const noexcept {
+    static bool kernel_matches(
+        const ArticulationKernelSet& ks, uint64_t hash, uint64_t opt_hash
+    ) noexcept {
+        if (ks.expected_morphology_hash != 0 && ks.expected_morphology_hash != hash) {
+            return false;
+        }
+        if (ks.expected_options_hash != 0 && opt_hash != 0 &&
+            ks.expected_options_hash != opt_hash) {
+            return false;
+        }
+        return true;
+    }
+
+    const ArticulationKernelSet* find_articulation_kernels(
+        int32_t art, uint64_t hash, uint64_t opt_hash = 0
+    ) const noexcept {
         if (auto it = by_articulation_index.find(art); it != by_articulation_index.end()) {
-            return &it->second;
+            if (kernel_matches(it->second, hash, opt_hash)) {
+                return &it->second;
+            }
         }
         if (auto it = by_morphology_hash.find(hash); it != by_morphology_hash.end()) {
-            return &it->second;
+            if (kernel_matches(it->second, hash, opt_hash)) {
+                return &it->second;
+            }
         }
         return nullptr;
     }

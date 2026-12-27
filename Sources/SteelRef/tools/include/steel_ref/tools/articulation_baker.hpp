@@ -16,6 +16,7 @@ struct BakedArticulationTape {
     TraceTape fk_tape;
     TraceTape dynamics_tape;
     uint64_t morphology_hash = 0;
+    uint64_t options_hash = 0;
     int32_t art_dof_count = 0;
     int32_t art_coord_count = 0;
     int32_t art_joint_count = 0;

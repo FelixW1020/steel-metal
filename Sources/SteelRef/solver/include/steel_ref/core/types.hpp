@@ -243,6 +243,9 @@ struct Options {
                 std::max(closure_extra_iterations, 0)};
     }
 
+    /// Deterministic non-zero hash of options baked into traced articulation dynamics kernels.
+    uint64_t compute_dynamics_options_hash() const noexcept;
+
     /// Exact Newton PR #6127 55-step bisection for frequency-based contact impedance.
     void resolved_contact_impedance(
         float dt, int32_t pos_iters, int32_t vel_iters, int32_t substeps,

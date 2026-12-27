@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "steel_ref/constraints/contact_stream.hpp"
 #include "steel_ref/core/specialization.hpp"
 #include "steel_ref/core/types.hpp"
 #include "steel_ref/dynamics/dynamics_kernels.hpp"
@@ -1137,6 +1138,253 @@ void test_p1_2_all_downstream_stages_verified_against_noop() {
     }
 }
 
+// ── Test 5: P1 Regression — Baked Kernels Invalidated on Live Edits ────────
+
+void test_p1_baked_kernels_invalidated_on_live_edits() {
+    std::printf("Running test_p1_baked_kernels_invalidated_on_live_edits...\n");
+    const float dt = 0.01f;
+
+    // 1. Exact mass-doubling scenario under applied force (both index & morphology modes).
+    for (int mode = 0; mode < 2; ++mode) {
+        ModelData model = build_single_free_box_model(/*ground_enabled=*/false, /*init_z=*/2.0f);
+        model.gravity = Vec3f::zero();
+        model.body_mass[0] = 1.0f;
+        model.body_inertia[0] = Vec3f(0.1f, 0.1f, 0.1f);
+        model.finalize_integrated();
+
+        Options opt;
+        opt.iterations = 4;
+        opt.angular_damping = 0.0f;
+
+        BakedArticulationTape baked = bake_articulation(model, opt, 0);
+        ArticulationKernelSet ks = make_tape_backed_kernels(&baked);
+        CHECK(ks.expected_morphology_hash == baked.morphology_hash);
+        CHECK(ks.expected_options_hash == baked.options_hash);
+
+        std::vector<VerificationReport> reports;
+        SpecializationRegistry reg;
+        if (mode == 0) {
+            reg.register_articulation(0, ks);
+        } else {
+            reg.register_morphology(baked.morphology_hash, ks);
+        }
+        reg.verifier.enabled = true;
+        reg.verifier.abs_tol = 1e-5;
+        reg.verifier.rel_tol = 1e-4;
+        reg.verifier.abort_on_failure = true;
+        reg.verifier.reports = &reports;
+
+        RefSolver solver(model, opt, Capacity{},
+                         ContactStorageMode::Compatible,
+                         ContactResponse::Immediate, &reg);
+        CHECK(solver.is_valid());
+
+        // Before live edit: F = 10 N on m = 1 kg for dt = 0.01 s -> v = 0.10 m/s via baked kernel.
+        {
+            OwnedState st(solver.model());
+            st.applied_tau[0] = 10.0f;
+            StateView sv = st.view();
+            CHECK(solver.step(sv, dt) == Status::Ok);
+            CHECK_NEAR(st.qd[0], 0.10f, 1e-5);
+            CHECK(reports.size() == 1u);
+            CHECK(reports[0].passed);
+        }
+
+        // Live edit: double mass to 2.0 kg. Stale baked kernel must be invalidated automatically.
+        const int32_t body0 = 0;
+        CHECK(solver.set_body_inertia(&body0, 1, 2.0f, Vec3f(0.2f, 0.2f, 0.2f)) == Status::Ok);
+        {
+            OwnedState st(solver.model());
+            st.applied_tau[0] = 10.0f;
+            StateView sv = st.view();
+            CHECK(solver.step(sv, dt) == Status::Ok);
+            // Reference velocity with m = 2 kg: 10 / 2 * 0.01 = 0.05 m/s (NOT stale 0.10 m/s!).
+            CHECK_NEAR(st.qd[0], 0.05f, 1e-5);
+            // Stale baked kernel was skipped (no new fused_prepare report).
+            CHECK(reports.size() == 1u);
+        }
+
+        // Re-bake from the solver's live mutated model -> new baked kernel activates and passes verifier!
+        BakedArticulationTape rebaked = bake_articulation(solver.model(), solver.options(), 0);
+        ArticulationKernelSet ks2 = make_tape_backed_kernels(&rebaked);
+        if (mode == 0) {
+            reg.register_articulation(0, ks2);
+        } else {
+            reg.register_morphology(rebaked.morphology_hash, ks2);
+        }
+        {
+            OwnedState st(solver.model());
+            st.applied_tau[0] = 10.0f;
+            StateView sv = st.view();
+            CHECK(solver.step(sv, dt) == Status::Ok);
+            CHECK_NEAR(st.qd[0], 0.05f, 1e-5);
+            CHECK(reports.size() == 2u);
+            CHECK(reports[1].passed);
+        }
+    }
+
+    // 2. Live set_body_mass_properties, update_link_frames, update_joint_dofs, and set_options
+    //    must all invalidate index-registered baked kernels too.
+    {
+        ModelData pend = build_small_3dof_chain();
+        pend.finalize_integrated();
+        Options opt;
+        opt.iterations = 8;
+        opt.angular_damping = 0.0f;
+
+        BakedArticulationTape baked = bake_articulation(pend, opt, 0);
+        SpecializationRegistry reg;
+        reg.register_articulation(0, make_tape_backed_kernels(&baked));
+
+        RefSolver baked_solver(pend, opt, Capacity{},
+                               ContactStorageMode::Compatible,
+                               ContactResponse::Immediate, &reg);
+        RefSolver ref_solver(pend, opt, Capacity{},
+                             ContactStorageMode::Compatible,
+                             ContactResponse::Immediate, nullptr);
+
+        // Live edit DOF armature & drive stiffness on joint 0.
+        const int32_t dof0 = 0;
+        const float new_arm = 0.5f;
+        const float new_ke = 80.0f;
+        CHECK(baked_solver.update_joint_dofs(&dof0, 1, &new_arm, &new_ke, nullptr, nullptr, nullptr) == Status::Ok);
+        CHECK(ref_solver.update_joint_dofs(&dof0, 1, &new_arm, &new_ke, nullptr, nullptr, nullptr) == Status::Ok);
+
+        // Live edit link frame on body 1.
+        const int32_t body1 = 1;
+        const Transformf shifted_xp(Vec3f(0.0f, 0.0f, -0.75f), Quatf::identity());
+        CHECK(baked_solver.update_link_frames(&body1, 1, &shifted_xp, nullptr) == Status::Ok);
+        CHECK(ref_solver.update_link_frames(&body1, 1, &shifted_xp, nullptr) == Status::Ok);
+
+        // Live edit options (mass_matrix_relative_load).
+        opt.mass_matrix_relative_load = 0.05f;
+        baked_solver.set_options(opt);
+        ref_solver.set_options(opt);
+
+        OwnedState sb(baked_solver.model());
+        sb.q[0] = 0.4f;
+        sb.target_pos[0] = -0.2f;
+        OwnedState sr = sb;
+        StateView svb = sb.view();
+        StateView svr = sr.view();
+        for (int s = 0; s < 5; ++s) {
+            CHECK(baked_solver.step(svb, dt) == Status::Ok);
+            CHECK(ref_solver.step(svr, dt) == Status::Ok);
+        }
+        for (size_t i = 0; i < sb.q.size(); ++i) CHECK_NEAR(sb.q[i], sr.q[i], 1e-6);
+        for (size_t i = 0; i < sb.qd.size(); ++i) CHECK_NEAR(sb.qd[i], sr.qd[i], 1e-6);
+    }
+}
+
+// ── Test 6: P2 Regression — Verifier Checks All Solver-Relevant Contact Physics ─
+
+enum class ContactCorruptionKind {
+    DiscardCompliance,
+    DiscardAdhesion,
+    DiscardTorsion,
+    DiscardStaticMu,
+    DiscardAngularFriction,
+};
+
+Status corrupt_contact_physics_hook(StepContext& ctx, void* user_ctx) {
+    const Status st = stages::collide_and_reduce(ctx, nullptr);
+    if (st != Status::Ok) return st;
+    const auto kind = *static_cast<const ContactCorruptionKind*>(user_ctx);
+    for (ContactPoint& cp : ctx.ws.step_contacts) {
+        switch (kind) {
+            case ContactCorruptionKind::DiscardCompliance:
+                cp.compliance_ke = 0.0f;
+                cp.compliance_kd = 0.0f;
+                break;
+            case ContactCorruptionKind::DiscardAdhesion:
+                cp.adhesion = 0.0f;
+                break;
+            case ContactCorruptionKind::DiscardTorsion:
+                cp.torsion_radius = 0.0f;
+                break;
+            case ContactCorruptionKind::DiscardStaticMu:
+                cp.static_mu = 0.0f;
+                break;
+            case ContactCorruptionKind::DiscardAngularFriction:
+                cp.angular_friction = Vec2f::zero();
+                break;
+        }
+    }
+    return Status::Ok;
+}
+
+void test_p2_verifier_catches_discarded_contact_compliance_and_material_props() {
+    std::printf("Running test_p2_verifier_catches_discarded_contact_compliance_and_material_props...\n");
+    const float dt = 1.0f / 120.0f;
+
+    const ContactCorruptionKind kinds[5] = {
+        ContactCorruptionKind::DiscardCompliance,
+        ContactCorruptionKind::DiscardAdhesion,
+        ContactCorruptionKind::DiscardTorsion,
+        ContactCorruptionKind::DiscardStaticMu,
+        ContactCorruptionKind::DiscardAngularFriction,
+    };
+
+    for (ContactCorruptionKind kind : kinds) {
+        ModelData model = build_single_free_box_model(/*ground_enabled=*/true, /*init_z=*/0.245f);
+        Options opt;
+        opt.iterations = 16;
+
+        switch (kind) {
+            case ContactCorruptionKind::DiscardCompliance:
+                model.body_compliance_ke = {250.0f};
+                model.body_compliance_kd = {10.0f};
+                opt.contact_compliance = true;
+                opt.friction_model = FrictionModel::Point;
+                break;
+            case ContactCorruptionKind::DiscardAdhesion:
+                model.ground_adhesion = 15.0f;
+                break;
+            case ContactCorruptionKind::DiscardTorsion:
+                model.ground_torsion_radius = 0.2f;
+                break;
+            case ContactCorruptionKind::DiscardStaticMu:
+                break;
+            case ContactCorruptionKind::DiscardAngularFriction:
+                model.body_angular_friction = {Vec2f(0.15f, 0.05f)};
+                model.ground_angular_friction = Vec2f(0.15f, 0.05f);
+                break;
+        }
+        model.finalize_integrated();
+
+        std::vector<VerificationReport> reports;
+        SpecializationRegistry reg;
+        ContactCorruptionKind local_kind = kind;
+        reg.register_stage(StageId::CollideAndReduce, &corrupt_contact_physics_hook, &local_kind);
+        reg.verifier.enabled = true;
+        reg.verifier.abs_tol = 1e-5;
+        reg.verifier.rel_tol = 1e-4;
+        reg.verifier.abort_on_failure = true;
+        reg.verifier.reports = &reports;
+
+        RefSolver solver(model, opt, Capacity{},
+                         ContactStorageMode::Compatible,
+                         ContactResponse::Immediate, &reg);
+        CHECK(solver.is_valid());
+        OwnedState st(solver.model());
+        StateView sv = st.view();
+        CHECK(solver.step(sv, dt) == Status::InternalError);
+        CHECK(reports.size() == 1u);
+        if (!reports.empty()) {
+            CHECK(reports[0].stage == StageId::CollideAndReduce);
+            CHECK(!reports[0].passed);
+            bool found_failed_diff = false;
+            for (const auto& d : reports[0].diffs) {
+                if (!d.passed) {
+                    found_failed_diff = true;
+                    break;
+                }
+            }
+            CHECK(found_failed_diff);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1144,6 +1392,8 @@ int main() {
     test_agentic_scene_specialization_and_verifier();
     test_p1_1_baked_articulation_runtime_dt();
     test_p1_2_all_downstream_stages_verified_against_noop();
+    test_p1_baked_kernels_invalidated_on_live_edits();
+    test_p2_verifier_catches_discarded_contact_compliance_and_material_props();
 
     std::printf("test_tracing_and_specialization: %d checks passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

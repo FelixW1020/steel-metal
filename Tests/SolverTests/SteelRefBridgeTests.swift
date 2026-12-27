@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Scene
+import SolverTools
 import XCTest
 import simd
 @testable import Solver
@@ -521,6 +522,56 @@ final class SteelRefBridgeTests: XCTestCase {
         for i in 0..<pendModel.dofCount {
             XCTAssertEqual(bakedPendState.qd[i], refPendState.qd[i], accuracy: 1e-4)
         }
+    }
+
+    // 9c. Live mass-property edits invalidate index-registered baked kernels & re-baking uses live model
+    func testBakedKernelInvalidatedOnLiveMassEditAndRebake() throws {
+        var model = makeFreeBoxModel(
+            halfExtents: F3(0.2, 0.2, 0.2), mass: 1.0, z: 2.0, gravity: .zero)
+        model.groundEnabled = false
+        var options = SteelOptions()
+        options.iterations = 4
+        options.angularDamping = 0
+
+        let bakedSolver = try SteelCPUSolver(model: model, options: options, configuration: .immediate)
+        let refSolver = try SteelCPUSolver(model: model, options: options, configuration: .immediate)
+
+        // Default registration mode (by articulation index) with verifier enabled.
+        try bakedSolver.injectBakedArticulation(
+            art: 0, byMorphologyHash: false, verify: true, absTol: 1e-5, relTol: 1e-4, abortOnFailure: true)
+
+        let stepDt: Float = 0.01
+        var sBaked = SteelState(model: model)
+        sBaked.appliedTau[0] = 10.0
+        try bakedSolver.stepChecked(&sBaked, dt: stepDt)
+        XCTAssertEqual(sBaked.qd[0], 0.10, accuracy: 1e-5)
+        XCTAssertEqual(bakedSolver.verifierReportCount, 1)
+        XCTAssertEqual(bakedSolver.verifierFailureCount, 0)
+
+        // Live-edit body mass to 2.0 kg -> stale index-registered baked kernel must be invalidated.
+        try bakedSolver.setBodyInertia([0], mass: 2.0, inertia: F3(0.2, 0.2, 0.2))
+        try refSolver.setBodyInertia([0], mass: 2.0, inertia: F3(0.2, 0.2, 0.2))
+
+        sBaked = SteelState(model: model)
+        sBaked.appliedTau[0] = 10.0
+        var sRef = sBaked
+        try bakedSolver.stepChecked(&sBaked, dt: stepDt)
+        try refSolver.stepChecked(&sRef, dt: stepDt)
+        XCTAssertEqual(sRef.qd[0], 0.05, accuracy: 1e-5)
+        XCTAssertEqual(sBaked.qd[0], 0.05, accuracy: 1e-5,
+                       "Stale index-registered baked kernel must not retain old mass after setBodyInertia")
+        XCTAssertEqual(bakedSolver.verifierReportCount, 1,
+                       "Stale baked kernel should have been bypassed without running")
+
+        // Re-baking after the live edit traces the solver's live authoritative model (m = 2.0 kg).
+        try bakedSolver.injectBakedArticulation(
+            art: 0, byMorphologyHash: false, verify: true, absTol: 1e-5, relTol: 1e-4, abortOnFailure: true)
+        sBaked = SteelState(model: model)
+        sBaked.appliedTau[0] = 10.0
+        try bakedSolver.stepChecked(&sBaked, dt: stepDt)
+        XCTAssertEqual(sBaked.qd[0], 0.05, accuracy: 1e-5)
+        XCTAssertEqual(bakedSolver.verifierReportCount, 1)
+        XCTAssertEqual(bakedSolver.verifierFailureCount, 0)
     }
 
     // 10. Multi-world snapshot, restore, and branching on CPU

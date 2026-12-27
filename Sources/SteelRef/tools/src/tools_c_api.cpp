@@ -89,6 +89,18 @@ steel_ref_tape* steel_ref_trace_articulation_fk(
     return handle;
 }
 
+steel_ref_tape* steel_ref_trace_solver_articulation_fk(
+    const steel_ref_solver* solver,
+    int32_t art
+) {
+    if (solver == nullptr || !solver->impl) return nullptr;
+    const ModelData& m = solver->impl->model();
+    if (art < 0 || art >= m.articulation_count) return nullptr;
+    auto* handle = new steel_ref_tape();
+    handle->tape = trace_articulation_fk(m, art);
+    return handle;
+}
+
 steel_ref_tape* steel_ref_trace_articulation_dynamics(
     const steel_ref_model* model,
     const steel_ref_options* opt,
@@ -101,6 +113,18 @@ steel_ref_tape* steel_ref_trace_articulation_dynamics(
     integrated.finalize_integrated();
     auto* handle = new steel_ref_tape();
     handle->tape = trace_articulation_free_dynamics(integrated, from_c_options(opt), art);
+    return handle;
+}
+
+steel_ref_tape* steel_ref_trace_solver_articulation_dynamics(
+    const steel_ref_solver* solver,
+    int32_t art
+) {
+    if (solver == nullptr || !solver->impl) return nullptr;
+    const ModelData& m = solver->impl->model();
+    if (art < 0 || art >= m.articulation_count) return nullptr;
+    auto* handle = new steel_ref_tape();
+    handle->tape = trace_articulation_free_dynamics(m, solver->impl->options(), art);
     return handle;
 }
 
@@ -185,6 +209,34 @@ int32_t steel_ref_registry_register_baked_articulation(
     integrated.finalize_integrated();
     auto baked = std::make_unique<BakedArticulationTape>(
         bake_articulation(integrated, from_c_options(opt), art));
+    const ArticulationKernelSet ks = make_tape_backed_kernels(baked.get());
+
+    ToolsRegistryCState& c_state = ensure_tools_c_state(reg);
+    SpecializationRegistry& sreg = solver_registry(reg->reg);
+    if (by_morphology_hash) {
+        sreg.register_morphology(baked->morphology_hash, ks);
+    } else {
+        sreg.register_articulation(art, ks);
+    }
+    c_state.owned_baked.push_back(std::move(baked));
+    return STEEL_REF_OK;
+}
+
+int32_t steel_ref_registry_register_baked_solver_articulation(
+    steel_ref_registry* reg,
+    const steel_ref_solver* solver,
+    int32_t art,
+    bool by_morphology_hash
+) {
+    if (reg == nullptr || solver == nullptr || !solver->impl) {
+        return STEEL_REF_INVALID_ARGUMENT;
+    }
+    const ModelData& m = solver->impl->model();
+    if (art < 0 || art >= m.articulation_count) {
+        return STEEL_REF_INVALID_ARGUMENT;
+    }
+    auto baked = std::make_unique<BakedArticulationTape>(
+        bake_articulation(m, solver->impl->options(), art));
     const ArticulationKernelSet ks = make_tape_backed_kernels(baked.get());
 
     ToolsRegistryCState& c_state = ensure_tools_c_state(reg);

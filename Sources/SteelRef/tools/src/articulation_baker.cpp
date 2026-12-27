@@ -430,9 +430,8 @@ BakedArticulationTape bake_articulation(
     }
     const int32_t j_start = m.art_joint_start[static_cast<size_t>(art)];
     const int32_t j_end = m.art_joint_start[static_cast<size_t>(art + 1)];
-    baked.morphology_hash = (static_cast<size_t>(art) < m.art_morphology_hash.size())
-        ? m.art_morphology_hash[static_cast<size_t>(art)]
-        : m.compute_morphology_hash(art);
+    baked.morphology_hash = m.compute_morphology_hash(art);
+    baked.options_hash = opt.compute_dynamics_options_hash();
     baked.art_dof_count = m.art_dof_count[static_cast<size_t>(art)];
     baked.art_coord_count = m.joint_q_start[static_cast<size_t>(j_end)] -
                             m.joint_q_start[static_cast<size_t>(j_start)];
@@ -452,6 +451,8 @@ ArticulationKernelSet make_tape_backed_kernels(const BakedArticulationTape* bake
     ArticulationKernelSet ks;
     if (baked == nullptr) return ks;
     ks.user_ctx = const_cast<BakedArticulationTape*>(baked);
+    ks.expected_morphology_hash = baked->morphology_hash;
+    ks.expected_options_hash = baked->options_hash;
     if (!baked->fk_tape.outputs().empty()) {
         ks.fk = &tape_backed_fk_fn;
     }

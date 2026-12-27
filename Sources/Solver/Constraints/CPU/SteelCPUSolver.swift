@@ -76,9 +76,8 @@ public final class SteelCPUSolver {
     /// A Steel rebound target replaced the bias (SteelImpactModel.steelBias).
     static let contactRebound: UInt8 = 1 << 5
 
-    let refModel: OpaquePointer
-    let refSolver: OpaquePointer
-    var refRegistry: OpaquePointer?
+    package let refSolver: OpaquePointer
+    package var refRegistry: OpaquePointer?
 
     public internal(set) var model: SteelModel
     private let supportsNesterovMomentum: Bool
@@ -676,6 +675,7 @@ public final class SteelCPUSolver {
             usesAuthored: !model.initialArticulationGravities.isEmpty)
 
         let builtModel = makeSteelRefModel(from: model)
+        defer { steel_ref_model_destroy(builtModel) }
         var cfg = steel_ref_solver_config()
         steel_ref_solver_config_init(&cfg)
         cfg.options = makeSteelRefOptions(from: options)
@@ -689,7 +689,6 @@ public final class SteelCPUSolver {
         steel_ref_error_clear(&err)
         guard let builtSolver = steel_ref_solver_create(builtModel, &cfg, &err) else {
             let msg = steelRefErrorMessage(err)
-            steel_ref_model_destroy(builtModel)
             if strictValidation {
                 throw SteelConfigurationError.unsupported(
                     msg.isEmpty ? "SteelRef solver initialization failed" : msg)
@@ -697,7 +696,6 @@ public final class SteelCPUSolver {
             preconditionFailure("SteelRef solver initialization failed: \(msg)")
         }
 
-        self.refModel = builtModel
         self.refSolver = builtSolver
 
         var builtRows: [Rows] = []
@@ -739,7 +737,6 @@ public final class SteelCPUSolver {
 
     deinit {
         steel_ref_solver_destroy(refSolver)
-        steel_ref_model_destroy(refModel)
         if let reg = refRegistry {
             steel_ref_registry_destroy(reg)
         }

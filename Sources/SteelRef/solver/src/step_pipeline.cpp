@@ -105,6 +105,54 @@ inline BufferDiff diff_transforms(
     return diff_float_buffers(name, e.data(), a.data(), e.size(), abs_tol, rel_tol);
 }
 
+inline BufferDiff diff_double_buffers(
+    const std::string& name,
+    const double* expected, const double* actual, size_t n,
+    double abs_tol, double rel_tol
+) {
+    BufferDiff d;
+    d.buffer_name = name;
+    d.passed = true;
+    for (size_t i = 0; i < n; ++i) {
+        const double e = expected[i];
+        const double a = actual[i];
+        if (!std::isfinite(e) || !std::isfinite(a)) {
+            d.has_non_finite = true;
+            d.passed = false;
+            d.worst_index = static_cast<int64_t>(i);
+            d.expected_val = e;
+            d.actual_val = a;
+            break;
+        }
+        const double ae = std::fabs(a - e);
+        const double re = ae / std::max(std::fabs(e), 1e-12);
+        if (ae > d.max_abs_err) {
+            d.max_abs_err = ae;
+            d.max_rel_err = re;
+            d.worst_index = static_cast<int64_t>(i);
+            d.expected_val = e;
+            d.actual_val = a;
+        }
+        if (ae > abs_tol && re > rel_tol) {
+            d.passed = false;
+        }
+    }
+    return d;
+}
+
+inline BufferDiff diff_vec2s(
+    const std::string& name,
+    const Vec2f* expected, const Vec2f* actual, size_t count,
+    double abs_tol, double rel_tol
+) {
+    std::vector<float> e(count * 2u), a(count * 2u);
+    for (size_t i = 0; i < count; ++i) {
+        e[i * 2 + 0] = expected[i].x; e[i * 2 + 1] = expected[i].y;
+        a[i * 2 + 0] = actual[i].x;   a[i * 2 + 1] = actual[i].y;
+    }
+    return diff_float_buffers(name, e.data(), a.data(), e.size(), abs_tol, rel_tol);
+}
+
 inline BufferDiff diff_vec3s(
     const std::string& name,
     const Vec3f* expected, const Vec3f* actual, size_t count,
@@ -518,10 +566,11 @@ Status RefSolver::run_stage(StageId id, StepContext& ctx, StageFn default_fn) {
 
     bool has_art_spec = false;
     if (override_fn == nullptr && registry_ != nullptr && registry_->verifier.enabled) {
+        const uint64_t opt_hash = options_.compute_dynamics_options_hash();
         for (int32_t art = 0; art < model_.articulation_count; ++art) {
             const size_t ai = static_cast<size_t>(art);
             if (ws_.art_active[ai] == 0) continue;
-            const auto* ks = registry_->find_articulation_kernels(art, model_.art_morphology_hash[ai]);
+            const auto* ks = registry_->find_articulation_kernels(art, model_.art_morphology_hash[ai], opt_hash);
             if (ks == nullptr) continue;
             if ((id == StageId::ForwardKinematics && ks->fk != nullptr) ||
                 (id == StageId::InverseDynamics && ks->inverse_dynamics != nullptr) ||
@@ -647,32 +696,78 @@ Status RefSolver::run_stage(StageId id, StepContext& ctx, StageFn default_fn) {
                     std::vector<int32_t> e_world(n_ref), a_world(n_ref);
                     std::vector<int32_t> e_ba(n_ref), a_ba(n_ref), e_bb(n_ref), a_bb(n_ref);
                     std::vector<int32_t> e_sa(n_ref), a_sa(n_ref), e_sb(n_ref), a_sb(n_ref);
+                    std::vector<uint32_t> e_feat(n_ref), a_feat(n_ref);
+                    std::vector<int32_t> e_id(n_ref), a_id(n_ref);
+                    std::vector<uint32_t> e_rga(n_ref), a_rga(n_ref), e_rgb(n_ref), a_rgb(n_ref);
+                    std::vector<uint8_t> e_ext(n_ref), a_ext(n_ref);
                     std::vector<Vec3f> e_pa(n_ref), a_pa(n_ref), e_pb(n_ref), a_pb(n_ref), e_n(n_ref), a_n(n_ref);
-                    std::vector<float> e_mu(n_ref), a_mu(n_ref), e_rest(n_ref), a_rest(n_ref);
+                    std::vector<double> e_ggap(n_ref), a_ggap(n_ref);
+                    std::vector<float> e_mu(n_ref), a_mu(n_ref), e_smu(n_ref), a_smu(n_ref);
+                    std::vector<float> e_rest(n_ref), a_rest(n_ref);
+                    std::vector<float> e_adh(n_ref), a_adh(n_ref), e_agap(n_ref), a_agap(n_ref);
+                    std::vector<float> e_tor(n_ref), a_tor(n_ref);
+                    std::vector<Vec2f> e_af(n_ref), a_af(n_ref);
+                    std::vector<float> e_ke(n_ref), a_ke(n_ref), e_kd(n_ref), a_kd(n_ref);
+                    std::vector<Vec3f> e_mao(n_ref), a_mao(n_ref), e_maa(n_ref), a_maa(n_ref);
+                    std::vector<Vec3f> e_mbo(n_ref), a_mbo(n_ref), e_mba(n_ref), a_mba(n_ref);
                     for (size_t i = 0; i < n_ref; ++i) {
                         const ContactPoint& ec = shadow_ws.step_contacts[i];
                         const ContactPoint& ac = ws_.step_contacts[i];
-                        e_world[i] = ec.world;       a_world[i] = ac.world;
-                        e_ba[i] = ec.body_a;         a_ba[i] = ac.body_a;
-                        e_bb[i] = ec.body_b;         a_bb[i] = ac.body_b;
-                        e_sa[i] = ec.shape_a;        a_sa[i] = ac.shape_a;
-                        e_sb[i] = ec.shape_b;        a_sb[i] = ac.shape_b;
-                        e_pa[i] = ec.point_a;        a_pa[i] = ac.point_a;
-                        e_pb[i] = ec.point_b;        a_pb[i] = ac.point_b;
-                        e_n[i] = ec.normal;          a_n[i] = ac.normal;
-                        e_mu[i] = ec.mu;             a_mu[i] = ac.mu;
-                        e_rest[i] = ec.restitution;  a_rest[i] = ac.restitution;
+                        e_world[i] = ec.world;                  a_world[i] = ac.world;
+                        e_ba[i] = ec.body_a;                    a_ba[i] = ac.body_a;
+                        e_bb[i] = ec.body_b;                    a_bb[i] = ac.body_b;
+                        e_sa[i] = ec.shape_a;                   a_sa[i] = ac.shape_a;
+                        e_sb[i] = ec.shape_b;                   a_sb[i] = ac.shape_b;
+                        e_feat[i] = ec.feature;                 a_feat[i] = ac.feature;
+                        e_id[i] = ec.identity;                  a_id[i] = ac.identity;
+                        e_rga[i] = ec.reduction_group_a;        a_rga[i] = ac.reduction_group_a;
+                        e_rgb[i] = ec.reduction_group_b;        a_rgb[i] = ac.reduction_group_b;
+                        e_ext[i] = ec.external ? 1u : 0u;       a_ext[i] = ac.external ? 1u : 0u;
+                        e_pa[i] = ec.point_a;                   a_pa[i] = ac.point_a;
+                        e_pb[i] = ec.point_b;                   a_pb[i] = ac.point_b;
+                        e_n[i] = ec.normal;                     a_n[i] = ac.normal;
+                        e_ggap[i] = ec.grouping_gap;            a_ggap[i] = ac.grouping_gap;
+                        e_mu[i] = ec.mu;                        a_mu[i] = ac.mu;
+                        e_smu[i] = ec.static_mu;                a_smu[i] = ac.static_mu;
+                        e_rest[i] = ec.restitution;             a_rest[i] = ac.restitution;
+                        e_adh[i] = ec.adhesion;                 a_adh[i] = ac.adhesion;
+                        e_agap[i] = ec.adhesive_gap;            a_agap[i] = ac.adhesive_gap;
+                        e_tor[i] = ec.torsion_radius;           a_tor[i] = ac.torsion_radius;
+                        e_af[i] = ec.angular_friction;          a_af[i] = ac.angular_friction;
+                        e_ke[i] = ec.compliance_ke;             a_ke[i] = ac.compliance_ke;
+                        e_kd[i] = ec.compliance_kd;             a_kd[i] = ac.compliance_kd;
+                        e_mao[i] = ec.motion_a.origin;          a_mao[i] = ac.motion_a.origin;
+                        e_maa[i] = ec.motion_a.angular;         a_maa[i] = ac.motion_a.angular;
+                        e_mbo[i] = ec.motion_b.origin;          a_mbo[i] = ac.motion_b.origin;
+                        e_mba[i] = ec.motion_b.angular;         a_mba[i] = ac.motion_b.angular;
                     }
                     check_diff(diff_int_buffers("step_contacts.world", e_world.data(), a_world.data(), n_ref));
                     check_diff(diff_int_buffers("step_contacts.body_a", e_ba.data(), a_ba.data(), n_ref));
                     check_diff(diff_int_buffers("step_contacts.body_b", e_bb.data(), a_bb.data(), n_ref));
                     check_diff(diff_int_buffers("step_contacts.shape_a", e_sa.data(), a_sa.data(), n_ref));
                     check_diff(diff_int_buffers("step_contacts.shape_b", e_sb.data(), a_sb.data(), n_ref));
+                    check_diff(diff_int_buffers("step_contacts.feature", e_feat.data(), a_feat.data(), n_ref));
+                    check_diff(diff_int_buffers("step_contacts.identity", e_id.data(), a_id.data(), n_ref));
+                    check_diff(diff_int_buffers("step_contacts.reduction_group_a", e_rga.data(), a_rga.data(), n_ref));
+                    check_diff(diff_int_buffers("step_contacts.reduction_group_b", e_rgb.data(), a_rgb.data(), n_ref));
+                    check_diff(diff_int_buffers("step_contacts.external", e_ext.data(), a_ext.data(), n_ref));
                     check_diff(diff_vec3s("step_contacts.point_a", e_pa.data(), a_pa.data(), n_ref, abs_tol, rel_tol));
                     check_diff(diff_vec3s("step_contacts.point_b", e_pb.data(), a_pb.data(), n_ref, abs_tol, rel_tol));
                     check_diff(diff_vec3s("step_contacts.normal", e_n.data(), a_n.data(), n_ref, abs_tol, rel_tol));
+                    check_diff(diff_double_buffers("step_contacts.grouping_gap", e_ggap.data(), a_ggap.data(), n_ref, abs_tol, rel_tol));
                     check_diff(diff_float_buffers("step_contacts.mu", e_mu.data(), a_mu.data(), n_ref, abs_tol, rel_tol));
+                    check_diff(diff_float_buffers("step_contacts.static_mu", e_smu.data(), a_smu.data(), n_ref, abs_tol, rel_tol));
                     check_diff(diff_float_buffers("step_contacts.restitution", e_rest.data(), a_rest.data(), n_ref, abs_tol, rel_tol));
+                    check_diff(diff_float_buffers("step_contacts.adhesion", e_adh.data(), a_adh.data(), n_ref, abs_tol, rel_tol));
+                    check_diff(diff_float_buffers("step_contacts.adhesive_gap", e_agap.data(), a_agap.data(), n_ref, abs_tol, rel_tol));
+                    check_diff(diff_float_buffers("step_contacts.torsion_radius", e_tor.data(), a_tor.data(), n_ref, abs_tol, rel_tol));
+                    check_diff(diff_vec2s("step_contacts.angular_friction", e_af.data(), a_af.data(), n_ref, abs_tol, rel_tol));
+                    check_diff(diff_float_buffers("step_contacts.compliance_ke", e_ke.data(), a_ke.data(), n_ref, abs_tol, rel_tol));
+                    check_diff(diff_float_buffers("step_contacts.compliance_kd", e_kd.data(), a_kd.data(), n_ref, abs_tol, rel_tol));
+                    check_diff(diff_vec3s("step_contacts.motion_a.origin", e_mao.data(), a_mao.data(), n_ref, abs_tol, rel_tol));
+                    check_diff(diff_vec3s("step_contacts.motion_a.angular", e_maa.data(), a_maa.data(), n_ref, abs_tol, rel_tol));
+                    check_diff(diff_vec3s("step_contacts.motion_b.origin", e_mbo.data(), a_mbo.data(), n_ref, abs_tol, rel_tol));
+                    check_diff(diff_vec3s("step_contacts.motion_b.angular", e_mba.data(), a_mba.data(), n_ref, abs_tol, rel_tol));
                 }
                 break;
             }
@@ -682,6 +777,13 @@ Status RefSolver::run_stage(StageId id, StepContext& ctx, StageFn default_fn) {
                 const size_t nw_act = rows_.worlds.size();
                 check_diff(diff_int_scalar("rows.world_count",
                                            static_cast<int64_t>(nw_ref), static_cast<int64_t>(nw_act)));
+                if (shadow_ws.constraint_overflow.size() == ws_.constraint_overflow.size() &&
+                    !ws_.constraint_overflow.empty()) {
+                    check_diff(diff_int_buffers("constraint_overflow",
+                                                shadow_ws.constraint_overflow.data(),
+                                                ws_.constraint_overflow.data(),
+                                                ws_.constraint_overflow.size()));
+                }
                 const size_t nw = std::min(nw_ref, nw_act);
                 for (size_t w = 0; w < nw; ++w) {
                     const std::string pfx = "rows[" + std::to_string(w) + "]";
@@ -708,12 +810,26 @@ Status RefSolver::run_stage(StageId id, StepContext& ctx, StageFn default_fn) {
                         const size_t cnt = static_cast<size_t>(er.count);
                         const size_t j_len = cnt * static_cast<size_t>(std::min(er.stride, ar.stride));
                         check_diff(diff_int_buffers(pfx + ".type", er.type.data(), ar.type.data(), cnt));
+                        check_diff(diff_int_buffers(pfx + ".parent", er.parent.data(), ar.parent.data(), cnt));
                         check_diff(diff_int_buffers(pfx + ".block_start", er.block_start.data(), ar.block_start.data(), cnt * 2u));
                         check_diff(diff_int_buffers(pfx + ".block_width", er.block_width.data(), ar.block_width.data(), cnt * 2u));
+                        check_diff(diff_int_buffers(pfx + ".slot_body", er.slot_body.data(), ar.slot_body.data(), cnt * 2u));
+                        check_diff(diff_int_buffers(pfx + ".row_identity", er.row_identity.data(), ar.row_identity.data(), cnt));
+                        check_diff(diff_int_buffers(pfx + ".is_propagation", er.is_propagation.data(), ar.is_propagation.data(), cnt));
+                        check_diff(diff_int_buffers(pfx + ".contact_flags", er.contact_flags.data(), ar.contact_flags.data(), cnt));
+                        check_diff(diff_int_buffers(pfx + ".friction_load", er.friction_load.data(), ar.friction_load.data(), cnt * 2u));
+                        check_diff(diff_int_buffers(pfx + ".torsion_start", er.torsion_start.data(), ar.torsion_start.data(), cnt));
+                        check_diff(diff_int_buffers(pfx + ".torsion_end", er.torsion_end.data(), ar.torsion_end.data(), cnt));
                         check_diff(diff_float_buffers(pfx + ".J", er.J.data(), ar.J.data(), j_len, abs_tol, rel_tol));
                         check_diff(diff_float_buffers(pfx + ".mu", er.mu.data(), ar.mu.data(), cnt, abs_tol, rel_tol));
                         check_diff(diff_float_buffers(pfx + ".phi", er.phi.data(), ar.phi.data(), cnt, abs_tol, rel_tol));
                         check_diff(diff_float_buffers(pfx + ".restitution", er.restitution.data(), ar.restitution.data(), cnt, abs_tol, rel_tol));
+                        check_diff(diff_float_buffers(pfx + ".depenetration", er.depenetration.data(), ar.depenetration.data(), cnt, abs_tol, rel_tol));
+                        check_diff(diff_float_buffers(pfx + ".target_velocity", er.target_velocity.data(), ar.target_velocity.data(), cnt, abs_tol, rel_tol));
+                        check_diff(diff_float_buffers(pfx + ".adhesion_pull", er.adhesion_pull.data(), ar.adhesion_pull.data(), cnt, abs_tol, rel_tol));
+                        check_diff(diff_float_buffers(pfx + ".compliance_gamma", er.compliance_gamma.data(), ar.compliance_gamma.data(), cnt, abs_tol, rel_tol));
+                        check_diff(diff_float_buffers(pfx + ".compliance_bias", er.compliance_bias.data(), ar.compliance_bias.data(), cnt, abs_tol, rel_tol));
+                        check_diff(diff_float_buffers(pfx + ".torsion_radius", er.torsion_radius.data(), ar.torsion_radius.data(), cnt, abs_tol, rel_tol));
                     }
                 }
                 break;
@@ -737,6 +853,8 @@ Status RefSolver::run_stage(StageId id, StepContext& ctx, StageFn default_fn) {
                         check_diff(diff_float_buffers(pfx + ".Y_split", er.Y_split.data(), ar.Y_split.data(), y_len, abs_tol, rel_tol));
                         check_diff(diff_float_buffers(pfx + ".diag", er.diag.data(), ar.diag.data(), cnt, abs_tol, rel_tol));
                         check_diff(diff_float_buffers(pfx + ".diag_split", er.diag_split.data(), ar.diag_split.data(), cnt, abs_tol, rel_tol));
+                        check_diff(diff_vec3s(pfx + ".cone_g0", er.cone_g0.data(), ar.cone_g0.data(), cnt, abs_tol, rel_tol));
+                        check_diff(diff_vec3s(pfx + ".cone_g1", er.cone_g1.data(), ar.cone_g1.data(), cnt, abs_tol, rel_tol));
                     }
                 }
                 break;
@@ -759,6 +877,8 @@ Status RefSolver::run_stage(StageId id, StepContext& ctx, StageFn default_fn) {
                         check_diff(diff_float_buffers(pfx + ".rhs_unbiased", er.rhs_unbiased.data(), ar.rhs_unbiased.data(), cnt, abs_tol, rel_tol));
                         check_diff(diff_float_buffers(pfx + ".target_velocity", er.target_velocity.data(), ar.target_velocity.data(), cnt, abs_tol, rel_tol));
                         check_diff(diff_float_buffers(pfx + ".depenetration", er.depenetration.data(), ar.depenetration.data(), cnt, abs_tol, rel_tol));
+                        check_diff(diff_float_buffers(pfx + ".compliance_bias", er.compliance_bias.data(), ar.compliance_bias.data(), cnt, abs_tol, rel_tol));
+                        check_diff(diff_int_buffers(pfx + ".contact_flags", er.contact_flags.data(), ar.contact_flags.data(), cnt));
                     }
                 }
                 break;
@@ -769,6 +889,14 @@ Status RefSolver::run_stage(StageId id, StepContext& ctx, StageFn default_fn) {
                                               ws_.v_out.size(), abs_tol, rel_tol));
                 check_diff(diff_float_buffers("v_snap", shadow_ws.v_snap.data(), ws_.v_snap.data(),
                                               ws_.v_snap.size(), abs_tol, rel_tol));
+                if (shadow_ws.warm_lambda.size() == ws_.warm_lambda.size() && !ws_.warm_lambda.empty()) {
+                    check_diff(diff_float_buffers("warm_lambda", shadow_ws.warm_lambda.data(), ws_.warm_lambda.data(),
+                                                  ws_.warm_lambda.size(), abs_tol, rel_tol));
+                }
+                if (shadow_ws.closure_broken.size() == ws_.closure_broken.size() && !ws_.closure_broken.empty()) {
+                    check_diff(diff_int_buffers("closure_broken", shadow_ws.closure_broken.data(), ws_.closure_broken.data(),
+                                                ws_.closure_broken.size()));
+                }
                 const size_t nw_ref = shadow_rows.worlds.size();
                 const size_t nw_act = rows_.worlds.size();
                 check_diff(diff_int_scalar("rows.world_count",
@@ -916,11 +1044,12 @@ bool RefSolver::run_fused_articulations(
 
     bool any_fused = false;
     handled_arts.assign(static_cast<size_t>(std::max(model_.articulation_count, 0)), 0u);
+    const uint64_t opt_hash = options_.compute_dynamics_options_hash();
     for (int32_t art = 0; art < model_.articulation_count; ++art) {
         const size_t ai = static_cast<size_t>(art);
         if (ws_.art_active[ai] == 0) continue;
         if (ai < ws_.carried_valid.size() && ws_.carried_valid[ai] != 0) continue;
-        const auto* ks = registry_->find_articulation_kernels(art, model_.art_morphology_hash[ai]);
+        const auto* ks = registry_->find_articulation_kernels(art, model_.art_morphology_hash[ai], opt_hash);
         if (ks == nullptr || ks->fused_prepare == nullptr) continue;
 
         any_fused = true;
