@@ -30,8 +30,26 @@ final class SteelImportedModel {
     init(description: SceneDescription, report entries: [(String, String, String, String)], lenient: Bool) throws {
         self.description = description
         self.lenient = lenient
-        layout = try SteelImportedModel.compile(description, worlds: 1, contacts: .automatic, lenient: lenient)
-        let lines = entries + layout.issues.map { ("approximated", $0.location, $0.feature.rawValue, $0.detail) }
+        let layoutDescription = description.worldCount > 1 ? try description.localWorld(0) : description
+        layout = try SteelImportedModel.compile(layoutDescription, worlds: 1, contacts: .automatic, lenient: lenient)
+        let compileIssues: [SceneCompileIssue]
+        if description.worldCount > 1 {
+            do {
+                let batched = try SceneCompiler.compileBatched(
+                    description, options: SceneCompileOptions(lenient: lenient, contacts: .automatic))
+                compileIssues = batched.issues
+            } catch let error as SceneCompileError {
+                throw SteelCError(
+                    Int32(STEEL_ERROR_UNSUPPORTED_FEATURE),
+                    "unsupported feature \(error.feature.rawValue) at \(error.issue.location): \(error.issue.detail)",
+                    element: error.issue.location)
+            } catch let error as SceneDescriptionError {
+                throw SteelCError(Int32(STEEL_ERROR_INVALID_ARGUMENT), error.description, element: error.path)
+            }
+        } else {
+            compileIssues = layout.issues
+        }
+        let lines = entries + compileIssues.map { ("approximated", $0.location, $0.feature.rawValue, $0.detail) }
         report = strdup(
             lines.map { [$0.0, $0.1, $0.2, $0.3].map(Self.clean).joined(separator: "\t") }.joined(separator: "\n"))
         updateShapeLinks()
@@ -41,7 +59,8 @@ final class SteelImportedModel {
     func edit(_ change: (inout SceneDescription) throws -> Void) throws {
         var d = description
         try change(&d)
-        let compiled = try Self.compile(d, worlds: 1, contacts: .automatic, lenient: lenient)
+        let layoutDescription = d.worldCount > 1 ? try d.localWorld(0) : d
+        let compiled = try Self.compile(layoutDescription, worlds: 1, contacts: .automatic, lenient: lenient)
         description = d
         layout = compiled
         updateShapeLinks()
@@ -92,11 +111,6 @@ final class SteelImportedModel {
             do {
                 let scene = try SteelScene.load(from: url)
                 let converted = try NewtonSceneConversion.description(of: scene, lenient: lenient, acceptsColoredSolveMode: true)
-                let worlds = converted.description.worldCount
-                guard sourceWorld != nil || worlds <= 1 else {
-                    throw SteelCError.invalid(
-                        "this scene folder has \(worlds) worlds; load one with world=k (0..<\(worlds)) and replicate it with Sim(worlds=...)")
-                }
                 let local = try sourceWorld.map { try converted.description.localWorld($0) } ?? converted.description
                 return try SteelImportedModel(
                     description: local.scaled(by: Double(scale)),
@@ -179,8 +193,8 @@ final class SteelImportedModel {
             let sceneBody = layout.sceneBodyOfSteelBody[body]
             let sceneJoint = layout.sceneJointOfSteelJoint[j]
             return SteelLinkRecord(
-                desc: desc, name: names.intern(description.bodies[sceneBody].name),
-                jointName: names.intern(description.joints[sceneJoint].name),
+                desc: desc, name: names.intern(layout.bodyNames[sceneBody]),
+                jointName: names.intern(layout.jointNames[sceneJoint]),
                 articulation: Int(m.jointArticulation[j]), parent: Int(m.jointParent[j]))
         }
     }

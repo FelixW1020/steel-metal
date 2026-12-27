@@ -253,12 +253,52 @@ public final class SteelResidentSolver {
             configuration: SteelSolverConfiguration(articulatedContactResponse: articulatedContactResponse), failurePolicy: failurePolicy)
     }
 
-    private init(
+    /// Package initializer accepting shared Metal queue and Metal 4 sparse context for multi-bucket batches.
+    package convenience init(
+        model: SteelModel, initialState: SteelState,
+        producer: RigidContactMetalProducer?, bodyTargets: [Int]?, worldOrigins: [F3]?,
+        options: SteelOptions = SteelOptions(), capacity: SteelCapacity = SteelCapacity(),
+        device: MTLDevice,
+        configuration: SteelSolverConfiguration = .newtonDefault,
+        failurePolicy: SteelResidentFailurePolicy = .strict,
+        sharedQueue: MTLCommandQueue?,
+        sharedSparseContext: AnyObject?
+    ) throws {
+        try self.init(
+            model: model, initialState: initialState, producer: producer,
+            bodyTargets: bodyTargets, worldOrigins: worldOrigins, options: options,
+            capacity: capacity, device: device, configuration: configuration,
+            failurePolicy: failurePolicy, sharedQueue: sharedQueue, sharedSparseContext: sharedSparseContext,
+            internalMarker: ())
+    }
+
+    private convenience init(
         model: SteelModel, initialState: SteelState, producer: RigidContactMetalProducer?,
         bodyTargets: [Int]?, worldOrigins: [F3]?, options: SteelOptions, capacity: SteelCapacity,
         device: MTLDevice,
         configuration: SteelSolverConfiguration,
         failurePolicy: SteelResidentFailurePolicy
+    ) throws {
+        let gpuProducer = producer as? RigidContactGPUProducer
+        try self.init(
+            model: model, initialState: initialState, producer: producer,
+            bodyTargets: bodyTargets, worldOrigins: worldOrigins, options: options,
+            capacity: capacity, device: device, configuration: configuration,
+            failurePolicy: failurePolicy,
+            sharedQueue: gpuProducer?.commandQueue,
+            sharedSparseContext: gpuProducer?.sparseContext,
+            internalMarker: ())
+    }
+
+    private init(
+        model: SteelModel, initialState: SteelState, producer: RigidContactMetalProducer?,
+        bodyTargets: [Int]?, worldOrigins: [F3]?, options: SteelOptions, capacity: SteelCapacity,
+        device: MTLDevice,
+        configuration: SteelSolverConfiguration,
+        failurePolicy: SteelResidentFailurePolicy,
+        sharedQueue: MTLCommandQueue?,
+        sharedSparseContext: AnyObject?,
+        internalMarker: Void
     ) throws {
         guard model.kinematicRotations.isEmpty || producer != nil else {
             throw SteelInputError.kinematicContactsRequireExternalStream
@@ -276,7 +316,8 @@ public final class SteelResidentSolver {
         self.failurePolicy = failurePolicy
         solver = try SteelMetalSolver(
             model: model, options: options, configuration: configuration, capacity: capacity, device: device,
-            contactStorage: producer == nil ? .compatible : .externalOnly)
+            contactStorage: producer == nil ? .compatible : .externalOnly,
+            sharedQueue: sharedQueue, sharedSparseContext: sharedSparseContext)
         solver.differentiableCollisionProducer = producer as? RigidContactGPUProducer
         try solver.validateSolveSchedule()
         try solver.uploadChecked(initialState, resetSolverHistory: true)
@@ -337,14 +378,15 @@ public final class SteelResidentSolver {
 
     /// The solver's state buffers (see `SteelResidentState` for the ownership rules).
     public var state: SteelResidentState {
-        SteelResidentState(
+        let uniform = model.isUniformWorldLayout
+        return SteelResidentState(
             coordinates: solver.bQ, velocities: solver.bQd, controls: solver.bControls,
             bodyTransforms: solver.bBodyQ, bodyPositions: bodyPositions, bodyRotations: bodyRotations,
             linkRotations: linkRotations,
             resetCoordinates: resetQ, resetVelocities: resetQd,
-            coordinatesPerWorld: model.coordCount / model.worldCount,
-            dofsPerWorld: model.dofCount / model.worldCount,
-            bodiesPerWorld: model.bodyCount / model.worldCount, worldCount: model.worldCount)
+            coordinatesPerWorld: uniform ? model.coordCount / model.worldCount : 0,
+            dofsPerWorld: uniform ? model.dofCount / model.worldCount : 0,
+            bodiesPerWorld: uniform ? model.bodyCount / model.worldCount : 0, worldCount: model.worldCount)
     }
 
     /// Stable, writable float32 view of world-frame force xyz and torque xyz at each body COM.
@@ -354,6 +396,8 @@ public final class SteelResidentSolver {
         return (solver.bControls, 3 * model.dofCount * MemoryLayout<Float>.stride)
     }
 
+    package var readsBodyWrenches: Bool { solver.readsBodyWrenches }
+
     /// A local collision shape's live friction and restitution. Slot zero selects a body's first
     /// collider. Body -1 selects static colliders (the built-in ground comes first). Unspecified
     /// fields persist.
@@ -362,9 +406,13 @@ public final class SteelResidentSolver {
         try checkUsable("shape material update")
         try steelValidateContactMaterial(friction: friction, restitution: restitution)
         let worlds = world.map { Set([$0]) } ?? Set(0..<model.worldCount)
-        guard body >= -1, body < model.bodyCount / model.worldCount,
-              worlds.allSatisfy({ (0..<model.worldCount).contains($0) }) else {
+        guard body >= -1, worlds.allSatisfy({ (0..<model.worldCount).contains($0) }) else {
             throw SteelConfigurationError.unsupported("invalid body or world for shape material")
+        }
+        if body >= 0 {
+            guard worlds.allSatisfy({ Int(model.worldBodyStart[$0]) + body < Int(model.worldBodyStart[$0 + 1]) }) else {
+                throw SteelConfigurationError.unsupported("invalid body or world for shape material")
+            }
         }
         if solver.rodTree != nil, let r = restitution, r > 0 {
             throw SteelConfigurationError.unsupported("nonzero restitution is not supported on the active RodTree fast path; rebuild the solver")
@@ -480,6 +528,7 @@ public final class SteelResidentSolver {
 
     private func checkAndGrowSparseCapacity() throws -> Bool {
         let rowGrowNeeded = solver.sparseGrowDemand()
+        let compactYGrowNeeded = solver.sparseCompactYGrowDemand()
         let producerGrowNeeded = producer?.rigidSparseGrowDemand() ?? 0
         let totalPairsSeen = preparation.map {
             Int($0.totalPairs.contents().assumingMemoryBound(to: UInt32.self).pointee)
@@ -500,6 +549,12 @@ public final class SteelResidentSolver {
         }
         if rowGrowNeeded > solver.mappedRowCapacity && solver.mappedRowCapacity < solver.maxRows {
             try solver.growMappedRowCapacity(toAtLeast: rowGrowNeeded)
+            grew = true
+        }
+        if solver.usesCompactRows && compactYGrowNeeded > solver.mappedCompactYRows
+            && solver.mappedCompactYRows < model.worldCount * solver.maxRows
+        {
+            try solver.growMappedCompactYRows(toAtLeast: compactYGrowNeeded)
             grew = true
         }
         if solver.usesSparseTotalPairs && totalPairsSeen > solver.mappedTotalPairs
@@ -552,6 +607,7 @@ public final class SteelResidentSolver {
     /// Producer checks and the failure policy for the runs since the
     /// diagnostics were last cleared.
     private func completeRuns() throws {
+        lastRunFailures = []
         if let preparation {
             let errorBits = preparation.errors.contents().assumingMemoryBound(to: UInt32.self).pointee
             if errorBits & 16 != 0 { stickyLegacyCapacity = .init(repeating: 8, count: model.worldCount + 1) }
@@ -651,6 +707,7 @@ public final class SteelResidentSolver {
         guard let encoder = command.makeComputeCommandEncoder() else {
             throw SteelMetalRunError.commandEncoderUnavailable
         }
+        solver.useSparseResources(on: encoder)
         producer?.useRigidSparseResources(on: encoder)
         return encoder
     }
@@ -785,6 +842,9 @@ public final class SteelResidentSolver {
         coordinates: SteelResidentSource, velocities: SteelResidentSource?
     ) throws {
         try checkUsable("state write")
+        guard model.isUniformWorldLayout else {
+            throw SteelResidentError.unsupported("writeState requires a uniform world layout; use writeWorldState for heterogeneous worlds")
+        }
         try checkWorlds(worlds, "state write")
         guard !worlds.isEmpty else { return }
         let rows = worlds.count
@@ -849,10 +909,11 @@ public final class SteelResidentSolver {
             let base = UInt32(source.offset / 4), width = UInt32(segment.width)
             table.append(
                 SteelResidentSegmentGPU(
-                    target: segment.buffer.gpuAddress, source: source.buffer.gpuAddress,
+                    target: segment.buffer.gpuAddress, source: source.buffer.gpuAddress, offsets: 0,
                     targetBase: UInt32(segment.base), targetStride: UInt32(segment.stride),
                     sourceBase: base, sourceStride: width, width: width,
-                    kind: SteelResidentSegment.Kind.raw.rawValue, record: 0, field: 0, aux: 0, pad: 0))
+                    kind: SteelResidentSegment.Kind.raw.rawValue, record: 0, field: 0, aux: 0, pad: 0,
+                    offsetScale: 1, reserved: 0))
         }
         let rowIndex = try indexBuffer(Array(0..<rows), "row index")
         let worldIndex = try indexBuffer(worlds, "world index")
@@ -871,6 +932,71 @@ public final class SteelResidentSolver {
             encoder.endEncoding()
         }
         if slot == .current { afterWrite(restored: worlds) }
+    }
+
+    /// Write state for a single world in either homogeneous or heterogeneous CSR layout.
+    package func writeWorldState(
+        _ slot: SteelResidentStateSlot = .current, world: Int,
+        coordinates: [Float], velocities: [Float]?
+    ) throws {
+        try checkUsable("single-world state write")
+        try checkWorlds([world], "single-world state write")
+        let q0 = Int(model.worldCoordStart[world])
+        let nq = Int(model.worldCoordStart[world + 1]) - q0
+        let d0 = Int(model.worldDofStart[world])
+        let nd = Int(model.worldDofStart[world + 1]) - d0
+        guard coordinates.count == nq else {
+            throw SteelResidentError.invalidState("q has \(coordinates.count) values; expected \(nq) for world \(world)")
+        }
+        let qdValues = velocities ?? [Float](repeating: 0, count: nd)
+        guard qdValues.count == nd else {
+            throw SteelResidentError.invalidState("qd has \(qdValues.count) values; expected \(nd) for world \(world)")
+        }
+        guard coordinates.allSatisfy(\.isFinite), qdValues.allSatisfy(\.isFinite) else {
+            throw SteelResidentError.invalidState("world \(world) has a non-finite q or qd")
+        }
+        let j0 = Int(model.worldJointStart[world])
+        let j1 = Int(model.worldJointStart[world + 1])
+        for j in j0..<j1 {
+            let t = model.jointType[j]
+            let localQ: Int?
+            if t == SteelJointType.free.rawValue { localQ = Int(model.jointQStart[j]) - q0 + 3 }
+            else if t == SteelJointType.ball.rawValue { localQ = Int(model.jointQStart[j]) - q0 }
+            else if t == SteelJointType.cable.rawValue {
+                localQ = Int(model.jointQStart[j]) - q0 + (model.jointIsInextensibleCable(j) ? 0 : 3)
+            } else {
+                localQ = nil
+            }
+            if let k = localQ {
+                let sq = coordinates[k] * coordinates[k] + coordinates[k + 1] * coordinates[k + 1]
+                    + coordinates[k + 2] * coordinates[k + 2] + coordinates[k + 3] * coordinates[k + 3]
+                if abs(sq - 1.0) > 1e-3 {
+                    throw SteelResidentError.invalidState("world \(world) has a non-unit quaternion (squared-norm tolerance 1e-3)")
+                }
+            }
+        }
+        let targetQ = slot == .current ? solver.bQ : resetQ
+        let targetQd = slot == .current ? solver.bQd : resetQd
+        if nq > 0 {
+            let dst = targetQ.contents().assumingMemoryBound(to: Float.self) + q0
+            coordinates.withUnsafeBufferPointer { dst.update(from: $0.baseAddress!, count: nq) }
+        }
+        if nd > 0 {
+            let dst = targetQd.contents().assumingMemoryBound(to: Float.self) + d0
+            qdValues.withUnsafeBufferPointer { dst.update(from: $0.baseAddress!, count: nd) }
+        }
+        if slot == .current {
+            let mask = try maskBuffer([world])
+            try submit { command in
+                let encoder = try computeEncoder(command)
+                ops.encodeClear(
+                    ops.history, mask: mask, worlds: model.worldCount,
+                    stamp: solver.stepCounter, consumeMask: false, into: encoder)
+                encodePoses(into: encoder)
+                encoder.endEncoding()
+            }
+            afterWrite(restored: [world])
+        }
     }
 
     // MARK: - Branching and snapshots
@@ -933,7 +1059,7 @@ public final class SteelResidentSolver {
         try submit { command in
             let encoder = try computeEncoder(command)
             ops.encodeCopy(
-                ops.worldToWorld(segments), buffers: segments.map(\.buffer), rows: targets.count,
+                ops.worldToWorld(segments), buffers: segments.map(\.buffer) + segments.compactMap(\.offsets), rows: targets.count,
                 sourceWorlds: sources, targetWorlds: destinations, delta: 0, into: encoder)
             massChanged = try encodeModelMismatch(
                 targets, keys: Array(repeating: modelKey(source), count: targets.count), into: encoder)
@@ -967,7 +1093,7 @@ public final class SteelResidentSolver {
         try submit { command in
             let encoder = try computeEncoder(command)
             ops.encodeCopy(
-                ops.toCompact(segments, buffers), buffers: segments.map(\.buffer) + buffers,
+                ops.toCompact(segments, buffers), buffers: segments.map(\.buffer) + segments.compactMap(\.offsets) + buffers,
                 rows: worlds.count, sourceWorlds: sources, targetWorlds: rows, delta: 0, into: encoder)
             encoder.endEncoding()
         }
@@ -1012,7 +1138,7 @@ public final class SteelResidentSolver {
             let encoder = try computeEncoder(command)
             ops.encodeCopy(
                 ops.fromCompact(segments, snapshot.buffers),
-                buffers: segments.map(\.buffer) + snapshot.buffers, rows: targets.count,
+                buffers: segments.map(\.buffer) + segments.compactMap(\.offsets) + snapshot.buffers, rows: targets.count,
                 sourceWorlds: sources, targetWorlds: destinations, delta: delta, into: encoder)
             massChanged = try encodeModelMismatch(targets, keys: rows.map { snapshot.modelKeys[$0] }, into: encoder)
             encodePoses(into: encoder, time: restoreTime)
@@ -1226,6 +1352,10 @@ public final class SteelResidentSolver {
                 let growWordOffset = model.worldCount * 4 * 4
                 clear.fill(buffer: solver.bRowCount, range: growWordOffset..<(growWordOffset + 4), value: 0)
                 clear.fill(buffer: solver.bRowCount, range: (growWordOffset + 4)..<(growWordOffset + 8), value: 0xff)
+                if solver.usesCompactRows {
+                    let compactOffset = (model.worldCount * 5 + 3) * 4
+                    clear.fill(buffer: solver.bRowCount, range: compactOffset..<(compactOffset + 4), value: 0)
+                }
                 // Pipelined runs accumulate into the diagnostics the first of them cleared.
                 if !unsyncedRuns {
                     for buffer in diagnostics { clear.fill(buffer: buffer, range: 0..<buffer.length, value: 0) }
@@ -1313,10 +1443,10 @@ public final class SteelResidentSolver {
             }
         } catch {
             try producer?.cancelRigidEncoding(command)
-            solver.stepCounter = oldCounter
-            solver.simulationTime = oldTime
-            solver.massFactorTimeStep = oldFactorTimeStep
-            solver.pendingMassWorlds = oldPendingMassWorlds
+            solver.stepCounter = oldCounter + startStep
+            solver.simulationTime = oldTime + Double(startStep) * Double(dt)
+            solver.massFactorTimeStep = startStep == 0 ? oldFactorTimeStep : dt
+            if startStep == 0 { solver.pendingMassWorlds = oldPendingMassWorlds }
             throw error  // unsubmitted command is discarded; state/history unchanged
         }
         if let completionEvent { realCommand.encodeSignalEvent(completionEvent, value: UInt64(solver.stepCounter)) }
@@ -1477,6 +1607,7 @@ public final class SteelResidentSolver {
         for command in inFlight { command.waitUntilCompleted() }
         inFlight = []
         unsyncedRuns = false
+        pendingSparseRun = nil
         try solver.uploadChecked(state, resetSolverHistory: true)
         preparation?.resetHistory()
         for (source, target) in [(solver.bQ, resetQ), (solver.bQd, resetQd)] {
@@ -1494,4 +1625,180 @@ public final class SteelResidentSolver {
     /// `SteelMetalSolver.residentSolveGroupPeak`.
     public var residentSolveGroupPeak: Int { solver.residentSolveGroupPeak }
 
+    // MARK: - Multi-bucket shared command buffer encoding (SteelBatchedResidentSolver)
+
+    package struct BatchRunSnapshot {
+        let oldCounter: Int
+        let oldTime: Double
+        let oldFactorTimeStep: Float?
+        let oldPendingMassWorlds: Set<Int>
+        let contactInterval: Int
+        var stepContacts: SteelStepContacts = .primitives
+        var nextStep: Int = 0
+    }
+
+    package var bucketHasProducer: Bool { producer != nil }
+    package var bucketProducer: RigidContactMetalProducer? { producer }
+    package var bucketHasSparseHeadroom: Bool { hasSparseHeadroom }
+
+    package func bucketEnsureFullSparseCapacity() throws {
+        try ensureFullSparseCapacityForRun()
+    }
+
+    package func bucketPrepareRun(steps: Int, dt: Float, resetMask: MTLBuffer?) throws -> BatchRunSnapshot {
+        try checkUsable("batched resident run", synchronizing: true)
+        try steelValidateTimeStep(dt)
+        if failurePolicy == .strict, failed.contains(true) {
+            throw SteelResidentError.failedWorlds(failedWorlds)
+        }
+        let canReuse = resetMask == nil && producer != nil && solver.model.kinematicRotations.isEmpty
+            && !options.sleepEnabled
+        let interval = canReuse ? contactCadence.interval(steps: steps) : 1
+        if interval > 1 { try solver.prepareContactReuse() }
+        return BatchRunSnapshot(
+            oldCounter: solver.stepCounter,
+            oldTime: solver.simulationTime,
+            oldFactorTimeStep: solver.massFactorTimeStep,
+            oldPendingMassWorlds: solver.pendingMassWorlds,
+            contactInterval: interval)
+    }
+
+    package func bucketBeginAttempt(
+        snapshot: BatchRunSnapshot, dt: Float, into command: MTLCommandBuffer
+    ) throws {
+        let startStep = snapshot.nextStep
+        solver.stepCounter = snapshot.oldCounter + startStep
+        solver.simulationTime = snapshot.oldTime + Double(startStep) * Double(dt)
+        solver.massFactorTimeStep = startStep == 0 ? snapshot.oldFactorTimeStep : dt
+        if startStep == 0 { solver.pendingMassWorlds = snapshot.oldPendingMassWorlds }
+        solver.producerHasSparseHeadroom = producer?.hasRigidSparseHeadroom ?? false
+        try producer?.reserveRigidEncoding(into: command)
+        producer?.setRigidContactTimeStep(dt * Float(snapshot.contactInterval))
+    }
+
+    package func bucketEncodeClearDiagnostics(
+        into clear: MTLBlitCommandEncoder,
+        clearRunDiagnostics: Bool = true
+    ) {
+        let growWordOffset = model.worldCount * 4 * 4
+        clear.fill(buffer: solver.bRowCount, range: growWordOffset..<(growWordOffset + 4), value: 0)
+        clear.fill(buffer: solver.bRowCount, range: (growWordOffset + 4)..<(growWordOffset + 8), value: 0xff)
+        if solver.usesCompactRows {
+            let compactOffset = (model.worldCount * 5 + 3) * 4
+            clear.fill(buffer: solver.bRowCount, range: compactOffset..<(compactOffset + 4), value: 0)
+        }
+        guard clearRunDiagnostics else { return }
+        var diagnostics = [solver.bRunDiagnostics, solver.bInvalidExternalContact]
+        if let preparation { diagnostics.append(preparation.errors) }
+        if let contactGuard {
+            diagnostics.append(contactGuard.diagnostics)
+            contactGuard.encodeClearCounts(into: clear)
+        }
+        for buffer in diagnostics { clear.fill(buffer: buffer, range: 0..<buffer.length, value: 0) }
+    }
+
+    package func bucketEncodeResetClear(_ mask: MTLBuffer, into encoder: MTLComputeCommandEncoder) {
+        ops.encodeClear(
+            ops.templates + ops.history, mask: mask, worlds: model.worldCount,
+            stamp: solver.stepCounter, consumeMask: false, into: encoder)
+    }
+
+    package func bucketEncodeResetConsume(_ mask: MTLBuffer, into encoder: MTLComputeCommandEncoder) {
+        var header = SIMD4<UInt32>(UInt32(model.worldCount), 0, 0, 0)
+        encoder.setComputePipelineState(ops.consume)
+        encoder.setBytes(&header, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 0)
+        encoder.setBuffer(mask, offset: 0, index: 2)
+        encoder.dispatchThreads(
+            MTLSize(width: max(model.worldCount, 1), height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: min(ops.consume.maxTotalThreadsPerThreadgroup, max(model.worldCount, 1)), height: 1, depth: 1))
+    }
+
+    package func bucketEncodeMotionPublication(into encoder: MTLComputeCommandEncoder) {
+        publication.encode(into: encoder, time: solver.simulationTime)
+    }
+
+    package func bucketEncodeCollision(into command: MTLCommandBuffer) throws -> RigidContactMetalBatch? {
+        try producer?.encodeRigidContacts(into: command)
+    }
+
+    package func bucketUseSparseResources(on encoder: MTLComputeCommandEncoder) {
+        solver.useSparseResources(on: encoder)
+        producer?.useRigidSparseResources(on: encoder)
+    }
+
+    package func bucketEncodeSolveSubstep(
+        into encoder: MTLComputeCommandEncoder,
+        batch: RigidContactMetalBatch?,
+        dt: Float,
+        step: Int,
+        totalSteps: Int,
+        hasResetMask: Bool,
+        collides: Bool,
+        publishesParentWrenches: Bool? = nil,
+        snapshot: inout BatchRunSnapshot
+    ) throws {
+        if let batch, let preparation {
+            try contactGuard?.encode(batch, into: encoder)
+            snapshot.stepContacts = try preparation.encode(batch, into: encoder)
+        }
+        _ = try solver.encodeStep(
+            encoder,
+            stageEncoder: nil,
+            dt: dt,
+            refreshMass: hasResetMask || solver.needsMassRefresh(dt: dt),
+            contactInterval: snapshot.contactInterval,
+            reusesContacts: !collides && producer != nil,
+            posesPublished: collides,
+            publishesParentWrenches: publishesParentWrenches ?? (step == totalSteps - 1),
+            contacts: snapshot.stepContacts)
+        solver.massFactorTimeStep = dt
+        solver.stepCounter += 1
+        solver.simulationTime += Double(dt)
+    }
+
+    package func bucketEncodePublishPoses(into encoder: MTLComputeCommandEncoder) {
+        encodePoses(into: encoder)
+    }
+
+    package func bucketEncodePublishWorldPoses(into encoder: MTLComputeCommandEncoder) {
+        publication.encode(into: encoder, time: solver.simulationTime,
+            localPoses: producer == nil ? nil : (bodyPositions, bodyRotations))
+    }
+
+    package func bucketEncodePublishLinkRotations(into encoder: MTLComputeCommandEncoder) {
+        var shape = SIMD2<UInt32>(UInt32(model.bodyCount), linkFrames == nil ? 0 : 1)
+        encoder.setComputePipelineState(solver.publishLinkRotations)
+        encoder.setBuffer(bodyRotations, offset: 0, index: 0)
+        encoder.setBuffer(linkFrames ?? bodyRotations, offset: 0, index: 1)
+        encoder.setBuffer(linkRotations, offset: 0, index: 2)
+        encoder.setBytes(&shape, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 3)
+        solver.dispatch(encoder, solver.publishLinkRotations, threads: model.bodyCount)
+    }
+
+    package func bucketCancelAttempt(snapshot: BatchRunSnapshot, dt: Float, command: MTLCommandBuffer) {
+        try? producer?.cancelRigidEncoding(command)
+        let done = snapshot.nextStep
+        solver.stepCounter = snapshot.oldCounter + done
+        solver.simulationTime = snapshot.oldTime + Double(done) * Double(dt)
+        solver.massFactorTimeStep = done == 0 ? snapshot.oldFactorTimeStep : dt
+        if done == 0 { solver.pendingMassWorlds = snapshot.oldPendingMassWorlds }
+    }
+
+    package func bucketCheckSparseGrowAfterCommand(
+        snapshot: inout BatchRunSnapshot, totalSteps: Int
+    ) throws -> Bool {
+        if try checkAndGrowSparseCapacity() {
+            if let firstIdx = solver.sparseGrowFirstStepIndex() {
+                snapshot.nextStep = max(snapshot.nextStep, min(totalSteps, firstIdx - snapshot.oldCounter - 1))
+            }
+            return true
+        }
+        snapshot.nextStep = totalSteps
+        return false
+    }
+
+    package func bucketFinishRun(gpuSeconds: Double) throws {
+        lastGPUTime = gpuSeconds
+        try completeRuns()
+    }
 }

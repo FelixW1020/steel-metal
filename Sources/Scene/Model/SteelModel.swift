@@ -628,9 +628,23 @@ public struct SteelCapacity: Sendable, Equatable {
         constraintFamilies: SteelConstraintFamilyLimits? = nil
     ) -> SteelCapacity {
         let worlds = max(model.worldCount, 1)
-        let bodies = max(1, model.bodyCount / worlds)
-        let dofs = max(1, model.dofCount / worlds)
-        let colliders = max(bodies, model.contactBodyOfShape.count / worlds)
+        let bodies = max(1, model.maxWorldBodies)
+        let dofs = max(1, model.maxWorldDofs)
+        let maxColliders: Int
+        if model.contactBodyOfShapeIsGlobal && !model.contactBodyOfShape.isEmpty {
+            var counts = [Int](repeating: 0, count: worlds)
+            for b in model.contactBodyOfShape {
+                let bi = Int(b)
+                if bi >= 0 && bi < model.bodyWorld.count {
+                    let w = Int(model.bodyWorld[bi])
+                    if w >= 0 && w < worlds { counts[w] += 1 }
+                }
+            }
+            maxColliders = counts.max() ?? 0
+        } else {
+            maxColliders = model.contactBodyOfShape.count / worlds
+        }
+        let colliders = max(bodies, maxColliders)
         let rows: Int
         let pairs: Int
         if #available(macOS 26.0, iOS 26.0, *) {
@@ -1075,6 +1089,17 @@ public struct SteelModel: Sendable {
     public var coordCount: Int
     public var dofCount: Int
     public var maxWorldDofs: Int
+    public var maxWorldCoords: Int = 0
+    public var maxWorldBodies: Int = 0
+    public var maxWorldArticulations: Int = 0
+    /// Per-world CSR starts (length `worldCount + 1`). Populated for both homogeneous and heterogeneous models.
+    public var worldArticulationStart: [Int32] = [0]
+    public var worldBodyStart: [Int32] = [0]
+    public var worldJointStart: [Int32] = [0]
+    public var worldCoordStart: [Int32] = [0]
+    public var worldDofStart: [Int32] = [0]
+    /// True when every world has identical articulation, body, joint, coord, dof, and closure counts.
+    public var isUniformWorldLayout: Bool = true
 
     // Per articulation
     public var articulationJointStart: [Int32]  // count+1 CSR over joints
@@ -1154,10 +1179,15 @@ public struct SteelModel: Sendable {
     public var externalAngularMaterial: [Int: SteelShapeAngularMaterial] = [:]
     public var bodyWorld: [Int32]
 
-    /// Scene collider index -> replica-local Steel body index. Static
-    /// colliders map to -1; disabled/invalid colliders map to Int32.min.
+    /// Scene collider index -> Steel body index (replica-local when `contactBodyOfShapeIsGlobal == false`,
+    /// or global Steel body index directly when `contactBodyOfShapeIsGlobal == true`).
+    /// Static colliders map to -1; disabled/invalid colliders map to Int32.min.
     /// Hand-built models leave this empty and use the built-in narrow phase.
     public var contactBodyOfShape: [Int32] = []
+    /// True when `contactBodyOfShape` and all per-shape contact arrays (`contactShapeGaps`,
+    /// `contactShapeAdhesion`, `contactShapeTorsionRadius`, `contactShapeAngularFriction`,
+    /// `contactPatchLeaves`) are indexed globally across all worlds rather than per-world template.
+    public var contactBodyOfShapeIsGlobal: Bool = false
     /// Collision leaf to authored shape for contact observation. Empty when one shape is one collider.
     public var contactShapeSources: [Int] = []
     /// Optional external support in stream order, shared by every world or supplied world-major.
@@ -1264,10 +1294,12 @@ public struct SteelModel: Sendable {
     /// pairs never collide (their joint holds them in near-contact
     /// permanently; contact rows against a jointed direction are close to
     /// kinematically singular and Baumgarte turns them into launches).
-    /// Key = lo << 32 | hi (lo < hi local body indices).
+    /// Key = lo << 32 | hi (lo < hi local body indices, or global body indices when `collisionExcludedIsGlobal`).
     public var collisionExcluded: Set<UInt64> = []
-    /// Same, body vs static shape: localBody << 32 | staticIndex.
+    /// Same, body vs static shape: body << 32 | staticIndex.
     public var collisionExcludedStatic: Set<UInt64> = []
+    /// True when `collisionExcluded` and `collisionExcludedStatic` store global Steel body indices.
+    public var collisionExcludedIsGlobal: Bool = false
 
     // Loop closures, replicated per world (global body indices).
     public var closureBodyA: [Int32] = []
@@ -1372,9 +1404,33 @@ public struct SteelModel: Sendable {
         closures: [SteelLoopClosure] = [],
         allowWorldRootForest: Bool = false
     ) {
-        precondition(worlds > 0)
+        self.init(
+            worldArticulations: Array(repeating: articulations, count: worlds),
+            worldClosures: Array(repeating: closures, count: worlds),
+            gravity: gravity,
+            allowWorldRootForest: allowWorldRootForest)
+    }
+
+    /// Build a general multi-world model whose worlds may have completely different articulations,
+    /// body counts, DOF counts, and loop closures. Each world's entities occupy contiguous CSR ranges
+    /// (`worldArticulationStart`, `worldBodyStart`, `worldJointStart`, `worldCoordStart`, `worldDofStart`).
+    public init(
+        worldArticulations: [[SteelArticulation]],
+        worldClosures: [[SteelLoopClosure]]? = nil,
+        gravity: F3 = F3(0, 0, -9.81),
+        allowWorldRootForest: Bool = false
+    ) {
+        let worlds = worldArticulations.count
+        precondition(worlds > 0, "SteelModel requires at least one world")
+        let closuresByWorld = worldClosures ?? Array(repeating: [], count: worlds)
+        precondition(closuresByWorld.count == worlds, "worldClosures count must match worldArticulations count")
         worldCount = worlds
         self.gravity = gravity
+        worldArticulationStart = [0]
+        worldBodyStart = [0]
+        worldJointStart = [0]
+        worldCoordStart = [0]
+        worldDofStart = [0]
         articulationJointStart = [0]
         articulationDofStart = [0]
         articulationWorld = []
@@ -1421,11 +1477,11 @@ public struct SteelModel: Sendable {
         initialTargetVel = []
 
         var q = 0, qd = 0, joints = 0, bodies = 0, arts = 0
-        var maxWorldDofsAcc = 0
+        var maxWorldDofsAcc = 0, maxWorldCoordsAcc = 0, maxWorldBodiesAcc = 0, maxWorldArtsAcc = 0
 
         for world in 0..<worlds {
-            let worldDofBase = qd
-            for art in articulations {
+            let worldQBase = q, worldDofBase = qd, worldBodyBase = bodies, worldArtBase = arts
+            for art in worldArticulations[world] {
                 precondition(!art.joints.isEmpty, "articulation needs joints")
                 let bodyBase = bodies
                 let jointBase = joints
@@ -1550,13 +1606,20 @@ public struct SteelModel: Sendable {
                 arts += 1
             }
             maxWorldDofsAcc = max(maxWorldDofsAcc, qd - worldDofBase)
+            maxWorldCoordsAcc = max(maxWorldCoordsAcc, q - worldQBase)
+            maxWorldBodiesAcc = max(maxWorldBodiesAcc, bodies - worldBodyBase)
+            maxWorldArtsAcc = max(maxWorldArtsAcc, arts - worldArtBase)
+            worldArticulationStart.append(Int32(arts))
+            worldBodyStart.append(Int32(bodies))
+            worldJointStart.append(Int32(joints))
+            worldCoordStart.append(Int32(q))
+            worldDofStart.append(Int32(qd))
         }
 
-        // Closures replicate with the per-world body offset.
-        let bodiesPerWorld = bodies / worlds
+        // Closures offset by each world's own body start.
         for world in 0..<worlds {
-            let base = Int32(world * bodiesPerWorld)
-            for c in closures {
+            let base = worldBodyStart[world]
+            for c in closuresByWorld[world] {
                 closureBodyA.append(c.bodyA < 0 ? -1 : c.bodyA + base)
                 closureBodyB.append(c.bodyB + base)
                 closureRA.append(c.rA)
@@ -1600,6 +1663,93 @@ public struct SteelModel: Sendable {
         coordCount = q
         dofCount = qd
         maxWorldDofs = maxWorldDofsAcc
+        maxWorldCoords = maxWorldCoordsAcc
+        maxWorldBodies = maxWorldBodiesAcc
+        maxWorldArticulations = maxWorldArtsAcc
+
+        // Uniform layout check across all worlds: counts AND per-world articulation, joint,
+        // body-shape-presence, and closure topology must match world 0 identically so
+        // equal-count heterogeneous worlds in a CSR bucket never take uniform-world fast paths.
+        if worlds <= 1 {
+            isUniformWorldLayout = true
+        } else {
+            let a0 = Int(worldArticulationStart[1] - worldArticulationStart[0])
+            let b0 = Int(worldBodyStart[1] - worldBodyStart[0])
+            let j0 = Int(worldJointStart[1] - worldJointStart[0])
+            let q0 = Int(worldCoordStart[1] - worldCoordStart[0])
+            let d0 = Int(worldDofStart[1] - worldDofStart[0])
+            let c0 = Int(closureWorldStart[1] - closureWorldStart[0])
+            var uniform = true
+            worldCheck: for w in 1..<worlds {
+                let aBase = Int(worldArticulationStart[w])
+                let bBase = Int(worldBodyStart[w])
+                let jBase = Int(worldJointStart[w])
+                let qBase = Int(worldCoordStart[w])
+                let dBase = Int(worldDofStart[w])
+                let cBase = Int(closureWorldStart[w])
+                if Int(worldArticulationStart[w + 1]) - aBase != a0
+                    || Int(worldBodyStart[w + 1]) - bBase != b0
+                    || Int(worldJointStart[w + 1]) - jBase != j0
+                    || Int(worldCoordStart[w + 1]) - qBase != q0
+                    || Int(worldDofStart[w + 1]) - dBase != d0
+                    || Int(closureWorldStart[w + 1]) - cBase != c0
+                {
+                    uniform = false
+                    break worldCheck
+                }
+                for la in 0..<a0 {
+                    let a = aBase + la
+                    if articulationDofCount[a] != articulationDofCount[la]
+                        || (articulationJointStart[a + 1] - articulationJointStart[a])
+                            != (articulationJointStart[la + 1] - articulationJointStart[la])
+                        || (articulationDofStart[a] - Int32(dBase)) != articulationDofStart[la]
+                    {
+                        uniform = false
+                        break worldCheck
+                    }
+                }
+                for lj in 0..<j0 {
+                    let j = jBase + lj
+                    let pW = jointParent[j] < 0 ? Int32(-1) : (jointParent[j] - Int32(bBase))
+                    let p0 = jointParent[lj]
+                    if jointType[j] != jointType[lj]
+                        || pW != p0
+                        || (jointChild[j] - Int32(bBase)) != jointChild[lj]
+                        || (jointQStart[j] - Int32(qBase)) != jointQStart[lj]
+                        || (jointQdStart[j] - Int32(dBase)) != jointQdStart[lj]
+                        || jointD6LinearDofCount[j] != jointD6LinearDofCount[lj]
+                        || (jointQStart[j + 1] - jointQStart[j]) != (jointQStart[lj + 1] - jointQStart[lj])
+                        || (jointQdStart[j + 1] - jointQdStart[j]) != (jointQdStart[lj + 1] - jointQdStart[lj])
+                    {
+                        uniform = false
+                        break worldCheck
+                    }
+                }
+                for lb in 0..<b0 {
+                    let hasShapeW = bodyShape[bBase + lb] != .none
+                    let hasShape0 = bodyShape[lb] != .none
+                    if hasShapeW != hasShape0 {
+                        uniform = false
+                        break worldCheck
+                    }
+                }
+                for lc in 0..<c0 {
+                    let c = cBase + lc
+                    let aW = closureBodyA[c] < 0 ? Int32(-1) : (closureBodyA[c] - Int32(bBase))
+                    let bW = closureBodyB[c] < 0 ? Int32(-1) : (closureBodyB[c] - Int32(bBase))
+                    if closureLockRotation[c] != closureLockRotation[lc]
+                        || closureIsCable[c] != closureIsCable[lc]
+                        || (closureHingeAxisA[c] == .zero) != (closureHingeAxisA[lc] == .zero)
+                        || aW != closureBodyA[lc]
+                        || bW != closureBodyB[lc]
+                    {
+                        uniform = false
+                        break worldCheck
+                    }
+                }
+            }
+            isUniformWorldLayout = uniform
+        }
         // Fix articulationDofStart semantics: entry i must be the FIRST dof of
         // articulation i (we appended ends above with a leading 0, so the
         // prefix array is already correct: starts[i] = ends[i-1]).

@@ -8,6 +8,7 @@ import Solver
 extension SteelSimulation {
     func capacityFlags() throws -> [UInt32] {
         if let colored { return colored.solver.constraintOverflow() }
+        if let batched { return try batched.constraintOverflow() }
         return try resident.constraintOverflow()
     }
 }

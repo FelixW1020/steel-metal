@@ -272,7 +272,13 @@ public func steelBackwardDestroy(_ handle: OpaquePointer?) {
 public func steelSimSerialGPUTime(_ sim: OpaquePointer?, _ seconds: UnsafeMutablePointer<Double>?) -> steel_status {
     steelCall {
         guard let seconds else { throw SteelCError.invalid("missing timing output") }
-        let serial = try unbox(sim, SteelSimulation.self).resident
+        let simulation = try unbox(sim, SteelSimulation.self)
+        if let batched = simulation.batched {
+            try batched.synchronize()
+            seconds.pointee = batched.lastGPUTime
+            return
+        }
+        let serial = try simulation.resident
         try serial.synchronize()
         seconds.pointee = serial.lastGPUTime
     }

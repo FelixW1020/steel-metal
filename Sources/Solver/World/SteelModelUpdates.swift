@@ -180,8 +180,7 @@ extension SteelModel {
 
     fileprivate mutating func setBuiltinMaterial(body: Int, slot: Int, worlds: Set<Int>, friction: Float?, restitution: Float?) throws {
         try steelValidateContactMaterial(friction: friction, restitution: restitution)
-        let count = bodyCount / worldCount
-        guard body >= -1, body < count, slot >= 0, worlds.allSatisfy({ (0..<worldCount).contains($0) }) else {
+        guard body >= -1, slot >= 0, worlds.allSatisfy({ (0..<worldCount).contains($0) }) else {
             throw SteelConfigurationError.unsupported("invalid body, slot or world for contact material")
         }
         if body < 0 {
@@ -196,10 +195,18 @@ extension SteelModel {
                 if let restitution { staticRestitution[index] = restitution }
             }
         } else {
-            guard slot == 0 && bodyShape[body] != .none else { throw SteelConfigurationError.unsupported("unknown built-in collider") }
+            guard slot == 0 else { throw SteelConfigurationError.unsupported("unknown built-in collider") }
             for w in worlds {
-                if let friction { bodyFriction[w * count + body] = friction }
-                if let restitution { bodyRestitution[w * count + body] = restitution }
+                let g = Int(worldBodyStart[w]) + body
+                guard g < Int(worldBodyStart[w + 1]) else {
+                    throw SteelConfigurationError.unsupported("invalid body, slot or world for contact material")
+                }
+                guard bodyShape[g] != .none else { throw SteelConfigurationError.unsupported("unknown built-in collider") }
+            }
+            for w in worlds {
+                let g = Int(worldBodyStart[w]) + body
+                if let friction { bodyFriction[g] = friction }
+                if let restitution { bodyRestitution[g] = restitution }
             }
         }
     }
@@ -358,7 +365,8 @@ extension SteelModel {
             guard !(closureBodyA + closureBodyB).contains(Int32(b)) else {
                 throw SteelConfigurationError.unsupported("a body with a loop closure keeps its principal axes")
             }
-            guard !contactBodyOfShape.contains(where: { Int($0) == b % perWorld }) else {
+            let expectedBody = contactBodyOfShapeIsGlobal ? b : (b % perWorld)
+            guard !contactBodyOfShape.contains(where: { Int($0) == expectedBody }) else {
                 throw SteelConfigurationError.unsupported(
                     "a body with collision-pipeline shapes keeps its principal axes; its shapes are compiled in them")
             }
@@ -400,9 +408,7 @@ extension SteelModel {
 
     /// `joints`: the world's joints (`jointsByWorld`).
     func worldModelKey(_ world: Int, joints: [Int]) -> SteelWorldModelKey {
-        // Bodies are stored world-major, the same number in every world.
-        let perWorld = bodyCount / max(worldCount, 1)
-        let bodies = world * perWorld..<(world + 1) * perWorld
+        let bodies = Int(worldBodyStart[world])..<Int(worldBodyStart[world + 1])
         let dofs = joints.flatMap { Int(jointQdStart[$0])..<Int(jointQdStart[$0 + 1]) }
         func bits(_ v: F3) -> [UInt32] { [v.x.bitPattern, v.y.bitPattern, v.z.bitPattern] }
         func bits(_ x: Transform) -> [UInt32] { bits(x.position) + x.rotation.vector.indices.map { x.rotation.vector[$0].bitPattern } }
@@ -563,10 +569,13 @@ extension SteelMetalSolver {
         let worlds = world.map { Set([$0]) } ?? Set(0..<model.worldCount)
         try model.setBuiltinMaterial(body: body, slot: slot, worlds: worlds, friction: friction, restitution: restitution)
         if body >= 0 {
-            let count = model.bodyCount / model.worldCount
             let mu = bModel["bodyFriction"]!.contents().assumingMemoryBound(to: Float.self)
             let bounce = bModel["bodyRestitution"]!.contents().assumingMemoryBound(to: Float.self)
-            for w in worlds { mu[w * count + body] = model.bodyFriction[w * count + body]; bounce[w * count + body] = model.bodyRestitution[w * count + body] }
+            for w in worlds {
+                let g = Int(model.worldBodyStart[w]) + body
+                mu[g] = model.bodyFriction[g]
+                bounce[g] = model.bodyRestitution[g]
+            }
         } else if !model.groundEnabled || slot > 0 {
             let index = slot - (model.groundEnabled ? 1 : 0)
             bModel["staticFriction"]!.contents().assumingMemoryBound(to: Float.self)[index] = model.staticFriction[index]
@@ -576,12 +585,13 @@ extension SteelMetalSolver {
     }
 
     func finishShapeEdit(_ edit: SteelLiveModelEdit, worlds: Set<Int>, body: Int) {
-        let perWorld = model.bodyCount / model.worldCount
         edit.finish(refreshMass: invalidateMassMatrix, invalidate: { invalidateContactHistory($0, worlds: worlds) }, wake: {
             guard options.sleepEnabled else { return }
             let targets = worlds.flatMap { w -> [Int] in
-                let first = w * perWorld
-                return body < 0 ? Array(first..<(first + perWorld)) : [first + body]
+                let first = Int(model.worldBodyStart[w]), last = Int(model.worldBodyStart[w + 1])
+                if body < 0 { return Array(first..<last) }
+                let g = first + body
+                return g < last ? [g] : []
             }
             wake(bodies: targets, holdSteps: 1)
         })
@@ -701,7 +711,7 @@ extension SteelMetalSolver {
     func invalidateContactHistory(bodies changedBodies: Set<Int>) {
         guard !changedBodies.isEmpty else { return }
         let worlds = Set(changedBodies.map { Int(model.bodyWorld[$0]) })
-        let bodiesPerWorld = model.bodyCount / max(model.worldCount, 1)
+        let bodiesPerWorld = model.contactBodyOfShapeIsGlobal ? 0 : model.bodyCount / max(model.worldCount, 1)
         let bodyOfShape = model.contactBodyOfShape
         func shapeTouchesChanged(_ shape: Int, world: Int) -> Bool {
             guard shape >= 0, bodyOfShape.indices.contains(shape) else { return false }

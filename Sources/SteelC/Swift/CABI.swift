@@ -47,7 +47,10 @@ public func steelModelSetGravity(_ model: OpaquePointer?, _ gravity: UnsafePoint
         let g = SIMD3(gravity[0], gravity[1], gravity[2])
         guard g.x.isFinite, g.y.isFinite, g.z.isFinite else { throw SteelCError.invalid("gravity must be finite") }
         builder.gravity = g
-        try builder.imported?.edit { $0.gravity = SIMD3<Double>(g) }
+        try builder.imported?.edit {
+            $0.gravity = SIMD3<Double>(g)
+            $0.worldGravities = []
+        }
     }
 }
 
@@ -131,7 +134,7 @@ public func steelSimGetInfo(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<s
         info.dt = simulation.dt
         info.time = simulation.time
         info.substep_count = simulation.substepCount
-        info.shapes_per_world = UInt32(simulation.shapeLinks.count)
+        info.shapes_per_world = simulation.isHomogeneous ? UInt32(simulation.shapeLinks.count) : 0
         info.contact_pipeline = simulation.contactPipeline
         info.contact_response = steel_contact_response(
             simulation.articulatedResponse == .propagation ? STEEL_RESPONSE_PROPAGATION : STEEL_RESPONSE_IMMEDIATE)
@@ -243,7 +246,7 @@ public func steelSimSetState(
         let qValues = Array(UnsafeBufferPointer(start: q, count: Int(qCount)))
         let qdValues =
             qd.map { Array(UnsafeBufferPointer(start: $0, count: Int(qdCount))) }
-            ?? Array(repeating: 0, count: simulation.worlds * simulation.dofsPerWorld)
+            ?? Array(repeating: 0, count: simulation.totalDofs)
         try simulation.setState(q: qValues, qd: qdValues)
     }
 }
@@ -356,10 +359,15 @@ public func steelSimGetContactForces(_ sim: OpaquePointer?, _ out: UnsafeMutable
 public func steelSimGetBodyAwake(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<UInt8>?, _ count: UInt64) -> steel_status {
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
-        guard let out, count == UInt64(simulation.worlds * simulation.linksPerWorld) else {
-            throw SteelCError.invalid("body-awake output requires one byte per body per world")
+        let expected = simulation.totalBodies
+        guard let out, count == UInt64(expected) else {
+            throw SteelCError.invalid("body-awake output requires \(expected) bytes (one per body), got \(count)")
         }
-        for (index, awake) in try simulation.bodyAwake().enumerated() { out[index] = awake ? 1 : 0 }
+        let flags = try simulation.bodyAwake()
+        guard flags.count == expected else {
+            throw SteelCError.invalid("body-awake count \(flags.count) did not match expected \(expected)")
+        }
+        for (index, awake) in flags.enumerated() { out[index] = awake ? 1 : 0 }
     }
 }
 
@@ -671,5 +679,147 @@ public func steelModelGetImportReport(
         let builder = try unbox(model, SteelModelBuilder.self)
         guard let out else { throw SteelCError.invalid("out is null") }
         out.pointee = builder.imported.map { UnsafePointer($0.report) } ?? steelLastErrorElementEmpty()
+    }
+}
+
+// MARK: - Heterogeneous Batching
+
+private func fillSteelBuffer(
+    _ view: (buffer: MTLBuffer, offset: Int, shape: [Int], writable: Bool)
+) -> steel_buffer {
+    let count = view.shape.reduce(1, *)
+    var buffer = steel_buffer()
+    buffer.data = view.buffer.contents().advanced(by: view.offset)
+    buffer.byte_length = UInt64(count * 4)
+    buffer.mtl_buffer = Unmanaged.passUnretained(view.buffer as AnyObject).toOpaque()
+    buffer.byte_offset = UInt64(view.offset)
+    buffer.dtype = steel_dtype(STEEL_DTYPE_FLOAT32)
+    buffer.ndim = Int32(view.shape.count)
+    var shape = [Int64](repeating: 0, count: Int(STEEL_MAX_DIMS))
+    var strides = shape
+    var stride: Int64 = 1
+    for axis in view.shape.indices.reversed() {
+        shape[axis] = Int64(view.shape[axis])
+        strides[axis] = stride
+        stride *= Int64(view.shape[axis])
+    }
+    buffer.shape = (shape[0], shape[1], shape[2], shape[3])
+    buffer.strides = (strides[0], strides[1], strides[2], strides[3])
+    buffer.writable = view.writable ? 1 : 0
+    return buffer
+}
+
+@_cdecl("steel_sim_create_heterogeneous")
+public func steelSimCreateHeterogeneous(
+    _ models: UnsafePointer<OpaquePointer?>?,
+    _ counts: UnsafePointer<UInt32>?,
+    _ numModels: UInt32,
+    _ desc: UnsafePointer<steel_sim_desc>?,
+    _ out: UnsafeMutablePointer<OpaquePointer?>?
+) -> steel_status {
+    steelCall {
+        guard let models, numModels >= 1, let desc, let out else {
+            throw SteelCError.invalid("models, desc, and out must be non-null with num_models >= 1")
+        }
+        out.pointee = nil
+        var builders: [SteelModelBuilder] = []
+        builders.reserveCapacity(Int(numModels))
+        var resolvedCounts: [Int] = []
+        resolvedCounts.reserveCapacity(Int(numModels))
+        for i in 0..<Int(numModels) {
+            builders.append(try unbox(models[i], SteelModelBuilder.self))
+            let c = counts.map { Int($0[i]) } ?? 1
+            guard c >= 1 else { throw SteelCError.invalid("counts[\(i)] must be >= 1") }
+            resolvedCounts.append(c)
+        }
+        out.pointee = box(try SteelSimulation(
+            heterogeneousBuilders: builders, counts: resolvedCounts, desc: desc.pointee))
+    }
+}
+
+@_cdecl("steel_sim_is_homogeneous")
+public func steelSimIsHomogeneous(_ sim: OpaquePointer?) -> UInt32 {
+    guard let simulation = try? unbox(sim, SteelSimulation.self) else { return 0 }
+    return simulation.isHomogeneous ? 1 : 0
+}
+
+@_cdecl("steel_sim_world_offsets")
+public func steelSimWorldOffsets(
+    _ sim: OpaquePointer?,
+    _ coordStart: UnsafeMutablePointer<UInt32>?,
+    _ dofStart: UnsafeMutablePointer<UInt32>?,
+    _ bodyStart: UnsafeMutablePointer<UInt32>?,
+    _ count: UInt32
+) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        let expected = simulation.worlds + 1
+        guard Int(count) == expected else {
+            throw SteelCError.invalid("count is \(count), expected worlds + 1 (\(expected))")
+        }
+        let offsets = simulation.worldOffsets()
+        if let coordStart {
+            offsets.coords.withUnsafeBufferPointer { coordStart.update(from: $0.baseAddress!, count: expected) }
+        }
+        if let dofStart {
+            offsets.dofs.withUnsafeBufferPointer { dofStart.update(from: $0.baseAddress!, count: expected) }
+        }
+        if let bodyStart {
+            offsets.bodies.withUnsafeBufferPointer { bodyStart.update(from: $0.baseAddress!, count: expected) }
+        }
+    }
+}
+
+@_cdecl("steel_sim_bucket_count")
+public func steelSimBucketCount(_ sim: OpaquePointer?) -> UInt32 {
+    guard let simulation = try? unbox(sim, SteelSimulation.self) else { return 0 }
+    return UInt32(simulation.bucketCount)
+}
+
+@_cdecl("steel_sim_bucket_info")
+public func steelSimBucketInfo(
+    _ sim: OpaquePointer?,
+    _ bucketIdx: UInt32,
+    _ out: UnsafeMutablePointer<steel_bucket_info>?,
+    _ worldIds: UnsafeMutablePointer<UInt32>?,
+    _ worldIdsCapacity: UInt32
+) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        guard let out else { throw SteelCError.invalid("out is null") }
+        let result = try simulation.bucketInfo(Int(bucketIdx))
+        out.pointee = result.info
+        if let worldIds {
+            guard Int(worldIdsCapacity) >= result.worldIds.count else {
+                throw SteelCError.invalid("world_ids_capacity (\(worldIdsCapacity)) < bucket world_count (\(result.worldIds.count))")
+            }
+            if !result.worldIds.isEmpty {
+                result.worldIds.withUnsafeBufferPointer {
+                    worldIds.update(from: $0.baseAddress!, count: result.worldIds.count)
+                }
+            }
+        }
+    }
+}
+
+@_cdecl("steel_sim_bucket_buffer")
+public func steelSimBucketBuffer(
+    _ sim: OpaquePointer?,
+    _ bucketIdx: UInt32,
+    _ id: steel_buffer_id,
+    _ out: UnsafeMutablePointer<steel_buffer>?
+) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        guard let out else { throw SteelCError.invalid("out is null") }
+        let view = try simulation.bucketView(Int(bucketIdx), id: Int(id))
+        out.pointee = fillSteelBuffer(view)
+    }
+}
+
+@_cdecl("steel_sim_set_bucket_inputs")
+public func steelSimSetBucketInputs(_ sim: OpaquePointer?, _ enabled: UInt8) -> steel_status {
+    steelCall {
+        try unbox(sim, SteelSimulation.self).setBucketInputs(enabled != 0)
     }
 }
