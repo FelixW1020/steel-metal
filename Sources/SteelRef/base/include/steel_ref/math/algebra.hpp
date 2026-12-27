@@ -443,7 +443,20 @@ struct Transform {
     }
 
     Transform operator*(const Transform& o) const {
-        return Transform(rot.act(o.pos) + pos, (rot * o.rot).normalized());
+        if constexpr (std::is_same_v<S, float>) {
+            const double qx = rot.x, qy = rot.y, qz = rot.z, qw = rot.w;
+            const double vx = o.pos.x, vy = o.pos.y, vz = o.pos.z;
+            const double tx = 2.0 * (qy * vz - qz * vy);
+            const double ty = 2.0 * (qz * vx - qx * vz);
+            const double tz = 2.0 * (qx * vy - qy * vx);
+            const Vec3<float> p(
+                static_cast<float>(vx + qw * tx + (qy * tz - qz * ty) + static_cast<double>(pos.x)),
+                static_cast<float>(vy + qw * ty + (qz * tx - qx * tz) + static_cast<double>(pos.y)),
+                static_cast<float>(vz + qw * tz + (qx * ty - qy * tx) + static_cast<double>(pos.z)));
+            return Transform(p, (rot * o.rot).normalized());
+        } else {
+            return Transform(rot.act(o.pos) + pos, (rot * o.rot).normalized());
+        }
     }
 
     Transform inverse() const {
@@ -451,7 +464,21 @@ struct Transform {
         return Transform(inv_r.act(-pos), inv_r);
     }
 
-    Vec3<S> point(const Vec3<S>& p) const { return rot.act(p) + pos; }
+    Vec3<S> point(const Vec3<S>& p) const {
+        if constexpr (std::is_same_v<S, float>) {
+            const double qx = rot.x, qy = rot.y, qz = rot.z, qw = rot.w;
+            const double vx = p.x, vy = p.y, vz = p.z;
+            const double tx = 2.0 * (qy * vz - qz * vy);
+            const double ty = 2.0 * (qz * vx - qx * vz);
+            const double tz = 2.0 * (qx * vy - qy * vx);
+            return Vec3<float>(
+                static_cast<float>(vx + qw * tx + (qy * tz - qz * ty) + static_cast<double>(pos.x)),
+                static_cast<float>(vy + qw * ty + (qz * tx - qx * tz) + static_cast<double>(pos.y)),
+                static_cast<float>(vz + qw * tz + (qx * ty - qy * tx) + static_cast<double>(pos.z)));
+        } else {
+            return rot.act(p) + pos;
+        }
+    }
     Vec3<S> vector(const Vec3<S>& v) const { return rot.act(v); }
     Vec3<S> inv_point(const Vec3<S>& p) const { return rot.act_inv(p - pos); }
 };

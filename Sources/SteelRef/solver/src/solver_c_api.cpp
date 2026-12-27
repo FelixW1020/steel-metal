@@ -1300,6 +1300,30 @@ int32_t steel_ref_set_body_mass_properties(
         inertia_3x3_row_major != nullptr ? &inertia_val : nullptr));
 }
 
+int32_t steel_ref_set_body_mass_properties_batch(
+    steel_ref_solver* solver,
+    const int32_t* bodies,
+    int32_t count,
+    const float* mass,
+    const steel_ref_vec3* com,
+    const float* inertia_3x3_row_major
+) {
+    if (solver == nullptr) return STEEL_REF_INVALID_ARGUMENT;
+    const Vec3f com_val = com != nullptr ? from_c_vec3(*com) : Vec3f::zero();
+    Mat3f inertia_val = Mat3f::zero();
+    if (inertia_3x3_row_major != nullptr) {
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                inertia_val.m[r][c] = inertia_3x3_row_major[r * 3 + c];
+            }
+        }
+    }
+    return static_cast<int32_t>(solver->impl->set_body_mass_properties_batch(
+        bodies, count, mass,
+        com != nullptr ? &com_val : nullptr,
+        inertia_3x3_row_major != nullptr ? &inertia_val : nullptr));
+}
+
 int32_t steel_ref_set_grasp(
     steel_ref_solver* solver,
     int32_t closure_idx,

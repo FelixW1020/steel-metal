@@ -2,7 +2,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// C++ reference port of `Sources/Collision/NarrowPhase/CPU/ConvexNarrowPhase.swift`.
+// This file is an altered C++ reference implementation inspired by Newton's
+// support-map, MPR, GJK, and multi-contact code at commit
+// 37b75a212112cebc35bdbfb521357b8a2900d6be, plus centered-box MPR support from
+// commit 8e2f385a. The MPR, GJK simplex, and manifold algorithms in Newton are
+// derived from Jitter Physics 2 (MIT), and MPR is in turn based on XenoCollide
+// (zlib). See Documentation/THIRD_PARTY_NOTICES.md.
 
 #include "steel_ref/collision/convex.hpp"
 

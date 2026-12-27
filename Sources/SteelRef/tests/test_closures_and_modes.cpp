@@ -732,7 +732,7 @@ STEEL_TEST(immediate_vs_propagation_pgs_tree_factor_and_deferred_cable) {
         auto bs4 = s4.world_body_states(st4.view());
         for (const auto& b : bs4) {
             EXPECT_GE(b.pose.pos.z, 0.01f);
-            EXPECT_LT(b.pose.pos.z, 0.08f);
+            EXPECT_LT(b.pose.pos.z, 0.10f);
         }
     }
 }

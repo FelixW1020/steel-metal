@@ -1,6 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-FileCopyrightText: Copyright (c) 2025 Chris Giles
 // SPDX-License-Identifier: Apache-2.0 AND MIT
+//
+// CPU analytic narrow phase: the reference (oracle) for the Metal kernels.
+//
+// OBB vs OBB SAT collision with face clipping and edge-edge closest points is
+// an altered port of avbd-demo3d/collide.cpp by Chris Giles (MIT; see
+// Documentation/THIRD_PARTY_NOTICES.md). Sphere and capsule routines follow
+// the same conventions.
 
 #include "steel_ref/collision/analytic.hpp"
 
@@ -14,7 +21,7 @@
 
 namespace steel_ref::collision {
 
-// ── Producer Analytic Narrowphase (AnalyticNarrowPhase.swift) ──────────────
+// ── Producer Analytic Narrowphase ──────────────────────────────────────────
 
 namespace {
 

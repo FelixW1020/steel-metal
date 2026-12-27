@@ -1,8 +1,10 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 The Newton Developers
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// C++ reference port of `Sources/Geometry/SDF/MeshSDF.swift` (SparseGrid sampling)
-// and `Sources/Collision/NarrowPhase/CPU/MeshSDFNarrowPhase.swift`.
+// CPU reference for mesh SDF narrowphase and contact reduction, inspired by
+// Newton's `newton/_src/geometry/sdf_contact.py`, `contact_reduction.py`, and
+// `narrow_phase.py`. See Documentation/THIRD_PARTY_NOTICES.md.
 
 #include "steel_ref/collision/mesh_sdf.hpp"
 #include "steel_ref/collision/convex.hpp"

@@ -1,5 +1,9 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
+//
+// Port of `_gyroscopic_velocity` in Newton's `newton/_src/solvers/steel/kernels.py`
+// (see Documentation/THIRD_PARTY_NOTICES.md).
 
 #pragma once
 

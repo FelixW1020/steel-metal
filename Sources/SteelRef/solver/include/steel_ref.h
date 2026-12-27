@@ -678,6 +678,14 @@ int32_t steel_ref_set_body_mass_properties(
     const steel_ref_vec3* com,
     const float* inertia_3x3_row_major
 );
+int32_t steel_ref_set_body_mass_properties_batch(
+    steel_ref_solver* solver,
+    const int32_t* bodies,
+    int32_t count,
+    const float* mass,
+    const steel_ref_vec3* com,
+    const float* inertia_3x3_row_major
+);
 
 int32_t steel_ref_set_grasp(
     steel_ref_solver* solver,

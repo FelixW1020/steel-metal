@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
+//
+// Port of `newton/_src/solvers/steel/rod.py` from Newton commit 0d6555b17
+// (see Documentation/THIRD_PARTY_NOTICES.md).
 
 #pragma once
 

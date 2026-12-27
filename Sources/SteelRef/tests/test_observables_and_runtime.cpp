@@ -1077,6 +1077,107 @@ void test_runtime_grasp_slots() {
     const float expected_z = z_release - 0.5f * 9.81f * T * T;
     CHECK_NEAR(st.qd[2], expected_vz, 0.15f);
     CHECK_NEAR(st.q[2], expected_z, 0.08f);
+
+    // 5e. Principal-axis turns respect live grasp endpoints vs unbound placeholders & authored closures (#128 parity)
+    {
+        FreeBodySpec s0, s1, s2;
+        s0.shape = ShapeDesc{ShapeType::None, Vec3f::zero()};
+        s0.init_pos = Vec3f(0.0f, 0.0f, 1.0f);
+        s1.shape = ShapeDesc{ShapeType::None, Vec3f::zero()};
+        s1.init_pos = Vec3f(0.5f, 0.0f, 1.0f);
+        s2.shape = ShapeDesc{ShapeType::None, Vec3f::zero()};
+        s2.init_pos = Vec3f(1.0f, 0.0f, 1.0f);
+
+        ModelData gm = build_free_bodies_model({s0, s1, s2}, 1, false, 0.0f);
+        gm.closure_body_a = {-1};
+        gm.closure_body_b = {0};  // placeholder = body 0
+        gm.closure_r_a = {Vec3f::zero()};
+        gm.closure_r_b = {Vec3f::zero()};
+        gm.closure_rest_rot = {Quatf::identity()};
+        gm.closure_lock_rot = {1};
+        gm.closure_enabled = {1};
+        gm.closure_hinge_axis_a = {Vec3f::zero()};
+        gm.closure_hinge_axis_b = {Vec3f::zero()};
+        gm.closure_armature = {0.0f};
+        gm.closure_damping = {0.0f};
+        gm.closure_fracture = {1.0e30f};
+        gm.closure_fracture_linear = {0};
+        gm.closure_starts_released = {1};
+        gm.closure_world_start = {0, 1};
+
+        const Quatf q_tilt = Quatf::from_axis_angle(normalized(Vec3f(1.0f, 2.0f, -1.0f)), 0.75f);
+        const Mat3f R_tilt = q_tilt.to_mat3();
+        const Mat3f I_tilt = R_tilt * Mat3f::diagonal(Vec3f(0.4f, 0.25f, 0.1f)) * R_tilt.transpose();
+        const Quatf q_skew = Quatf::from_axis_angle(normalized(Vec3f(-1.0f, 1.0f, 2.0f)), 1.1f);
+        const Mat3f R_skew = q_skew.to_mat3();
+        const Mat3f I_skew = R_skew * Mat3f::diagonal(Vec3f(0.5f, 0.2f, 0.1f)) * R_skew.transpose();
+
+        RefSolver gsolver(gm);
+        CHECK(gsolver.is_valid());
+
+        // Never-bound placeholder 0 CAN turn.
+        CHECK(gsolver.set_body_mass_properties(0, 0, nullptr, nullptr, &I_tilt) == Status::Ok);
+        CHECK(!quats_same_orientation(gsolver.model().authored_body_rotation[0], Quatf::identity(), 1e-2f));
+
+        // Active coupling between parent 1 and child 2 rejects turns on both endpoints while allowing placeholder 0.
+        CHECK(gsolver.set_grasp(0, 1, 2, Vec3f(0.1f, 0.0f, 0.0f), Vec3f(-0.05f, 0.0f, 0.0f), Quatf::identity())
+              == Status::Ok);
+        CHECK(gsolver.set_body_mass_properties(0, 1, nullptr, nullptr, &I_tilt) == Status::Unsupported);
+        CHECK(gsolver.set_body_mass_properties(0, 2, nullptr, nullptr, &I_tilt) == Status::Unsupported);
+        CHECK(gsolver.set_body_mass_properties(0, 0, nullptr, nullptr, &I_skew) == Status::Ok);
+
+        // Non-turning edits (mass, COM) on held endpoint remain allowed.
+        const float new_mass = 2.5f;
+        const Vec3f new_com(0.05f, 0.0f, 0.0f);
+        CHECK(gsolver.set_body_mass_properties(0, 2, &new_mass, &new_com, nullptr) == Status::Ok);
+        CHECK_NEAR(gsolver.model().body_mass[2], 2.5f, 1e-6f);
+
+        // Atomic multi-body batch [0, 2] where body 0 is free and body 2 is held fails without mutating body 0.
+        const float m0_before = gsolver.model().body_mass[0];
+        const Quatf rot0_before = gsolver.model().authored_body_rotation[0];
+        const int32_t batch[2] = {0, 2};
+        const float batch_mass = 4.0f;
+        CHECK(gsolver.set_body_mass_properties_batch(batch, 2, &batch_mass, nullptr, &I_tilt)
+              == Status::Unsupported);
+        CHECK_NEAR(gsolver.model().body_mass[0], m0_before, 1e-6f);
+        CHECK(quats_same_orientation(gsolver.model().authored_body_rotation[0], rot0_before, 1e-6f));
+
+        // Releasing the slot allows turning body 2 again; rebinding blocks it; reset_history releases & allows turning.
+        CHECK(gsolver.release_grasp(0) == Status::Ok);
+        CHECK(gsolver.set_body_mass_properties(0, 2, nullptr, nullptr, &I_tilt) == Status::Ok);
+        CHECK(gsolver.set_grasp(0, -1, 1, Vec3f(0.5f, 0.0f, 1.0f), Vec3f::zero(), Quatf::identity()) == Status::Ok);
+        CHECK(gsolver.set_body_mass_properties(0, 1, nullptr, nullptr, &I_tilt) == Status::Unsupported);
+        gsolver.reset_history();
+        CHECK(gsolver.set_body_mass_properties(0, 1, nullptr, nullptr, &I_tilt) == Status::Ok);
+
+        // Authored closure (enabled OR disabled) sharing placeholder body 0 still rejects turns on body 0.
+        for (uint8_t enabled : {uint8_t{1}, uint8_t{0}}) {
+            ModelData am = build_free_bodies_model({s0, s1}, 1, false, 0.0f);
+            am.closure_body_a = {-1, -1};
+            am.closure_body_b = {0, 0};
+            am.closure_r_a = {Vec3f(0.0f, 0.0f, 1.0f), Vec3f::zero()};
+            am.closure_r_b = {Vec3f::zero(), Vec3f::zero()};
+            am.closure_rest_rot = {Quatf::identity(), Quatf::identity()};
+            am.closure_lock_rot = {1, 1};
+            am.closure_enabled = {enabled, 1};
+            am.closure_hinge_axis_a = {Vec3f::zero(), Vec3f::zero()};
+            am.closure_hinge_axis_b = {Vec3f::zero(), Vec3f::zero()};
+            am.closure_armature = {0.0f, 0.0f};
+            am.closure_damping = {0.0f, 0.0f};
+            am.closure_fracture = {std::numeric_limits<float>::infinity(), 1.0e30f};
+            am.closure_fracture_linear = {0, 0};
+            am.closure_starts_released = {0, 1};
+            am.closure_world_start = {0, 2};
+
+            RefSolver asolver(am);
+            CHECK(asolver.is_valid());
+            CHECK(asolver.set_body_mass_properties(0, 0, nullptr, nullptr, &I_tilt) == Status::Unsupported);
+            CHECK(asolver.set_grasp(1, -1, 1, Vec3f(0.5f, 0.0f, 1.0f), Vec3f::zero(), Quatf::identity())
+                  == Status::Ok);
+            CHECK(asolver.set_body_mass_properties(0, 0, nullptr, nullptr, &I_tilt) == Status::Unsupported);
+            CHECK(asolver.set_body_mass_properties(0, 1, nullptr, nullptr, &I_tilt) == Status::Unsupported);
+        }
+    }
 }
 
 // ── Test 6: Heterogeneous multi-world CSR, per-world gravity, masked reset ─

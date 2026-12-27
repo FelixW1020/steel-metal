@@ -602,4 +602,83 @@ final class SteelRefBridgeTests: XCTestCase {
         XCTAssertEqual(Array(state.q[7..<14]), savedQ0)
         XCTAssertEqual(Array(state.qd[6..<12]), savedQd0)
     }
+
+    // 11. Grasp-endpoint principal-axis turn rules & atomic batch rejection on CPU (#128 parity)
+    func testCPUSetBodyMassPropertiesGraspEndpointTurnParity() throws {
+        func makeShapelessBodies(count: Int, closures: [SteelLoopClosure] = []) -> SteelModel {
+            let body = SteelBody(
+                mass: 1, inertia: F3(0.01, 0.02, 0.03), com: .zero,
+                shape: .none, friction: 0, restitution: 0)
+            return SteelModel(
+                articulations: (0..<count).map { index in
+                    SteelArticulation(
+                        bodies: [body],
+                        joints: [
+                            SteelJoint(
+                                type: .free, parent: -1, child: 0,
+                                parentAnchor: Transform(
+                                    position: F3(Float(index) * 0.5, 0, 1),
+                                    rotation: Quat(real: 1, imag: .zero)),
+                                childAnchor: .identity,
+                                axis: F3(0, 0, 1))
+                        ])
+                },
+                worlds: 1, gravity: F3(0, 0, -9.81), closures: closures)
+        }
+
+        let tilted = SteelMassPropertiesUpdate(
+            inertia: SteelMassPropertiesTests.update(SteelMassPropertiesTests.tilted).inertia)
+        let skewed = SteelMassPropertiesUpdate(
+            inertia: SteelMassPropertiesTests.update(SteelMassPropertiesTests.skewed).inertia)
+        let identity = Quat(real: 1, imag: .zero)
+
+        // Unbound placeholder can turn; active coupling blocks parent & child; batch rejection is atomic.
+        var model = makeShapelessBodies(count: 3)
+        let slot = model.reserveGraspSlots(1, placeholder: 0).lowerBound
+        let solver = try SteelCPUSolver(model: model, options: SteelOptions(), configuration: .immediate)
+
+        let turned0 = try XCTUnwrap(try solver.setBodyMassProperties([0], tilted))
+        XCTAssertNotEqual(turned0.vector, identity.vector)
+
+        solver.setCoupling(
+            slot: slot, parent: 1, body: 2,
+            parentAnchor: F3(0.1, 0, 0), localAnchor: F3(-0.05, 0, 0),
+            restRotation: identity)
+        XCTAssertThrowsError(try solver.setBodyMassProperties([1], tilted))
+        XCTAssertThrowsError(try solver.setBodyMassProperties([2], tilted))
+
+        // Atomic batch [0, 2]: body 0 is free, body 2 is held -> entire batch rejects without mutating body 0.
+        let mass0Before = solver.model.bodyMass[0]
+        let inertia0Before = solver.model.bodyInertia[0]
+        var batchUpdate = tilted
+        batchUpdate.mass = 3.5
+        XCTAssertThrowsError(try solver.setBodyMassProperties([0, 2], batchUpdate))
+        XCTAssertEqual(solver.model.bodyMass[0], mass0Before)
+        XCTAssertEqual(solver.model.bodyInertia[0], inertia0Before)
+
+        // Release -> body 2 can turn; rebind -> blocked; resetHistory -> allowed again.
+        solver.releaseGrasp(slot: slot)
+        let turned2 = try XCTUnwrap(try solver.setBodyMassProperties([2], tilted))
+        XCTAssertNotEqual(turned2.vector, identity.vector)
+
+        solver.setGrasp(slot: slot, body: 1, worldAnchor: F3(0.5, 0, 1), restRotation: identity)
+        XCTAssertThrowsError(try solver.setBodyMassProperties([1], skewed))
+        solver.resetHistory()
+        XCTAssertFalse(solver.graspIsActive(slot: slot))
+        let turned1 = try XCTUnwrap(try solver.setBodyMassProperties([1], skewed))
+        XCTAssertNotEqual(turned1.vector, identity.vector)
+
+        // Authored closure (enabled or disabled) still protects placeholder body 0.
+        for enabled in [true, false] {
+            let authored = SteelLoopClosure(
+                bodyA: -1, bodyB: 0, rA: F3(0, 0, 1), rB: .zero, lockRotation: true, enabled: enabled)
+            var am = makeShapelessBodies(count: 2, closures: [authored])
+            let s = am.reserveGraspSlots(1, placeholder: 0).lowerBound
+            let asolver = try SteelCPUSolver(model: am, options: SteelOptions(), configuration: .immediate)
+            XCTAssertThrowsError(try asolver.setBodyMassProperties([0], tilted))
+            asolver.setGrasp(slot: s, body: 1, worldAnchor: F3(0.5, 0, 1), restRotation: identity)
+            XCTAssertThrowsError(try asolver.setBodyMassProperties([0], tilted))
+            XCTAssertThrowsError(try asolver.setBodyMassProperties([1], tilted))
+        }
+    }
 }

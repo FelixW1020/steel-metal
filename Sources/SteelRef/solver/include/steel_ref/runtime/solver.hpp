@@ -163,6 +163,9 @@ public:
     Status set_body_mass_properties(
         int32_t world, int32_t body,
         const float* mass, const Vec3f* com, const Mat3f* inertia_3x3);
+    Status set_body_mass_properties_batch(
+        const int32_t* bodies, int32_t count,
+        const float* mass, const Vec3f* com, const Mat3f* inertia_3x3);
 
     // Grasp slots
     Status set_grasp(

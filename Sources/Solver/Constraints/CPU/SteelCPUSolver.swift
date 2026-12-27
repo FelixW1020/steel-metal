@@ -674,7 +674,7 @@ public final class SteelCPUSolver {
             uniform: model.gravity,
             usesAuthored: !model.initialArticulationGravities.isEmpty)
 
-        let builtModel = makeSteelRefModel(from: model)
+        let builtModel = try makeSteelRefModel(from: model)
         defer { steel_ref_model_destroy(builtModel) }
         var cfg = steel_ref_solver_config()
         steel_ref_solver_config_init(&cfg)

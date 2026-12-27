@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
+//
+// Loop-closure row assembly and sparse direct loop-closure solver, ported from
+// Newton's `closure_direct_symbolic.py`, `closure_direct_sparse.py`, and
+// `closure_direct_sweep.py` at commit a43b52fbfac1bfc9d7ab3af41cf7425d0f03540e.
+// See Documentation/THIRD_PARTY_NOTICES.md.
 
 #include "steel_ref/constraints/closure_direct.hpp"
 #include "steel_ref/constraints/closures.hpp"

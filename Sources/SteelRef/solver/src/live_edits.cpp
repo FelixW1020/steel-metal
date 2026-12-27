@@ -800,19 +800,6 @@ Status RefSolver::set_body_mass_properties(
     int32_t world, int32_t body,
     const float* mass, const Vec3f* com, const Mat3f* inertia_3x3
 ) {
-    if (mass == nullptr && com == nullptr && inertia_3x3 == nullptr) return Status::InvalidArgument;
-    if (mass != nullptr && (!std::isfinite(*mass) || !(*mass > 0.0f))) return Status::InvalidArgument;
-    if (com != nullptr && !is_vec3_finite(*com)) return Status::InvalidArgument;
-
-    Vec3f principal = Vec3f::zero();
-    Quatf new_rot = Quatf::identity();
-    const bool has_inertia = (inertia_3x3 != nullptr);
-    if (has_inertia) {
-        if (!principal_axes_of_inertia(*inertia_3x3, principal, new_rot)) {
-            return Status::InvalidArgument;
-        }
-    }
-
     std::vector<int32_t> target_bodies;
     if (world < 0) {
         for (int32_t w = 0; w < model_.world_count; ++w) {
@@ -838,6 +825,42 @@ Status RefSolver::set_body_mass_properties(
         return Status::InvalidArgument;
     }
 
+    return set_body_mass_properties_batch(
+        target_bodies.data(), static_cast<int32_t>(target_bodies.size()),
+        mass, com, inertia_3x3);
+}
+
+Status RefSolver::set_body_mass_properties_batch(
+    const int32_t* bodies, int32_t count,
+    const float* mass, const Vec3f* com, const Mat3f* inertia_3x3
+) {
+    if (mass == nullptr && com == nullptr && inertia_3x3 == nullptr) return Status::InvalidArgument;
+    if (mass != nullptr && (!std::isfinite(*mass) || !(*mass > 0.0f))) return Status::InvalidArgument;
+    if (com != nullptr && !is_vec3_finite(*com)) return Status::InvalidArgument;
+    if (count < 0 || (count > 0 && bodies == nullptr)) return Status::InvalidArgument;
+
+    Vec3f principal = Vec3f::zero();
+    Quatf new_rot = Quatf::identity();
+    const bool has_inertia = (inertia_3x3 != nullptr);
+    if (has_inertia) {
+        if (!principal_axes_of_inertia(*inertia_3x3, principal, new_rot)) {
+            return Status::InvalidArgument;
+        }
+    }
+    if (count == 0) return Status::Ok;
+
+    std::vector<int32_t> target_bodies;
+    target_bodies.reserve(static_cast<size_t>(count));
+    std::unordered_set<int32_t> seen_bodies;
+    seen_bodies.reserve(static_cast<size_t>(count));
+    for (int32_t i = 0; i < count; ++i) {
+        const int32_t b = bodies[i];
+        if (b < 0 || b >= model_.body_count || !seen_bodies.insert(b).second) {
+            return Status::InvalidArgument;
+        }
+        target_bodies.push_back(b);
+    }
+
     const int32_t per_world = std::max(model_.body_count / std::max(model_.world_count, 1), 1);
 
     // Transactional validation across all target bodies before mutating model_.
@@ -853,7 +876,16 @@ Status RefSolver::set_body_mass_properties(
             if (!quat_exact_eq(new_rot, old_rot)) {
                 for (size_t c = 0; c < model_.closure_body_a.size(); ++c) {
                     if (model_.closure_body_a[c] == b || model_.closure_body_b[c] == b) {
-                        return Status::Unsupported;
+                        const bool is_reserved =
+                            c < model_.closure_starts_released.size() &&
+                            model_.closure_starts_released[c] != 0;
+                        const bool is_active =
+                            c < ws_.closure_broken.size() &&
+                            ws_.closure_broken[c] == 0 &&
+                            model_.closure_is_initially_enabled(static_cast<int32_t>(c));
+                        if (!is_reserved || is_active) {
+                            return Status::Unsupported;
+                        }
                     }
                 }
                 const int32_t expected_b = model_.contact_body_of_shape_is_global ? b : (b % per_world);
