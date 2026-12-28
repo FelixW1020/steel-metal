@@ -85,6 +85,10 @@ public struct SimulationSettings: Equatable, Sendable {
         Array(stride(from: max(controlSubsteps, 1), through: substepRange.upperBound, by: max(controlSubsteps, 1)))
     }
 
+    public static func substepChoices(controlCadence: ControlCadence) -> [Int] {
+        substepChoices(controlSubsteps: controlCadence.substepMultiple)
+    }
+
     /// Whether going from `old` to these settings needs a new solver.
     public func rebuildsSolver(from old: SimulationSettings) -> Bool {
         mode != old.mode || backend != old.backend || articulatedContactResponse != old.articulatedContactResponse
@@ -130,5 +134,9 @@ public struct SimulationSettings: Equatable, Sendable {
         guard contactDampingRatio.isFinite, contactDampingRatio >= 0 else {
             throw ViewerError.invalidArgument("contact damping ratio must be finite and nonnegative")
         }
+    }
+
+    public func validate(controlCadence: ControlCadence) throws {
+        try validate(controlSubsteps: controlCadence.substepMultiple)
     }
 }

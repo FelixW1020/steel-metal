@@ -64,7 +64,7 @@ enum NewtonSceneFolderLoader {
         return try SimulationContent.description(
             description, name: scene.folder.lastPathComponent, worlds: request.worlds, extraNotes: notes,
             draggable: dragPolicy(scene.rendering.document.mouseDrag), textures: images,
-            controlSubsteps: controlType == "jump_rope_policy" ? nil : 1,
+            controlCadence: controlType == "jump_rope_policy" ? .oncePerFrame : .everySubsteps(1),
             controller: plays ? { compiled in
                 if controlType == "drive_cycle" {
                     return try DriveCycle.load(scene) { dof in

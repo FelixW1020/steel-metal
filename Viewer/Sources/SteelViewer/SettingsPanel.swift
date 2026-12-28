@@ -41,7 +41,7 @@ struct SettingsPanel: View {
     private var solver: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Solver").font(.headline)
-            let choices = SimulationSettings.substepChoices(controlSubsteps: model.content.controlSubsteps)
+            let choices = SimulationSettings.substepChoices(controlCadence: model.content.controlCadence)
             Stepper(
                 value: Binding(
                     get: { model.settings.substeps },
