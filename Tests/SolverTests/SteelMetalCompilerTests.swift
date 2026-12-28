@@ -824,6 +824,314 @@ final class SteelMetalCompilerTests: XCTestCase {
         XCTAssertGreaterThan(pso1.maxTotalThreadsPerThreadgroup, 0)
     }
 
+    func testResidentSolverFullStepCompileResetMaskInvalidationAndClear() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("steel-resident-fullstep-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let worlds = 8
+        var model = makeConstrainedChainModel(worlds: worlds, groundEnabled: false)
+        // Push joint 0 past its upper limit so iteration count visibly affects the solve.
+        for w in 0..<worlds {
+            let q0 = Int(model.worldCoordStart[w])
+            model.initialQ[q0] = 1.35
+        }
+        var opt = SteelOptions()
+        opt.iterations = 10
+
+        let st0 = SteelState(model: model)
+        let ref = try SteelResidentSolver(model: model, initialState: st0, options: opt, device: device)
+        let comp = try SteelResidentSolver(model: model, initialState: st0, options: opt, device: device)
+        let cache = SteelMetalBinaryCache()
+
+        let report = try comp.compile(options: SteelCompilationOptions(
+            mode: .automatic,
+            verifyOnFirstBake: true,
+            verifyTolerance: 1e-3,
+            cacheDirectory: tempDir,
+            allowFallbackOnVerificationFailure: false,
+            binaryCache: cache))
+        XCTAssertEqual(report.strategy, .fullStep1TPerWorld)
+        XCTAssertTrue(report.injected)
+        XCTAssertEqual(report.verificationPassed, true)
+        XCTAssertNotNil(comp.specializationHooks?.fullStepEncoder)
+        XCTAssertNotNil(comp.specializationHooks?.expectedFullStepOptions)
+
+        let dt: Float = 1.0 / 240.0
+        for _ in 0..<6 {
+            try ref.run(steps: 4, dt: dt)
+            try comp.run(steps: 4, dt: dt)
+            XCTAssertTrue(comp.lastRunUsedSpecializedFullStep)
+            XCTAssertFalse(comp.lastStepUsedSpecializedDynamics)
+        }
+
+        var refOut = SteelState(model: model)
+        var compOut = SteelState(model: model)
+        try ref.download(into: &refOut)
+        try comp.download(into: &compOut)
+        XCTAssertLessThan(maxDiff(compOut.q, refOut.q), 2e-4)
+        XCTAssertLessThan(maxDiff(compOut.qd, refOut.qd), 5e-4)
+
+        // resetMask support during compiled full-step rollout.
+        var maskWords = [UInt32](repeating: 0, count: worlds)
+        maskWords[3] = 1
+        let maskRef = try XCTUnwrap(device.makeBuffer(
+            bytes: maskWords, length: worlds * MemoryLayout<UInt32>.stride, options: .storageModeShared))
+        let maskComp = try XCTUnwrap(device.makeBuffer(
+            bytes: maskWords, length: worlds * MemoryLayout<UInt32>.stride, options: .storageModeShared))
+        try ref.run(steps: 3, dt: dt, resetMask: maskRef)
+        try comp.run(steps: 3, dt: dt, resetMask: maskComp)
+        XCTAssertTrue(comp.lastRunUsedSpecializedFullStep)
+        XCTAssertFalse(comp.lastStepUsedSpecializedDynamics)
+        try ref.download(into: &refOut)
+        try comp.download(into: &compOut)
+        XCTAssertLessThan(maxDiff(compOut.q, refOut.q), 2e-4)
+        XCTAssertLessThan(maxDiff(compOut.qd, refOut.qd), 5e-4)
+
+        // Transactional compile failure must preserve active resident specialization hooks.
+        XCTAssertThrowsError(try comp.compile(options: SteelCompilationOptions(
+            mode: .fullStep,
+            verifyOnFirstBake: true,
+            verifyTolerance: -1.0,
+            cacheDirectory: tempDir,
+            allowFallbackOnVerificationFailure: false,
+            binaryCache: cache)))
+        XCTAssertNotNil(comp.specializationHooks?.fullStepEncoder)
+
+        // setIterations invalidation: changing iterations bypasses the stale compiled full-step hook.
+        try ref.setIterations(2)
+        try comp.setIterations(2)
+        try ref.run(steps: 4, dt: dt)
+        try comp.run(steps: 4, dt: dt)
+        XCTAssertFalse(comp.lastRunUsedSpecializedFullStep)
+        try ref.download(into: &refOut)
+        try comp.download(into: &compOut)
+        XCTAssertLessThan(maxDiff(compOut.q, refOut.q), 2e-4)
+        XCTAssertLessThan(maxDiff(compOut.qd, refOut.qd), 5e-4)
+
+        // clearCompiledHooks removes hooks and restores the general path even when iterations match again.
+        try comp.setIterations(10)
+        try comp.clearCompiledHooks()
+        XCTAssertNil(comp.specializationHooks)
+        try comp.run(steps: 2, dt: dt)
+        XCTAssertFalse(comp.lastRunUsedSpecializedFullStep)
+        XCTAssertFalse(comp.lastStepUsedSpecializedDynamics)
+
+        // setBodyMassProperties invalidation: live mass change must never use stale baked mass.
+        var massModel = SteelModel(
+            articulations: [SteelArticulation(
+                bodies: [SteelBody(mass: 1.0, inertia: F3(0.02, 0.02, 0.02), shape: .none)],
+                joints: [SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(1, 0, 0))])],
+            worlds: 4,
+            gravity: .zero)
+        massModel.groundEnabled = false
+        var massState = SteelState(model: massModel)
+        for w in 0..<4 { massState.appliedTau[w] = 10.0 }
+        let massRes = try SteelResidentSolver(model: massModel, initialState: massState, device: device)
+        let massRep = try massRes.compile(options: SteelCompilationOptions(
+            mode: .fullStep,
+            verifyOnFirstBake: true,
+            cacheDirectory: tempDir,
+            allowFallbackOnVerificationFailure: false,
+            binaryCache: cache))
+        XCTAssertTrue(massRep.injected)
+
+        let diagI = simd_float3x3(diagonal: F3(0.04, 0.04, 0.04))
+        try massRes.setBodyMassProperties(
+            Array(0..<4),
+            SteelMassPropertiesUpdate(mass: 2.0, com: .zero, inertia: diagI))
+        try massRes.upload(massState)
+        try massRes.run(steps: 1, dt: 0.01)
+        XCTAssertFalse(massRes.lastRunUsedSpecializedFullStep)
+        var massOut = SteelState(model: massModel)
+        try massRes.download(into: &massOut)
+        for w in 0..<4 {
+            XCTAssertEqual(massOut.qd[w], 0.05, accuracy: 1e-4, "Stale baked mass used after setBodyMassProperties")
+        }
+    }
+
+    func testResidentSolverCompiledFullStepDetectsNonFiniteStateBlockingAndAsync() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("steel-resident-nonfinite-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var model = SteelModel(
+            articulations: [SteelArticulation(
+                bodies: [SteelBody(mass: 0.01, inertia: F3(0.01, 0.01, 0.01), shape: .none)],
+                joints: [SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(1, 0, 0))])],
+            worlds: 4,
+            gravity: .zero)
+        model.groundEnabled = false
+
+        var st = SteelState(model: model)
+        st.appliedTau[2] = 1e38
+
+        let resident = try SteelResidentSolver(model: model, initialState: st, device: device)
+        let cache = SteelMetalBinaryCache()
+        let report = try resident.compile(options: SteelCompilationOptions(
+            mode: .fullStep,
+            verifyOnFirstBake: true,
+            verifyTolerance: 1e-3,
+            cacheDirectory: tempDir,
+            allowFallbackOnVerificationFailure: false,
+            binaryCache: cache))
+        XCTAssertTrue(report.injected)
+
+        // 1. Blocking run detects non-finite world 2.
+        do {
+            try resident.run(steps: 2, dt: 0.1)
+            XCTFail("Expected SteelMetalRunError.nonFiniteState on blocking resident full-step run")
+        } catch let SteelMetalRunError.nonFiniteState(worlds) {
+            XCTAssertTrue(resident.lastRunUsedSpecializedFullStep)
+            XCTAssertEqual(worlds, [2])
+        }
+
+        // 2. Async run + synchronize also detects non-finite world 2.
+        try resident.upload(st)
+        try resident.run(steps: 2, dt: 0.1, waitUntilCompleted: false)
+        do {
+            try resident.synchronize()
+            XCTFail("Expected SteelMetalRunError.nonFiniteState on async resident full-step synchronize")
+        } catch let SteelMetalRunError.nonFiniteState(worlds) {
+            XCTAssertTrue(resident.lastRunUsedSpecializedFullStep)
+            XCTAssertEqual(worlds, [2])
+        }
+    }
+
+    func testResidentSolverDynamicsStageCompileWithGroundContacts() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("steel-resident-dyn-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let model = makeFreeBipedModel(worlds: 16, groundEnabled: true)
+        var opt = SteelOptions()
+        opt.iterations = 8
+        let st0 = SteelState(model: model)
+
+        let ref = try SteelResidentSolver(model: model, initialState: st0, options: opt, device: device)
+        let comp = try SteelResidentSolver(model: model, initialState: st0, options: opt, device: device)
+        let cache = SteelMetalBinaryCache()
+
+        let report = try comp.compile(options: SteelCompilationOptions(
+            mode: .automatic,
+            verifyOnFirstBake: true,
+            verifyTolerance: 1e-3,
+            cacheDirectory: tempDir,
+            allowFallbackOnVerificationFailure: false,
+            binaryCache: cache))
+        XCTAssertEqual(report.strategy, .dynamicsStage1TPerWorld)
+        XCTAssertTrue(report.injected)
+        XCTAssertEqual(report.verificationPassed, true)
+        XCTAssertLessThan(report.verificationMaxError ?? 1, 1e-4)
+
+        // Explicit full-step must reject ground-contact model without clearing existing dynamics hook.
+        XCTAssertThrowsError(try comp.compile(options: SteelCompilationOptions(
+            mode: .fullStep,
+            cacheDirectory: tempDir,
+            binaryCache: cache)))
+        XCTAssertNotNil(comp.specializationHooks?.dynamicsEncoder)
+
+        let dt: Float = 1.0 / 240.0
+        for _ in 0..<15 {
+            try ref.run(steps: 4, dt: dt)
+            try comp.run(steps: 4, dt: dt)
+            XCTAssertTrue(comp.lastStepUsedSpecializedDynamics)
+            XCTAssertFalse(comp.lastRunUsedSpecializedFullStep)
+        }
+
+        var refOut = SteelState(model: model)
+        var compOut = SteelState(model: model)
+        try ref.download(into: &refOut)
+        try comp.download(into: &compOut)
+        XCTAssertLessThan(maxDiff(compOut.q, refOut.q), 2e-3)
+        XCTAssertLessThan(maxDiff(compOut.qd, refOut.qd), 5e-3)
+
+        try comp.clearCompiledHooks()
+        XCTAssertNil(comp.specializationHooks)
+        try comp.run(steps: 1, dt: dt)
+        XCTAssertFalse(comp.lastStepUsedSpecializedDynamics)
+        XCTAssertFalse(comp.lastRunUsedSpecializedFullStep)
+    }
+
+    func testCPUSolverCompileParityInvalidationVerificationAndClear() throws {
+        let model = makeConstrainedChainModel(worlds: 4, groundEnabled: false)
+        var opt = SteelOptions()
+        opt.iterations = 10
+
+        let refCPU = SteelCPUSolver(model: model, options: opt)
+        let compCPU = SteelCPUSolver(model: model, options: opt)
+        XCTAssertFalse(compCPU.hasCompiledHooks)
+
+        let report = try compCPU.compile(
+            verify: true,
+            verifyTolerance: 2e-3,
+            verifySteps: 2,
+            allowFallbackOnVerificationFailure: false)
+        XCTAssertEqual(report.bakedArticulations, model.articulationCount)
+        XCTAssertEqual(report.totalArticulations, model.articulationCount)
+        XCTAssertGreaterThan(report.bakedArticulations, 0)
+        XCTAssertTrue(report.injected)
+        XCTAssertTrue(report.verificationPassed)
+        XCTAssertLessThan(report.maxError, 1e-4)
+        XCTAssertTrue(compCPU.hasCompiledHooks)
+
+        let dt: Float = 1.0 / 240.0
+        var refState = SteelState(model: model)
+        var compState = SteelState(model: model)
+        for _ in 0..<20 {
+            try refCPU.stepChecked(&refState, dt: dt)
+            try compCPU.stepChecked(&compState, dt: dt)
+        }
+        XCTAssertLessThan(maxDiff(compState.q, refState.q), 1e-4)
+        XCTAssertLessThan(maxDiff(compState.qd, refState.qd), 5e-4)
+
+        // Throwing verification failure preserves existing compiled hooks (transactional).
+        XCTAssertThrowsError(try compCPU.compile(
+            verify: true,
+            verifyTolerance: -1.0,
+            verifySteps: 2,
+            allowFallbackOnVerificationFailure: false))
+        XCTAssertTrue(compCPU.hasCompiledHooks)
+
+        // Fallback verification failure clears compiled hooks cleanly.
+        let fallbackReport = try compCPU.compile(
+            verify: true,
+            verifyTolerance: -1.0,
+            verifySteps: 2,
+            allowFallbackOnVerificationFailure: true)
+        XCTAssertFalse(fallbackReport.injected)
+        XCTAssertFalse(fallbackReport.verificationPassed)
+        XCTAssertFalse(compCPU.hasCompiledHooks)
+
+        // Re-compile succeeds repeatedly without leaking, and clearCompiledHooks resets state cleanly.
+        let recompiled = try compCPU.compile(
+            verify: true,
+            verifyTolerance: 2e-3,
+            verifySteps: 2,
+            allowFallbackOnVerificationFailure: false)
+        XCTAssertTrue(recompiled.injected)
+        XCTAssertTrue(compCPU.hasCompiledHooks)
+
+        compCPU.clearCompiledHooks()
+        XCTAssertFalse(compCPU.hasCompiledHooks)
+        compCPU.clearCompiledHooks()
+        XCTAssertFalse(compCPU.hasCompiledHooks)
+
+        refState = SteelState(model: model)
+        compState = SteelState(model: model)
+        refCPU.resetHistory()
+        compCPU.resetHistory()
+        for _ in 0..<10 {
+            try refCPU.stepChecked(&refState, dt: dt)
+            try compCPU.stepChecked(&compState, dt: dt)
+        }
+        XCTAssertEqual(compState.q, refState.q)
+        XCTAssertEqual(compState.qd, refState.qd)
+    }
+
     func testCompiledThroughputBenchmark() throws {
         guard ProcessInfo.processInfo.environment["STEEL_HEAVY"] == "1" else {
             throw XCTSkip("heavy tier: STEEL_HEAVY=1")

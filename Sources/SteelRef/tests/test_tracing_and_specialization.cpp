@@ -1482,7 +1482,7 @@ void test_metal_world_codegen_and_c_abi() {
     TraceTape dyn_tape = trace_world_metal_dynamics(solver.model(), opt, 0);
     CHECK(!dyn_tape.nodes().empty());
     CHECK(dyn_tape.input_slots().size() == 8u);
-    CHECK(dyn_tape.output_slots().size() == 8u);
+    CHECK(dyn_tape.output_slots().size() == 9u);
 
     OwnedState st(solver.model());
     st.applied_tau[0] = 0.6f;
@@ -1493,10 +1493,10 @@ void test_metal_world_codegen_and_c_abi() {
         st.q.data(), st.qd.data(), st.target_pos.data(), st.target_vel.data(),
         st.applied_tau.data(), grav, dt_arr, rad};
     std::vector<float> body_q(24), body_com(12), art_origin(8), joint_s(48),
-                       qd_work(8), v_hat(8), L_ltl(4 + 36), body_speed(3);
-    float* dyn_out[8] = {
+                       qd_work(8), v_hat(8), L_ltl(4 + 36), body_speed(3), body_motion(18);
+    float* dyn_out[9] = {
         body_q.data(), body_com.data(), art_origin.data(), joint_s.data(),
-        qd_work.data(), v_hat.data(), L_ltl.data(), body_speed.data()};
+        qd_work.data(), v_hat.data(), L_ltl.data(), body_speed.data(), body_motion.data()};
     dyn_tape.evaluate(dyn_in, dyn_out);
 
     // Compare against RefSolver step on the exact same unconstrained initial state.

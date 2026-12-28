@@ -1,0 +1,335 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for selectable backends ('metal', 'cpu', 'auto') and one-call kernel auto-compilation."""
+
+import numpy as np
+import pytest
+
+import steel_metal as sm
+
+
+def _contact_free_pendulum(links: int = 3) -> sm.Model:
+    return sm.pendulum_chain(links, length=0.5, mass=1.0, stiffness=15.0, damping=1.5)
+
+
+def _ground_contact_pendulum() -> sm.Model:
+    half = 0.25
+    mass = 1.0
+    rod = mass * (2 * half) ** 2 / 12.0
+    inertia = (1e-3, rod, rod)
+    links = [
+        sm.Link(
+            joint="revolute",
+            parent=-1,
+            parent_anchor=sm.Pose((0.0, 0.0, 0.35)),
+            child_anchor=sm.Pose((-half, 0.0, 0.0)),
+            axis=(0.0, 1.0, 0.0),
+            mass=mass,
+            inertia=inertia,
+            stiffness=10.0,
+            damping=1.0,
+        ),
+        sm.Link(
+            joint="revolute",
+            parent=0,
+            parent_anchor=sm.Pose((half, 0.0, 0.0)),
+            child_anchor=sm.Pose((-half, 0.0, 0.0)),
+            axis=(0.0, 1.0, 0.0),
+            mass=mass,
+            inertia=inertia,
+            stiffness=10.0,
+            damping=1.0,
+            shape=sm.Sphere(0.12),
+            friction=0.8,
+        ),
+    ]
+    return sm.Model(ground=sm.Ground(friction=0.8)).add_articulation(links)
+
+
+def _assert_quat_allclose(a: np.ndarray, b: np.ndarray, *, atol: float = 2e-3) -> None:
+    dots = np.sum(a * b, axis=-1, keepdims=True)
+    aligned = np.where(dots < 0.0, -b, b)
+    np.testing.assert_allclose(a, aligned, rtol=0.0, atol=atol)
+
+
+def test_metal_compile_full_step_parity_vs_metal_and_cpu():
+    model = _contact_free_pendulum(3)
+    worlds = 32
+    torques = np.linspace(-0.6, 0.6, worlds * 3, dtype=np.float32).reshape(worlds, 3)
+
+    with (
+        sm.Sim(model, worlds=worlds, dt=1.0 / 240.0, substeps=2, backend="metal", compile=True) as compiled,
+        sm.Sim(model, worlds=worlds, dt=1.0 / 240.0, substeps=2, backend="metal", compile=False) as metal_ref,
+        sm.Sim(model, worlds=worlds, dt=1.0 / 240.0, substeps=2, backend="cpu", compile=False) as cpu_ref,
+    ):
+        assert compiled.backend == "metal"
+        assert metal_ref.backend == "metal"
+        assert cpu_ref.backend == "cpu"
+
+        report = compiled.compile_report
+        assert isinstance(report, sm.CompileReport)
+        assert report.strategy == "full_step"
+        assert report.backend == "metal"
+        assert report.injected is True
+        assert report.verification_passed is True
+        assert report.dofs_per_world == 3
+        assert report.world_count == worlds
+        assert report.compile_ms >= 0.0
+
+        for _ in range(15):
+            compiled.step(joint_torque=torques)
+            metal_ref.step(joint_torque=torques)
+            cpu_ref.step(joint_torque=torques)
+
+        assert compiled.last_step_used_compiled is True
+        assert metal_ref.last_step_used_compiled is False
+        assert cpu_ref.last_step_used_compiled is False
+
+        for ref in (metal_ref, cpu_ref):
+            np.testing.assert_allclose(compiled.joint_q.numpy(), ref.joint_q.numpy(), rtol=0.0, atol=2e-3)
+            np.testing.assert_allclose(compiled.joint_qd.numpy(), ref.joint_qd.numpy(), rtol=0.0, atol=5e-3)
+            np.testing.assert_allclose(
+                compiled.body_position.numpy(), ref.body_position.numpy(), rtol=0.0, atol=2e-3
+            )
+            _assert_quat_allclose(compiled.body_rotation.numpy(), ref.body_rotation.numpy(), atol=2e-3)
+
+
+def test_metal_compile_dynamics_with_ground_contact():
+    model = _ground_contact_pendulum()
+    worlds = 16
+
+    with (
+        sm.Sim(model, worlds=worlds, dt=1.0 / 240.0, iterations=10, backend="metal", compile=True) as compiled,
+        sm.Sim(model, worlds=worlds, dt=1.0 / 240.0, iterations=10, backend="metal", compile=False) as metal_ref,
+    ):
+        report = compiled.compile_report
+        assert isinstance(report, sm.CompileReport)
+        assert report.strategy == "dynamics"
+        assert report.backend == "metal"
+        assert report.injected is True
+        assert report.verification_passed is True
+
+        for _ in range(30):
+            compiled.step(1)
+            metal_ref.step(1)
+
+        assert compiled.last_step_used_compiled is True
+        assert metal_ref.last_step_used_compiled is False
+        np.testing.assert_allclose(compiled.joint_q.numpy(), metal_ref.joint_q.numpy(), rtol=0.0, atol=2e-3)
+        np.testing.assert_allclose(compiled.joint_qd.numpy(), metal_ref.joint_qd.numpy(), rtol=0.0, atol=5e-3)
+        np.testing.assert_allclose(
+            compiled.body_position.numpy(), metal_ref.body_position.numpy(), rtol=0.0, atol=2e-3
+        )
+        _assert_quat_allclose(compiled.body_rotation.numpy(), metal_ref.body_rotation.numpy(), atol=2e-3)
+
+
+def test_metal_compile_persistent_cache_hit(tmp_path):
+    model = _contact_free_pendulum(3)
+    cache_dir = tmp_path / "steel-kernel-cache"
+
+    with sm.Sim(
+        model, worlds=16, dt=1.0 / 240.0, backend="metal", compile=True, compile_cache_dir=cache_dir
+    ) as sim1:
+        r1 = sim1.compile_report
+        assert r1 is not None and r1.injected is True
+        assert r1.cache_tier in ("cold", "archive", "memory")
+
+    with sm.Sim(
+        model, worlds=16, dt=1.0 / 240.0, backend="metal", compile=True, compile_cache_dir=cache_dir
+    ) as sim2:
+        r2 = sim2.compile_report
+        assert r2 is not None and r2.injected is True
+        assert r2.cache_tier in ("memory", "archive")
+
+
+def test_live_invalidation_and_recompile():
+    model = _contact_free_pendulum(3)
+    worlds = 16
+
+    with (
+        sm.Sim(model, worlds=worlds, dt=1.0 / 240.0, iterations=10, backend="metal", compile=True) as compiled,
+        sm.Sim(model, worlds=worlds, dt=1.0 / 240.0, iterations=10, backend="metal", compile=False) as ref,
+    ):
+        compiled.step(4)
+        ref.step(4)
+        assert compiled.last_step_used_compiled is True
+        np.testing.assert_allclose(compiled.joint_q.numpy(), ref.joint_q.numpy(), rtol=0.0, atol=1e-3)
+
+        # Live mass property edit invalidates compiled kernels and falls back with exact parity.
+        compiled.set_body_mass_properties(1, mass=2.5)
+        ref.set_body_mass_properties(1, mass=2.5)
+        compiled.step(4)
+        ref.step(4)
+        assert compiled.last_step_used_compiled is False
+        np.testing.assert_allclose(compiled.joint_q.numpy(), ref.joint_q.numpy(), rtol=0.0, atol=1e-3)
+
+        # Recompiling re-specializes cleanly for the updated mass.
+        re_report = compiled.compile()
+        assert re_report.injected is True
+        compiled.step(4)
+        ref.step(4)
+        assert compiled.last_step_used_compiled is True
+        np.testing.assert_allclose(compiled.joint_q.numpy(), ref.joint_q.numpy(), rtol=0.0, atol=1e-3)
+
+        # Live iteration count change invalidates compiled kernels too.
+        compiled.set_iterations(6)
+        ref.set_iterations(6)
+        compiled.step(4)
+        ref.step(4)
+        assert compiled.last_step_used_compiled is False
+        np.testing.assert_allclose(compiled.joint_q.numpy(), ref.joint_q.numpy(), rtol=0.0, atol=1e-3)
+
+        re_report_2 = compiled.compile()
+        assert re_report_2.injected is True
+        compiled.step(4)
+        ref.step(4)
+        assert compiled.last_step_used_compiled is True
+        np.testing.assert_allclose(compiled.joint_q.numpy(), ref.joint_q.numpy(), rtol=0.0, atol=1e-3)
+
+
+def test_clear_compiled_reverts_cleanly():
+    model = _contact_free_pendulum(3)
+
+    with (
+        sm.Sim(model, worlds=16, dt=1.0 / 240.0, backend="metal", compile="full_step") as sim,
+        sm.Sim(model, worlds=16, dt=1.0 / 240.0, backend="metal", compile="disabled") as ref,
+    ):
+        assert ref.compile_report is None
+        sim.step(2)
+        ref.step(2)
+        assert sim.last_step_used_compiled is True
+        assert ref.last_step_used_compiled is False
+
+        sim.clear_compiled()
+        assert sim.compile_report is None
+        sim.step(2)
+        ref.step(2)
+        assert sim.last_step_used_compiled is False
+        np.testing.assert_allclose(sim.joint_q.numpy(), ref.joint_q.numpy(), rtol=0.0, atol=1e-3)
+
+        disabled_report = sim.compile(mode="disabled")
+        assert disabled_report.strategy == "fallback"
+        assert disabled_report.injected is False
+
+
+def test_cpu_backend_parity_views_operations_and_compile():
+    # 1) Ground-contact parity vs Metal + views, reset, gravity, mass edits, snapshot/restore.
+    contact_model = _ground_contact_pendulum()
+    worlds = 8
+
+    with (
+        sm.Sim(contact_model, worlds=worlds, dt=1.0 / 240.0, iterations=10, backend="cpu") as cpu_sim,
+        sm.Sim(contact_model, worlds=worlds, dt=1.0 / 240.0, iterations=10, backend="metal") as metal_sim,
+    ):
+        assert cpu_sim.backend == "cpu"
+        assert metal_sim.backend == "metal"
+
+        for _ in range(25):
+            cpu_sim.step(1)
+            metal_sim.step(1)
+
+        np.testing.assert_allclose(cpu_sim.joint_q.numpy(), metal_sim.joint_q.numpy(), rtol=0.0, atol=2e-3)
+        np.testing.assert_allclose(cpu_sim.joint_qd.numpy(), metal_sim.joint_qd.numpy(), rtol=0.0, atol=5e-3)
+        np.testing.assert_allclose(
+            cpu_sim.body_position.numpy(), metal_sim.body_position.numpy(), rtol=0.0, atol=2e-3
+        )
+        _assert_quat_allclose(cpu_sim.body_rotation.numpy(), metal_sim.body_rotation.numpy(), atol=2e-3)
+
+        # Optional zero-copy MLX view verification when mlx is installed.
+        try:
+            import mlx.core as mx
+        except ImportError:
+            mx = None
+        if mx is not None and hasattr(mx, "from_dlpack"):
+            q_mlx = cpu_sim.joint_q.mlx()
+            np.testing.assert_array_equal(np.asarray(q_mlx), cpu_sim.joint_q.numpy())
+
+        # Snapshot / restore replay.
+        snap = cpu_sim.snapshot()
+        q_at_snap = cpu_sim.joint_q.numpy().copy()
+        cpu_sim.step(5)
+        q_after = cpu_sim.joint_q.numpy().copy()
+        assert np.abs(q_after - q_at_snap).max() > 1e-4
+        cpu_sim.restore(snap)
+        np.testing.assert_array_equal(cpu_sim.joint_q.numpy(), q_at_snap)
+        cpu_sim.step(5)
+        np.testing.assert_allclose(cpu_sim.joint_q.numpy(), q_after, rtol=0.0, atol=1e-6)
+
+        # Masked reset restores only selected worlds.
+        mask = np.zeros(worlds, dtype=bool)
+        mask[[1, 4]] = True
+        before_q = cpu_sim.joint_q.numpy().copy()
+        cpu_sim.reset(mask)
+        np.testing.assert_array_equal(cpu_sim.joint_q.numpy()[mask], 0.0)
+        np.testing.assert_array_equal(cpu_sim.joint_q.numpy()[~mask], before_q[~mask])
+
+        # Per-world gravity override and mass property live edit.
+        cpu_sim.set_gravity((0.0, 0.0, 0.0), world=0)
+        metal_sim.reset()
+        cpu_sim.reset()
+        cpu_sim.set_gravity((0.0, 0.0, -3.5))
+        metal_sim.set_gravity((0.0, 0.0, -3.5))
+        cpu_sim.set_body_mass_properties(1, mass=2.0)
+        metal_sim.set_body_mass_properties(1, mass=2.0)
+        cpu_sim.step(10)
+        metal_sim.step(10)
+        np.testing.assert_allclose(cpu_sim.joint_q.numpy(), metal_sim.joint_q.numpy(), rtol=0.0, atol=2e-3)
+
+    # 2) CPU baked compilation (`compile=True` on `backend="cpu"`).
+    pendulum = _contact_free_pendulum(3)
+    with (
+        sm.Sim(pendulum, worlds=8, dt=1.0 / 240.0, substeps=2, backend="cpu", compile=True) as cpu_compiled,
+        sm.Sim(pendulum, worlds=8, dt=1.0 / 240.0, substeps=2, backend="cpu", compile=False) as cpu_uncompiled,
+    ):
+        report = cpu_compiled.compile_report
+        assert isinstance(report, sm.CompileReport)
+        assert report.backend == "cpu"
+        assert report.strategy == "cpu_baked"
+        assert report.cache_tier == "none"
+        assert report.injected is True
+        assert report.verification_passed is True
+
+        torques = np.linspace(-0.4, 0.4, 8 * 3, dtype=np.float32).reshape(8, 3)
+        for _ in range(15):
+            cpu_compiled.step(joint_torque=torques)
+            cpu_uncompiled.step(joint_torque=torques)
+
+        assert cpu_compiled.last_step_used_compiled is True
+        assert cpu_uncompiled.last_step_used_compiled is False
+        np.testing.assert_allclose(cpu_compiled.joint_q.numpy(), cpu_uncompiled.joint_q.numpy(), rtol=0.0, atol=1e-3)
+        np.testing.assert_allclose(cpu_compiled.joint_qd.numpy(), cpu_uncompiled.joint_qd.numpy(), rtol=0.0, atol=5e-3)
+
+        cpu_compiled.clear_compiled()
+        assert cpu_compiled.compile_report is None
+        cpu_compiled.step(joint_torque=torques)
+        assert cpu_compiled.last_step_used_compiled is False
+
+    # 3) backend="auto" resolves cleanly to a concrete backend.
+    with sm.Sim(pendulum, worlds=4, backend="auto") as auto_sim:
+        assert auto_sim.backend in ("metal", "cpu")
+        auto_sim.step(2)
+        assert np.all(np.isfinite(auto_sim.joint_q.numpy()))
+
+
+def test_invalid_backend_and_compile_mode():
+    model = _contact_free_pendulum(2)
+
+    for bad_backend in ("cuda", "vulkan", "", 123):
+        with pytest.raises(sm.InvalidArgumentError, match="backend"):
+            sm.Sim(model, worlds=1, backend=bad_backend)
+
+    for bad_compile in ("bogus", "jit", 123):
+        with pytest.raises(sm.InvalidArgumentError, match="compile"):
+            sm.Sim(model, worlds=1, compile=bad_compile)
+
+    with pytest.raises(sm.UnsupportedModelError):
+        sm.Sim(model, worlds=1, backend="cpu", solve_mode="colored")
+
+    with sm.Sim(model, worlds=2, backend="metal") as sim:
+        with pytest.raises(sm.InvalidArgumentError, match="mode"):
+            sim.compile(mode="bogus")
+        with pytest.raises(sm.InvalidArgumentError, match="verify_tolerance"):
+            sim.compile(verify_tolerance=-1.0)
+        with pytest.raises(sm.InvalidArgumentError, match="verify_steps"):
+            sim.compile(verify=True, verify_steps=0)

@@ -74,7 +74,7 @@ private struct SteelBakedDynamicsParamsGPU {
     var gy: Float
     var gz: Float
     var hasObservationTime: UInt32
-    var pad0: UInt32 = 0
+    var predictContacts: UInt32 = 0
     var pad1: UInt32 = 0
     var pad2: UInt32 = 0
 }
@@ -152,7 +152,8 @@ public final class SteelMetalCompiledDynamicsEncoder: SteelMetalDynamicsEncoder 
             gx: context.gravity.x,
             gy: context.gravity.y,
             gz: context.gravity.z,
-            hasObservationTime: context.observationTime != nil ? 1 : 0)
+            hasObservationTime: context.observationTime != nil ? 1 : 0,
+            predictContacts: context.options.speculativeContactGapMax != nil ? 1 : 0)
         encoder.setComputePipelineState(pipeline)
         encoder.setBytes(&params, length: MemoryLayout<SteelBakedDynamicsParamsGPU>.stride, index: 0)
         encoder.setBuffer(context.q, offset: 0, index: 1)

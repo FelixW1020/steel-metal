@@ -16,6 +16,7 @@ public struct SteelMetalDynamicsOptionsStamp: Equatable, Sendable {
     public let velocityLimitActivationFraction: Float
     public let sleepEnabled: Bool
     public let massMatrixInterval: Int
+    public let predictsContacts: Bool
 
     public init(options: SteelOptions) {
         angularDamping = options.angularDamping
@@ -25,6 +26,7 @@ public struct SteelMetalDynamicsOptionsStamp: Equatable, Sendable {
         velocityLimitActivationFraction = options.velocityLimitActivationFraction
         sleepEnabled = options.sleepEnabled
         massMatrixInterval = options.massMatrixInterval
+        predictsContacts = options.speculativeContactGapMax != nil
     }
 }
 
@@ -168,10 +170,10 @@ public protocol SteelMetalFullStepEncoder: AnyObject {
 /// Collection of optional Metal pipeline specialization hooks attached to `SteelResidentSolver`
 /// (and its underlying `SteelMetalSolver`).
 ///
-/// When `expectedModelRevision` or `expectedDynamicsOptions` is set, live model edits
-/// (`setBodyMassProperties`, `setBodyInertia`, `updateJointDOFs`, `updateLinkFrames`,
-/// `updateShapeMaterial`) or dynamics-option changes automatically invalidate the hooks and
-/// fall back to the general Metal pipeline until the caller re-specializes.
+/// When `expectedModelRevision`, `expectedDynamicsOptions`, or `expectedFullStepOptions` is set,
+/// live model edits (`setBodyMassProperties`, `setBodyInertia`, `updateJointDOFs`,
+/// `updateLinkFrames`, `updateShapeMaterial`) or option changes automatically invalidate the
+/// hooks and fall back to the general Metal pipeline until the caller re-specializes.
 public struct SteelMetalSpecializationHooks {
     public var dynamicsEncoder: (any SteelMetalDynamicsEncoder)?
     public var fullStepEncoder: (any SteelMetalFullStepEncoder)?
@@ -179,22 +181,40 @@ public struct SteelMetalSpecializationHooks {
     public var expectedModelRevision: Int?
     /// When non-nil, hooks are skipped if dynamics-affecting `SteelOptions` differ.
     public var expectedDynamicsOptions: SteelMetalDynamicsOptionsStamp?
+    /// When non-nil, `fullStepEncoder` is skipped if full-step-affecting `SteelOptions` differ.
+    public var expectedFullStepOptions: SteelMetalFullStepOptionsStamp?
 
     public init(
         dynamicsEncoder: (any SteelMetalDynamicsEncoder)? = nil,
         fullStepEncoder: (any SteelMetalFullStepEncoder)? = nil,
         expectedModelRevision: Int? = nil,
-        expectedDynamicsOptions: SteelMetalDynamicsOptionsStamp? = nil
+        expectedDynamicsOptions: SteelMetalDynamicsOptionsStamp? = nil,
+        expectedFullStepOptions: SteelMetalFullStepOptionsStamp? = nil
     ) {
         self.dynamicsEncoder = dynamicsEncoder
         self.fullStepEncoder = fullStepEncoder
         self.expectedModelRevision = expectedModelRevision
         self.expectedDynamicsOptions = expectedDynamicsOptions
+        self.expectedFullStepOptions = expectedFullStepOptions
     }
 
     func matches(modelRevision: Int, options: SteelOptions) -> Bool {
         if let expectedRev = expectedModelRevision, expectedRev != modelRevision {
             return false
+        }
+        if let expectedOpt = expectedDynamicsOptions,
+           expectedOpt != SteelMetalDynamicsOptionsStamp(options: options) {
+            return false
+        }
+        return true
+    }
+
+    func matchesFullStep(modelRevision: Int, options: SteelOptions) -> Bool {
+        if let expectedRev = expectedModelRevision, expectedRev != modelRevision {
+            return false
+        }
+        if let expectedFull = expectedFullStepOptions {
+            return expectedFull == SteelMetalFullStepOptionsStamp(options: options)
         }
         if let expectedOpt = expectedDynamicsOptions,
            expectedOpt != SteelMetalDynamicsOptionsStamp(options: options) {
@@ -209,7 +229,7 @@ public struct SteelMetalSpecializationHooks {
     }
 
     func activeFullStepEncoder(modelRevision: Int, options: SteelOptions) -> (any SteelMetalFullStepEncoder)? {
-        guard matches(modelRevision: modelRevision, options: options) else { return nil }
+        guard matchesFullStep(modelRevision: modelRevision, options: options) else { return nil }
         return fullStepEncoder
     }
 }

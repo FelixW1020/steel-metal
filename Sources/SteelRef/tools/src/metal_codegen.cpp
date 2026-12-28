@@ -352,7 +352,9 @@ void emit_metal_ssa_body(
     const std::vector<std::string>& out_exprs = {},
     uint32_t guarded_out_slot = UINT32_MAX,
     const char* guarded_out_cond = nullptr,
-    const std::string& var_prefix = ""
+    const std::string& var_prefix = "",
+    uint32_t guarded_out_slot2 = UINT32_MAX,
+    const char* guarded_out_cond2 = nullptr
 ) {
     const auto& nodes = tape.nodes();
     const auto& calls = tape.calls();
@@ -411,12 +413,17 @@ void emit_metal_ssa_body(
             }
         }
     }
+    auto slot_guard_cond = [&](uint32_t slot) -> const char* {
+        if (slot == guarded_out_slot && guarded_out_cond != nullptr) return guarded_out_cond;
+        if (slot == guarded_out_slot2 && guarded_out_cond2 != nullptr) return guarded_out_cond2;
+        return nullptr;
+    };
     auto emit_eager = [&](uint32_t nid) {
         if (!eager_outs) return;
         for (size_t oi : eager_by_node[nid]) {
             const auto& out = outputs[oi];
-            if (out.slot == guarded_out_slot && guarded_out_cond != nullptr) {
-                os << indent << "if (" << guarded_out_cond << ") "
+            if (const char* cond = slot_guard_cond(out.slot)) {
+                os << indent << "if (" << cond << ") "
                    << out_exprs[out.slot] << "[" << out.index << "] = " << ref_scalar(nid) << ";\n";
             } else {
                 os << indent << out_exprs[out.slot] << "[" << out.index << "] = "
@@ -673,8 +680,8 @@ void emit_metal_ssa_body(
             const auto& out = outputs[oi];
             if (out.slot < out_exprs.size() && !out_exprs[out.slot].empty() &&
                 out.node_id < nodes.size() && nodes[out.node_id].op == TraceOp::Const) {
-                if (out.slot == guarded_out_slot && guarded_out_cond != nullptr) {
-                    os << indent << "if (" << guarded_out_cond << ") "
+                if (const char* cond = slot_guard_cond(out.slot)) {
+                    os << indent << "if (" << cond << ") "
                        << out_exprs[out.slot] << "[" << out.index << "] = " << ref_scalar(out.node_id) << ";\n";
                 } else {
                     os << indent << out_exprs[out.slot] << "[" << out.index << "] = "
@@ -785,6 +792,7 @@ TraceTape trace_world_metal_dynamics(
     const uint32_t out_vhat = tape.add_output_slot("v_hat", static_cast<uint32_t>(nd));
     const uint32_t out_L = tape.add_output_slot("L_ltl", static_cast<uint32_t>(span.l_stride));
     const uint32_t out_speed = tape.add_output_slot("body_speed", static_cast<uint32_t>(nb));
+    const uint32_t out_motion = tape.add_output_slot("body_motion", static_cast<uint32_t>(6 * nb));
 
     std::vector<TraceScalar> q(static_cast<size_t>(nq));
     for (int32_t i = 0; i < nq; ++i) {
@@ -825,6 +833,8 @@ TraceTape trace_world_metal_dynamics(
     std::vector<TraceScalar> v_hat(static_cast<size_t>(nd));
     std::vector<TraceScalar> L_all(static_cast<size_t>(span.l_stride), ops::zero<TraceScalar>());
     std::vector<TraceScalar> body_speed(static_cast<size_t>(nb), ops::zero<TraceScalar>());
+    std::vector<Vec3<TraceScalar>> body_v_com(static_cast<size_t>(nb), Vec3<TraceScalar>::zero());
+    std::vector<Vec3<TraceScalar>> body_va(static_cast<size_t>(nb), Vec3<TraceScalar>::zero());
 
     const TraceScalar zero = ops::zero<TraceScalar>();
     const TraceScalar rel_load = ops::constant<TraceScalar>(static_cast<double>(opt.mass_matrix_relative_load));
@@ -859,6 +869,8 @@ TraceTape trace_world_metal_dynamics(
             const Vec3<TraceScalar> v_com = vl + cross(va, com_local);
             body_speed[static_cast<size_t>(lb)] =
                 length(v_com) + length(va) * body_radius[static_cast<size_t>(lb)];
+            body_v_com[static_cast<size_t>(lb)] = v_com;
+            body_va[static_cast<size_t>(lb)] = va;
         }
 
         compute_tau_art<TraceScalar>(
@@ -904,6 +916,14 @@ TraceTape trace_world_metal_dynamics(
         tape.record_output(out_body_com, static_cast<uint32_t>(4 * b + 3), zero.id);
 
         tape.record_output(out_speed, static_cast<uint32_t>(b), body_speed[static_cast<size_t>(b)].id);
+        const auto& vc = body_v_com[static_cast<size_t>(b)];
+        const auto& wa = body_va[static_cast<size_t>(b)];
+        tape.record_output(out_motion, static_cast<uint32_t>(6 * b + 0), vc.x.id);
+        tape.record_output(out_motion, static_cast<uint32_t>(6 * b + 1), vc.y.id);
+        tape.record_output(out_motion, static_cast<uint32_t>(6 * b + 2), vc.z.id);
+        tape.record_output(out_motion, static_cast<uint32_t>(6 * b + 3), wa.x.id);
+        tape.record_output(out_motion, static_cast<uint32_t>(6 * b + 4), wa.y.id);
+        tape.record_output(out_motion, static_cast<uint32_t>(6 * b + 5), wa.z.id);
     }
     for (int32_t la = 0; la < na; ++la) {
         const auto& o = art_origin[static_cast<size_t>(la)];
@@ -1062,9 +1082,10 @@ std::string emit_metal_dynamics_kernel(
 ) {
     const auto& in_slots = tape.input_slots();
     const auto& out_slots = tape.output_slots();
-    if (!metal_tape_inputs_fit(tape, 8u) || out_slots.size() != 8u) {
+    if (!metal_tape_inputs_fit(tape, 8u) || (out_slots.size() != 8u && out_slots.size() != 9u)) {
         return "";
     }
+    const bool has_motion_out = (out_slots.size() == 9u);
     const uint64_t nq = in_slots[0].size;
     const uint64_t nd = in_slots[1].size;
     const uint64_t nb = in_slots[7].size;
@@ -1088,7 +1109,7 @@ std::string emit_metal_dynamics_kernel(
        << "    float gy;\n"
        << "    float gz;\n"
        << "    uint hasObservationTime;\n"
-       << "    uint _pad0;\n"
+       << "    uint predictContacts;\n"
        << "    uint _pad1;\n"
        << "    uint _pad2;\n"
        << "};\n\n";
@@ -1138,19 +1159,31 @@ std::string emit_metal_dynamics_kernel(
        << "    device float* oQdWork = qdWorkOut + wu * " << nd << "ul;\n"
        << "    device float* oVHat = vHatOut + wu * " << nd << "ul;\n"
        << "    device float* oL = LOut + wu * " << l_stride << "ul;\n"
-       << "    device float* oSpeed = bodySpeedOut + wu * " << nb << "ul;\n"
-       << "    (void)oBodyQ; (void)oBodyCom; (void)oArtOrigin; (void)oJointS;\n"
+       << "    device float* oSpeed = bodySpeedOut + wu * " << nb << "ul;\n";
+    if (has_motion_out) {
+        os << "    device float* oMotion = bodySpeedOut + ulong(P.worldCount) * " << nb
+           << "ul + wu * " << (6ull * nb) << "ul;\n"
+           << "    (void)oMotion;\n";
+    }
+    os << "    (void)oBodyQ; (void)oBodyCom; (void)oArtOrigin; (void)oJointS;\n"
        << "    (void)oQdWork; (void)oVHat; (void)oL; (void)oSpeed;\n\n";
 
     const std::vector<std::string> in_exprs = {
         "q", "qd", "tp", "tv", "atau", "grav", "dtArr", "rad"
     };
-    const std::vector<std::string> out_exprs = {
+    std::vector<std::string> out_exprs = {
         "oBodyQ", "oBodyCom", "oArtOrigin", "oJointS", "oQdWork", "oVHat", "oL", "oSpeed"
     };
+    if (has_motion_out) {
+        out_exprs.push_back("oMotion");
+    }
     // Emit live-range-scheduled SSA with eager output stores so early FK/ID outputs release
     // GPU registers before CRBA and reverse Cholesky execute.
-    emit_metal_ssa_body(os, tape, in_exprs, "    ", out_exprs, 6u, "P.refreshMass != 0u");
+    emit_metal_ssa_body(
+        os, tape, in_exprs, "    ", out_exprs,
+        6u, "P.refreshMass != 0u", "",
+        has_motion_out ? 8u : UINT32_MAX,
+        has_motion_out ? "P.predictContacts != 0u" : nullptr);
     os << "}\n";
     return os.str();
 }

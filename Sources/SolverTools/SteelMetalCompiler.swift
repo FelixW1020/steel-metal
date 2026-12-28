@@ -100,7 +100,81 @@ private struct BakedStepParamsGPU {
     var iterations: UInt32
 }
 
-private func maxAbsDiff(_ a: [Float], _ b: [Float]) -> Float {
+/// Compiled `SteelMetalFullStepEncoder` wrapping a `<prefix>_solver_full_step` Metal kernel
+/// emitted by `SteelTraceTape.emitMetalWorldStep`. Supports contact-free constrained worlds
+/// (joint limits, drives, velocity limits, rolled PGS) directly inside `SteelResidentSolver.run(...)`.
+public final class SteelMetalCompiledSolverFullStepEncoder: SteelMetalFullStepEncoder {
+    public let label: String
+    public let metalSource: String
+    public let rolledPGS: Bool
+    public let coordsPerWorld: Int
+    public let dofsPerWorld: Int
+    public let bakedRevision: Int
+    public let bakedOptionsStamp: SteelMetalFullStepOptionsStamp
+    private let pipeline: MTLComputePipelineState
+
+    public init(
+        label: String,
+        pipeline: MTLComputePipelineState,
+        coordsPerWorld: Int,
+        dofsPerWorld: Int,
+        bakedRevision: Int,
+        bakedOptionsStamp: SteelMetalFullStepOptionsStamp,
+        metalSource: String,
+        rolledPGS: Bool
+    ) {
+        self.label = label
+        self.pipeline = pipeline
+        self.coordsPerWorld = coordsPerWorld
+        self.dofsPerWorld = dofsPerWorld
+        self.bakedRevision = bakedRevision
+        self.bakedOptionsStamp = bakedOptionsStamp
+        self.metalSource = metalSource
+        self.rolledPGS = rolledPGS
+    }
+
+    public func encodeFullStep(
+        into command: MTLCommandBuffer,
+        context: SteelMetalFullStepContext
+    ) throws -> Bool {
+        guard context.steps > 0,
+              !context.hasWorldGravity,
+              !context.hasExternalProducer,
+              context.state.worldCount > 0,
+              context.state.coordinatesPerWorld == coordsPerWorld,
+              context.state.dofsPerWorld == dofsPerWorld,
+              context.modelRevision == bakedRevision,
+              SteelMetalFullStepOptionsStamp(options: context.options) == bakedOptionsStamp
+        else {
+            return false
+        }
+        guard let encoder = command.makeComputeCommandEncoder() else {
+            throw SteelMetalRunError.commandEncoderUnavailable
+        }
+        var params = BakedStepParamsGPU(
+            worldCount: UInt32(context.state.worldCount),
+            substeps: UInt32(context.steps),
+            ctrlPerWorld: 1,
+            dt: context.dt,
+            gx: context.gravity.x,
+            gy: context.gravity.y,
+            gz: context.gravity.z,
+            iterations: UInt32(context.options.iterations))
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBytes(&params, length: MemoryLayout<BakedStepParamsGPU>.stride, index: 0)
+        encoder.setBuffer(context.state.coordinates, offset: 0, index: 1)
+        encoder.setBuffer(context.state.velocities, offset: 0, index: 2)
+        encoder.setBuffer(context.state.controls, offset: 0, index: 3)
+        let tg = max(1, min(pipeline.maxTotalThreadsPerThreadgroup, min(256, context.state.worldCount)))
+        encoder.dispatchThreads(
+            MTLSize(width: context.state.worldCount, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1))
+        encoder.endEncoding()
+        return true
+    }
+}
+
+func steelMaxAbsDiff(_ a: [Float], _ b: [Float]) -> Float {
     guard a.count == b.count else { return .infinity }
     var m: Float = 0
     for i in 0..<a.count {
@@ -109,6 +183,10 @@ private func maxAbsDiff(_ a: [Float], _ b: [Float]) -> Float {
         if d > m { m = d }
     }
     return m
+}
+
+private func maxAbsDiff(_ a: [Float], _ b: [Float]) -> Float {
+    steelMaxAbsDiff(a, b)
 }
 
 private func readBufferFloats(_ buffer: MTLBuffer, count: Int) -> [Float]? {
@@ -156,7 +234,7 @@ private func maxFactorDiff(
 /// Validate that every world shares identical topology, kinematics, inertial/DOF parameters,
 /// and per-articulation gravity with world 0 so a single world-0 compiled kernel is exact
 /// across the entire batch.
-private func validateUniformWorldParameters(model: SteelModel) -> String? {
+func steelValidateUniformWorldParameters(model: SteelModel) -> String? {
     let worlds = model.worldCount
     guard worlds > 0 else { return "model has zero worlds" }
     guard model.isUniformWorldLayout else {
@@ -303,7 +381,7 @@ private func validateUniformWorldParameters(model: SteelModel) -> String? {
 
 /// Build a single-world `SteelModel` slice from World 0 of a uniform multi-world model
 /// so tracing and `W = 1` differential verification stay sub-millisecond at any batch size.
-private func extractWorldZeroModel(from model: SteelModel) -> SteelModel? {
+func steelExtractWorldZeroModel(from model: SteelModel) -> SteelModel? {
     guard model.worldCount > 0 else { return nil }
     if model.worldCount == 1 { return model }
     guard model.isUniformWorldLayout else { return nil }
@@ -553,13 +631,16 @@ extension SteelMetalSolver {
         if !articulationActive.allSatisfy({ $0 }) || !bodyActive.allSatisfy({ $0 }) {
             return "inactive bodies or articulations use the general solver"
         }
-        if let uniformityReason = validateUniformWorldParameters(model: model) {
+        if let uniformityReason = steelValidateUniformWorldParameters(model: model) {
             return uniformityReason
         }
         return nil
     }
 
-    private func fullStepIneligibilityReason(hasContacts: Bool) -> String? {
+    private func fullStepIneligibilityReason(hasContacts: Bool, hasExternalProducer: Bool) -> String? {
+        if hasExternalProducer {
+            return "full-step compilation does not support external contact producers"
+        }
         if hasContacts {
             return "full-step compilation requires a contact-free model"
         }
@@ -636,9 +717,6 @@ extension SteelMetalSolver {
         if options.massMatrixInterval > 1 {
             return "dynamics-stage compilation requires massMatrixInterval == 1"
         }
-        if options.speculativeContactGapMax != nil {
-            return "dynamics-stage compilation does not support predictive speculative contact caps"
-        }
         if observables.contains(.bodyParentForce) {
             return "dynamics-stage compilation does not support .bodyParentForce observables"
         }
@@ -650,32 +728,6 @@ extension SteelMetalSolver {
         return nil
     }
 
-    private func fallbackReport(
-        cacheHash: UInt64 = 0,
-        fromMemoryCache: Bool = false,
-        fromBinaryArchive: Bool = false,
-        traceSeconds: Double = 0,
-        compileSeconds: Double = 0,
-        stats: SteelTraceTapeStats? = nil,
-        verificationPassed: Bool? = nil,
-        verificationMaxError: Float? = nil,
-        rationale: String
-    ) -> SteelCompilationReport {
-        clearCompiledHooks()
-        return SteelCompilationReport(
-            strategy: .fallbackGeneral,
-            injected: false,
-            cacheHash: cacheHash,
-            fromMemoryCache: fromMemoryCache,
-            fromBinaryArchive: fromBinaryArchive,
-            traceSeconds: traceSeconds,
-            compileSeconds: compileSeconds,
-            stats: stats,
-            verificationPassed: verificationPassed,
-            verificationMaxError: verificationMaxError,
-            rationale: rationale)
-    }
-
     /// Symbolically trace, compile (with persistent `MTLBinaryArchive` caching), differentially
     /// verify against `SteelRef` at `W = 1`, and automatically wire the resulting Metal kernel
     /// into this `SteelMetalSolver`.
@@ -684,36 +736,81 @@ extension SteelMetalSolver {
     /// and transparently fall back to the general solver until `compile()` is called again.
     @discardableResult
     public func compile(options opts: SteelCompilationOptions = SteelCompilationOptions()) throws -> SteelCompilationReport {
+        try compileInternal(options: opts, hasExternalProducer: false, installOnResident: nil)
+    }
+
+    func compileInternal(
+        options opts: SteelCompilationOptions,
+        hasExternalProducer: Bool,
+        installOnResident: ((SteelMetalSpecializationHooks?) throws -> Void)?
+    ) throws -> SteelCompilationReport {
+        func clearAllHooks() throws {
+            if let installOnResident {
+                try installOnResident(nil)
+            }
+            clearCompiledHooks()
+        }
+
+        func makeFallbackReport(
+            cacheHash: UInt64 = 0,
+            fromMemoryCache: Bool = false,
+            fromBinaryArchive: Bool = false,
+            traceSeconds: Double = 0,
+            compileSeconds: Double = 0,
+            stats: SteelTraceTapeStats? = nil,
+            verificationPassed: Bool? = nil,
+            verificationMaxError: Float? = nil,
+            rationale: String
+        ) throws -> SteelCompilationReport {
+            try clearAllHooks()
+            return SteelCompilationReport(
+                strategy: .fallbackGeneral,
+                injected: false,
+                cacheHash: cacheHash,
+                fromMemoryCache: fromMemoryCache,
+                fromBinaryArchive: fromBinaryArchive,
+                traceSeconds: traceSeconds,
+                compileSeconds: compileSeconds,
+                stats: stats,
+                verificationPassed: verificationPassed,
+                verificationMaxError: verificationMaxError,
+                rationale: rationale)
+        }
+
         if opts.mode == .disabled {
-            return fallbackReport(rationale: "compilation disabled by options")
+            return try makeFallbackReport(rationale: "compilation disabled by options")
         }
 
         if opts.bakeConfig.dynamicMask != .none {
             let msg = "BakeConfig.dynamicMask is not yet supported for drop-in Metal compilation; use SteelTraceTape directly for CPU/custom Metal codegen"
             if opts.mode == .automatic {
-                return fallbackReport(rationale: msg)
+                return try makeFallbackReport(rationale: msg)
             }
             throw SteelCompilationError.unsupportedModel(msg)
         }
 
         if let reason = commonCompilationIneligibilityReason() {
             if opts.mode == .automatic {
-                return fallbackReport(rationale: reason)
+                return try makeFallbackReport(rationale: reason)
             }
             throw SteelCompilationError.unsupportedModel(reason)
         }
 
-        guard let singleModel = extractWorldZeroModel(from: model) else {
+        guard let singleModel = steelExtractWorldZeroModel(from: model) else {
             let reason = "unable to extract uniform world-0 prototype"
             if opts.mode == .automatic {
-                return fallbackReport(rationale: reason)
+                return try makeFallbackReport(rationale: reason)
             }
             throw SteelCompilationError.unsupportedModel(reason)
         }
 
         let cpuRef = SteelCPUSolver(model: singleModel, options: self.options)
         cpuRef.gravity = self.gravity
-        let hasContacts = model.groundEnabled || !model.staticShapes.isEmpty || builtInPairCount > 0 || contactStorage != .compatible
+        let hasContacts = hasExternalProducer
+            || model.groundEnabled
+            || !model.staticShapes.isEmpty
+            || builtInPairCount > 0
+            || contactStorage != .compatible
         let cacheHash = cpuRef.worldCompilationHash(world: 0, config: opts.bakeConfig)
 
         let chosenStrategy: SteelCompilationStrategy
@@ -726,28 +823,32 @@ extension SteelMetalSolver {
                 config: opts.bakeConfig)
             switch decision.strategy {
             case .fullStep1TPerWorld:
-                if let reason = fullStepIneligibilityReason(hasContacts: hasContacts) {
-                    return fallbackReport(cacheHash: cacheHash, rationale: "\(reason); falling back to general solver")
+                if let reason = fullStepIneligibilityReason(
+                    hasContacts: hasContacts, hasExternalProducer: hasExternalProducer)
+                {
+                    return try makeFallbackReport(cacheHash: cacheHash, rationale: "\(reason); falling back to general solver")
                 }
                 chosenStrategy = .fullStep1TPerWorld
                 rationale = "automatic profitability model selected \(decision.strategy)"
             case .dynamicsStage1TPerWorld:
                 if let reason = dynamicsStageIneligibilityReason() {
-                    return fallbackReport(cacheHash: cacheHash, rationale: "\(reason); falling back to general solver")
+                    return try makeFallbackReport(cacheHash: cacheHash, rationale: "\(reason); falling back to general solver")
                 }
                 chosenStrategy = .dynamicsStage1TPerWorld
                 rationale = "automatic profitability model selected \(decision.strategy)"
             case .stagedDynamics:
-                return fallbackReport(
+                return try makeFallbackReport(
                     cacheHash: cacheHash,
                     rationale: "high-DOF model exceeds single-kernel register threshold; falling back to general cooperative Metal solver")
             case .fallbackGeneral:
-                return fallbackReport(
+                return try makeFallbackReport(
                     cacheHash: cacheHash,
                     rationale: "automatic profitability model selected \(decision.strategy)")
             }
         case .fullStep:
-            if let reason = fullStepIneligibilityReason(hasContacts: hasContacts) {
+            if let reason = fullStepIneligibilityReason(
+                hasContacts: hasContacts, hasExternalProducer: hasExternalProducer)
+            {
                 throw SteelCompilationError.unsupportedModel(reason)
             }
             chosenStrategy = .fullStep1TPerWorld
@@ -759,7 +860,7 @@ extension SteelMetalSolver {
             chosenStrategy = .dynamicsStage1TPerWorld
             rationale = "dynamicsStage compilation forced by options"
         case .disabled:
-            return fallbackReport(cacheHash: cacheHash, rationale: "disabled")
+            return try makeFallbackReport(cacheHash: cacheHash, rationale: "disabled")
         }
 
         let cache = opts.binaryCache ?? SteelMetalBinaryCache.shared
@@ -773,7 +874,7 @@ extension SteelMetalSolver {
                   tape.outputCount > 0
             else {
                 if opts.mode == .automatic {
-                    return fallbackReport(
+                    return try makeFallbackReport(
                         cacheHash: cacheHash,
                         rationale: "traceWorldFullStep declined model; falling back to general solver")
                 }
@@ -809,7 +910,7 @@ extension SteelMetalSolver {
                 verPassed = err.isFinite && err <= opts.verifyTolerance
                 if verPassed == false {
                     if opts.allowFallbackOnVerificationFailure {
-                        return fallbackReport(
+                        return try makeFallbackReport(
                             cacheHash: cacheHash,
                             fromMemoryCache: cached.fromMemoryCache,
                             fromBinaryArchive: cached.fromBinaryArchive,
@@ -826,32 +927,50 @@ extension SteelMetalSolver {
 
             let pso = cached.pipeline
             let bakedOptionsStamp = SteelMetalFullStepOptionsStamp(options: self.options)
-            self.specializationHooks = nil
-            self.compiledFullStepHook = { ctx in
-                guard ctx.modelRevision == bakedRevision,
-                      ctx.optionsStamp == bakedOptionsStamp
-                else {
-                    return false
+            if let installOnResident {
+                let fullStepEncoder = SteelMetalCompiledSolverFullStepEncoder(
+                    label: fnName,
+                    pipeline: pso,
+                    coordsPerWorld: nq,
+                    dofsPerWorld: nd,
+                    bakedRevision: bakedRevision,
+                    bakedOptionsStamp: bakedOptionsStamp,
+                    metalSource: cached.source,
+                    rolledPGS: stats.loopCount > 0)
+                let hooks = SteelMetalSpecializationHooks(
+                    fullStepEncoder: fullStepEncoder,
+                    expectedModelRevision: bakedRevision,
+                    expectedFullStepOptions: bakedOptionsStamp)
+                try installOnResident(hooks)
+                self.compiledFullStepHook = nil
+            } else {
+                self.specializationHooks = nil
+                self.compiledFullStepHook = { ctx in
+                    guard ctx.modelRevision == bakedRevision,
+                          ctx.optionsStamp == bakedOptionsStamp
+                    else {
+                        return false
+                    }
+                    var params = BakedStepParamsGPU(
+                        worldCount: UInt32(ctx.worldCount),
+                        substeps: UInt32(ctx.steps),
+                        ctrlPerWorld: 1,
+                        dt: ctx.dt,
+                        gx: ctx.gravity.x,
+                        gy: ctx.gravity.y,
+                        gz: ctx.gravity.z,
+                        iterations: UInt32(ctx.iterations))
+                    ctx.encoder.setComputePipelineState(pso)
+                    ctx.encoder.setBytes(&params, length: MemoryLayout<BakedStepParamsGPU>.stride, index: 0)
+                    ctx.encoder.setBuffer(ctx.bQ, offset: 0, index: 1)
+                    ctx.encoder.setBuffer(ctx.bQd, offset: 0, index: 2)
+                    ctx.encoder.setBuffer(ctx.bControls, offset: 0, index: 3)
+                    let tg = max(1, min(pso.maxTotalThreadsPerThreadgroup, min(256, ctx.worldCount)))
+                    ctx.encoder.dispatchThreads(
+                        MTLSize(width: ctx.worldCount, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1))
+                    return true
                 }
-                var params = BakedStepParamsGPU(
-                    worldCount: UInt32(ctx.worldCount),
-                    substeps: UInt32(ctx.steps),
-                    ctrlPerWorld: 1,
-                    dt: ctx.dt,
-                    gx: ctx.gravity.x,
-                    gy: ctx.gravity.y,
-                    gz: ctx.gravity.z,
-                    iterations: UInt32(ctx.iterations))
-                ctx.encoder.setComputePipelineState(pso)
-                ctx.encoder.setBytes(&params, length: MemoryLayout<BakedStepParamsGPU>.stride, index: 0)
-                ctx.encoder.setBuffer(ctx.bQ, offset: 0, index: 1)
-                ctx.encoder.setBuffer(ctx.bQd, offset: 0, index: 2)
-                ctx.encoder.setBuffer(ctx.bControls, offset: 0, index: 3)
-                let tg = max(1, min(pso.maxTotalThreadsPerThreadgroup, min(256, ctx.worldCount)))
-                ctx.encoder.dispatchThreads(
-                    MTLSize(width: ctx.worldCount, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1))
-                return true
             }
 
             return SteelCompilationReport(
@@ -875,7 +994,7 @@ extension SteelMetalSolver {
               dynTape.outputCount > 0
         else {
             if opts.mode == .automatic {
-                return fallbackReport(
+                return try makeFallbackReport(
                     cacheHash: cacheHash,
                     rationale: "traceWorldMetalDynamics declined model; falling back to general solver")
             }
@@ -917,7 +1036,7 @@ extension SteelMetalSolver {
             verPassed = err.isFinite && err <= opts.verifyTolerance
             if verPassed == false {
                 if opts.allowFallbackOnVerificationFailure {
-                    return fallbackReport(
+                    return try makeFallbackReport(
                         cacheHash: cacheHash,
                         fromMemoryCache: cached.fromMemoryCache,
                         fromBinaryArchive: cached.fromBinaryArchive,
@@ -932,11 +1051,18 @@ extension SteelMetalSolver {
             }
         }
 
-        self.compiledFullStepHook = nil
-        self.specializationHooks = SteelMetalSpecializationHooks(
+        let hooks = SteelMetalSpecializationHooks(
             dynamicsEncoder: encoder,
             expectedModelRevision: bakedRevision,
             expectedDynamicsOptions: SteelMetalDynamicsOptionsStamp(options: self.options))
+        if let installOnResident {
+            try installOnResident(hooks)
+            self.compiledFullStepHook = nil
+        } else {
+            self.compiledFullStepHook = nil
+            self.specializationHooks = hooks
+            self.invalidateMassMatrix()
+        }
 
         return SteelCompilationReport(
             strategy: .dynamicsStage1TPerWorld,
@@ -1072,7 +1198,7 @@ extension SteelMetalSolver {
             let bodyQCount = singleModel.bodyCount * 8
             let bodyComCount = singleModel.bodyCount * 4
             let jointSCount = singleModel.dofCount * 6
-            let bodySpeedCount = singleModel.bodyCount
+            let bodySpeedCount = singleModel.bodyCount * (solverOptions.speculativeContactGapMax == nil ? 1 : 7)
 
             guard let refBodyQ = readBufferFloats(refMetal.bBodyQ, count: bodyQCount),
                   let testBodyQ = readBufferFloats(testMetal.bBodyQ, count: bodyQCount),
@@ -1105,35 +1231,70 @@ extension SteelMetalSolver {
     }
 
     private func makePerturbedState(model: SteelModel) -> SteelState {
-        var st = SteelState(model: model)
-        for j in 0..<model.jointCount {
-            let jt = SteelJointType(rawValue: model.jointType[j]) ?? .revolute
-            let qs = Int(model.jointQStart[j])
-            let ds = Int(model.jointQdStart[j])
-            let de = Int(model.jointQdStart[j + 1])
-            switch jt {
-            case .revolute, .prismatic, .d6:
-                for k in 0..<(de - ds) {
-                    let even = (j + k) % 2 == 0
-                    st.q[qs + k] += Float(even ? 0.08 : -0.06)
-                    st.qd[ds + k] += Float(even ? 0.25 : -0.20)
-                    st.targetPos[ds + k] += Float(even ? 0.18 : -0.14)
-                    st.targetVel[ds + k] += Float(even ? 0.30 : -0.22)
-                    st.appliedTau[ds + k] = Float(even ? 0.15 : -0.10)
-                }
-            case .free:
-                st.q[qs + 2] += 0.05
-                st.qd[ds + 0] += 0.15
-                st.qd[ds + 4] += 0.20
-            case .ball:
-                st.qd[ds + 0] += 0.12
-                st.qd[ds + 1] -= 0.10
-                st.targetVel[ds + 0] += 0.15
-                st.targetVel[ds + 1] -= 0.12
-            case .fixed, .cable:
-                break
+        steelMakePerturbedState(model: model)
+    }
+}
+
+func steelMakePerturbedState(model: SteelModel) -> SteelState {
+    var st = SteelState(model: model)
+    for j in 0..<model.jointCount {
+        let jt = SteelJointType(rawValue: model.jointType[j]) ?? .revolute
+        let qs = Int(model.jointQStart[j])
+        let ds = Int(model.jointQdStart[j])
+        let de = Int(model.jointQdStart[j + 1])
+        switch jt {
+        case .revolute, .prismatic, .d6:
+            for k in 0..<(de - ds) {
+                let even = (j + k) % 2 == 0
+                st.q[qs + k] += Float(even ? 0.08 : -0.06)
+                st.qd[ds + k] += Float(even ? 0.25 : -0.20)
+                st.targetPos[ds + k] += Float(even ? 0.18 : -0.14)
+                st.targetVel[ds + k] += Float(even ? 0.30 : -0.22)
+                st.appliedTau[ds + k] = Float(even ? 0.15 : -0.10)
             }
+        case .free:
+            st.q[qs + 2] += 0.05
+            st.qd[ds + 0] += 0.15
+            st.qd[ds + 4] += 0.20
+        case .ball:
+            st.qd[ds + 0] += 0.12
+            st.qd[ds + 1] -= 0.10
+            st.targetVel[ds + 0] += 0.15
+            st.targetVel[ds + 1] -= 0.12
+        case .fixed, .cable:
+            break
         }
-        return st
+    }
+    return st
+}
+
+public extension SteelResidentSolver {
+    /// Symbolically trace, compile (with persistent `MTLBinaryArchive` caching), differentially
+    /// verify at `W = 1`, and automatically wire the resulting specialized Metal kernel into this
+    /// `SteelResidentSolver`.
+    ///
+    /// When an external contact producer is attached, full-step compilation is bypassed in favor of
+    /// drop-in dynamics-stage compilation (in `.automatic` mode) or rejected cleanly (in `.fullStep`
+    /// mode). Live model edits and runtime option mutations automatically invalidate installed hooks
+    /// and fall back to the general Metal solver until `compile()` is called again. Throwing errors
+    /// leave any previously installed hooks intact.
+    @discardableResult
+    func compile(
+        options: SteelCompilationOptions = SteelCompilationOptions()
+    ) throws -> SteelCompilationReport {
+        try synchronize()
+        return try underlyingMetalSolver.compileInternal(
+            options: options,
+            hasExternalProducer: hasProducer,
+            installOnResident: { [self] hooks in
+                try self.setSpecializationHooks(hooks)
+            })
+    }
+
+    /// Remove any compiled Metal hooks from this resident solver and restore the general Metal path.
+    func clearCompiledHooks() throws {
+        try synchronize()
+        try setSpecializationHooks(nil)
+        underlyingMetalSolver.clearCompiledHooks()
     }
 }

@@ -72,7 +72,7 @@ let package = Package(
         .target(name: "CSteel", path: "Sources/SteelC/CSteel"),
         .target(
             name: "SteelC",
-            dependencies: ["CSteel", "Utils", "Geometry", "Scene", "Collision", "Solver", "Assets"],
+            dependencies: ["CSteel", "Utils", "Geometry", "Scene", "Collision", "Solver", "SolverTools", "Assets"],
             path: "Sources/SteelC/Swift"),
         // Per-step and per-frame timing of Newton scene folders, on either solve mode
         // (Documentation/Performance.md).

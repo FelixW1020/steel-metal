@@ -371,6 +371,7 @@ extension SteelCPUSolver {
         abortOnFailure: Bool = false
     ) throws {
         _ = dt
+        let createdNew = (refRegistry == nil)
         if refRegistry == nil {
             guard let reg = steel_ref_registry_create() else {
                 throw SteelConfigurationError.unsupported("failed to allocate SteelRef specialization registry")
@@ -382,9 +383,211 @@ extension SteelCPUSolver {
         let rc = steel_ref_registry_register_baked_solver_articulation(
             reg, refSolver, Int32(art), byMorphologyHash)
         guard rc == Int32(STEEL_REF_OK.rawValue) else {
+            if createdNew {
+                clearCompiledHooks()
+            }
             throw SteelConfigurationError.unsupported("failed to bake articulation \(art) (status \(rc))")
         }
         steel_ref_registry_enable_verifier(reg, verify, absTol, relTol, abortOnFailure)
+    }
+
+    /// Trace, bake, differentially verify, and inject specialized articulation dynamics kernels
+    /// into this `SteelCPUSolver`.
+    ///
+    /// Live model edits and runtime dynamics-option changes automatically invalidate stale baked
+    /// kernels via `SpecializationRegistry` morphology and options hashes. Throwing errors leave
+    /// any previously installed hooks intact.
+    @discardableResult
+    public func compile(
+        verify: Bool = true,
+        verifyTolerance: Float = 2e-3,
+        verifySteps: Int = 2,
+        allowFallbackOnVerificationFailure: Bool = true
+    ) throws -> SteelCPUCompilationReport {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let totalArticulations = model.articulationCount
+
+        if totalArticulations <= 0
+            || model.hasDahlHysteresis
+            || options.observables.contains(.bodyParentForce)
+        {
+            clearCompiledHooks()
+            return SteelCPUCompilationReport(
+                bakedArticulations: 0,
+                totalArticulations: totalArticulations,
+                compileMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+                verificationPassed: true,
+                maxError: 0,
+                injected: false)
+        }
+
+        guard let newReg = steel_ref_registry_create() else {
+            throw SteelConfigurationError.unsupported("failed to allocate SteelRef specialization registry")
+        }
+        var ownsNewReg = true
+        defer {
+            if ownsNewReg {
+                steel_ref_registry_destroy(newReg)
+            }
+        }
+
+        // For uniform multi-world models, bake world 0's articulations once by morphology hash so
+        // every replica shares the compiled tape while still auto-invalidating per-world on live
+        // mass/inertia/DOF/frame edits.
+        let isUniformMultiWorld = model.worldCount > 1
+            && steelValidateUniformWorldParameters(model: model) == nil
+        let artsToBake: Range<Int>
+        let registerByMorphology: Bool
+        let coverageMultiplier: Int
+        if isUniformMultiWorld {
+            let artsPerWorld = totalArticulations / model.worldCount
+            artsToBake = 0..<artsPerWorld
+            registerByMorphology = true
+            coverageMultiplier = model.worldCount
+        } else {
+            artsToBake = 0..<totalArticulations
+            registerByMorphology = false
+            coverageMultiplier = 1
+        }
+
+        var bakedArticulations = 0
+        for art in artsToBake {
+            let jStart = Int(model.articulationJointStart[art])
+            let jEnd = Int(model.articulationJointStart[art + 1])
+            guard jEnd > jStart, model.articulationDofCount[art] > 0 else { continue }
+            let rc = steel_ref_registry_register_baked_solver_articulation(
+                newReg, refSolver, Int32(art), registerByMorphology)
+            if rc == Int32(STEEL_REF_OK.rawValue) {
+                bakedArticulations += coverageMultiplier
+            }
+        }
+
+        guard bakedArticulations > 0 else {
+            clearCompiledHooks()
+            return SteelCPUCompilationReport(
+                bakedArticulations: 0,
+                totalArticulations: totalArticulations,
+                compileMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+                verificationPassed: true,
+                maxError: 0,
+                injected: false)
+        }
+
+        var maxError: Float = 0
+        var verificationPassed = true
+
+        if verify {
+            let steps = max(1, verifySteps)
+            let verifyDT: Float = 1.0 / 240.0
+            let canVerifySingleWorld = isUniformMultiWorld
+                && model.closureBodyA.isEmpty
+                && model.mimicConstraints.isEmpty
+                && !model.hasCableJoints
+                && model.kinematicRotations.isEmpty
+            let verifyModel: SteelModel
+            if canVerifySingleWorld, let single = steelExtractWorldZeroModel(from: model) {
+                verifyModel = single
+            } else {
+                verifyModel = model
+            }
+            let verifyConfig = SteelSolverConfiguration(
+                articulatedContactResponse: articulatedContactResponse)
+            let refCopy = try SteelCPUSolver(
+                model: verifyModel,
+                options: options,
+                configuration: verifyConfig,
+                capacity: capacity,
+                contactStorage: .compatible)
+            let bakedCopy = try SteelCPUSolver(
+                model: verifyModel,
+                options: options,
+                configuration: verifyConfig,
+                capacity: capacity,
+                contactStorage: .compatible)
+            refCopy.gravity = gravity
+            bakedCopy.gravity = gravity
+
+            steel_ref_solver_set_registry(bakedCopy.refSolver, newReg)
+            defer {
+                steel_ref_solver_set_registry(bakedCopy.refSolver, nil)
+            }
+
+            let testStates: [SteelState] = [
+                SteelState(model: verifyModel),
+                steelMakePerturbedState(model: verifyModel),
+            ]
+            let emptyContacts = RigidContactStream(capacity: 0)
+            var worst: Float = 0
+            for st0 in testStates {
+                refCopy.resetHistory()
+                bakedCopy.resetHistory()
+                var refState = st0
+                var bakedState = st0
+                for _ in 0..<steps {
+                    if verifyModel.kinematicRotations.isEmpty {
+                        try refCopy.stepChecked(&refState, dt: verifyDT)
+                        try bakedCopy.stepChecked(&bakedState, dt: verifyDT)
+                    } else {
+                        try refCopy.step(&refState, contacts: emptyContacts, dt: verifyDT)
+                        try bakedCopy.step(&bakedState, contacts: emptyContacts, dt: verifyDT)
+                    }
+                    worst = max(
+                        worst,
+                        steelMaxAbsDiff(bakedState.q, refState.q),
+                        steelMaxAbsDiff(bakedState.qd, refState.qd))
+                }
+            }
+            maxError = worst
+            verificationPassed = worst.isFinite && worst <= verifyTolerance
+
+            if !verificationPassed {
+                let compileMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                if allowFallbackOnVerificationFailure {
+                    clearCompiledHooks()
+                    return SteelCPUCompilationReport(
+                        bakedArticulations: 0,
+                        totalArticulations: totalArticulations,
+                        compileMs: compileMs,
+                        verificationPassed: false,
+                        maxError: maxError,
+                        injected: false)
+                }
+                throw SteelCompilationError.verificationFailed(
+                    maxError: maxError, tolerance: verifyTolerance)
+            }
+        }
+
+        // Transactional swap: attach newReg first, then destroy any prior registry without leaking.
+        let previousReg = refRegistry
+        steel_ref_solver_set_registry(refSolver, newReg)
+        refRegistry = newReg
+        ownsNewReg = false
+        if let previousReg {
+            steel_ref_registry_destroy(previousReg)
+        }
+
+        return SteelCPUCompilationReport(
+            bakedArticulations: bakedArticulations,
+            totalArticulations: totalArticulations,
+            compileMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+            verificationPassed: verificationPassed,
+            maxError: maxError,
+            injected: true)
+    }
+
+    /// Detach and destroy any compiled specialization registry on this solver,
+    /// restoring the general `SteelRef` execution path.
+    public func clearCompiledHooks() {
+        steel_ref_solver_set_registry(refSolver, nil)
+        if let reg = refRegistry {
+            steel_ref_registry_destroy(reg)
+            refRegistry = nil
+        }
+    }
+
+    /// True when this solver currently has compiled articulation hooks installed.
+    public var hasCompiledHooks: Bool {
+        refRegistry != nil
     }
 
     /// Total differential verification reports collected by the attached `SpecializationRegistry`.
@@ -397,5 +600,31 @@ extension SteelCPUSolver {
     public var verifierFailureCount: Int {
         guard let reg = refRegistry else { return 0 }
         return Int(steel_ref_registry_verifier_failure_count(reg))
+    }
+}
+
+/// Diagnostic report returned by `SteelCPUSolver.compile(...)`.
+public struct SteelCPUCompilationReport: Sendable {
+    public let bakedArticulations: Int
+    public let totalArticulations: Int
+    public let compileMs: Double
+    public let verificationPassed: Bool
+    public let maxError: Float
+    public let injected: Bool
+
+    public init(
+        bakedArticulations: Int,
+        totalArticulations: Int,
+        compileMs: Double,
+        verificationPassed: Bool,
+        maxError: Float,
+        injected: Bool
+    ) {
+        self.bakedArticulations = bakedArticulations
+        self.totalArticulations = totalArticulations
+        self.compileMs = compileMs
+        self.verificationPassed = verificationPassed
+        self.maxError = maxError
+        self.injected = injected
     }
 }

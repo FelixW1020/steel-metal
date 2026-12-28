@@ -99,6 +99,9 @@ public final class SteelResidentSolver {
     public var lastStepUsedSpecializedDynamics: Bool { solver.lastStepUsedSpecializedDynamics }
     /// True when an external GPU contact producer is attached.
     public var hasExternalContactProducer: Bool { producer != nil }
+    /// Package-internal read-only access for `SolverTools` without coupling `Solver` to it.
+    package var underlyingMetalSolver: SteelMetalSolver { solver }
+    package var hasProducer: Bool { producer != nil }
     /// Observables enabled on the underlying solver.
     public var observables: SteelObservables { solver.observables }
 
@@ -175,6 +178,9 @@ public final class SteelResidentSolver {
     /// Non-blocking runs whose diagnostics have not been read: they share one
     /// diagnostics buffer, cleared by the first of them.
     private var unsyncedRuns = false
+    /// True when at least one unsynchronized or just-completed run executed a
+    /// `SteelMetalFullStepEncoder` (which does not populate `bRunDiagnostics` non-finite flags).
+    private var pendingFullStepFinitenessCheck = false
     /// Most non-blocking runs queued on the GPU at once; a further submission
     /// first waits for the oldest. At least 1.
     public var maxCommandsInFlight = 2
@@ -624,9 +630,41 @@ public final class SteelResidentSolver {
         }
     }
 
+    /// Compiled full-step encoders write `bQ`/`bQd` directly without touching `bRunDiagnostics`;
+    /// scan completed state buffers so `applyFailurePolicy()` detects NaN/Inf identically to the
+    /// general integrate kernel on both blocking and non-blocking runs.
+    private func markNonFiniteStateInDiagnostics() {
+        let status = solver.bRunDiagnostics.contents().assumingMemoryBound(to: UInt32.self)
+        let qPtr = solver.bQ.contents().assumingMemoryBound(to: Float.self)
+        let qdPtr = solver.bQd.contents().assumingMemoryBound(to: Float.self)
+        for world in 0..<model.worldCount {
+            if status[world * 4 + 2] != 0 { continue }
+            let q0 = Int(model.worldCoordStart[world])
+            let q1 = Int(model.worldCoordStart[world + 1])
+            let d0 = Int(model.worldDofStart[world])
+            let d1 = Int(model.worldDofStart[world + 1])
+            var nonFinite = false
+            for c in q0..<q1 where !qPtr[c].isFinite {
+                nonFinite = true
+                break
+            }
+            if !nonFinite {
+                for d in d0..<d1 where !qdPtr[d].isFinite {
+                    nonFinite = true
+                    break
+                }
+            }
+            if nonFinite {
+                status[world * 4 + 2] = 1
+            }
+        }
+    }
+
     /// Producer checks and the failure policy for the runs since the
     /// diagnostics were last cleared.
     private func completeRuns() throws {
+        let checkFiniteness = pendingFullStepFinitenessCheck
+        pendingFullStepFinitenessCheck = false
         lastRunFailures = []
         if let preparation {
             let errorBits = preparation.errors.contents().assumingMemoryBound(to: UInt32.self).pointee
@@ -648,6 +686,9 @@ public final class SteelResidentSolver {
                 failure = SteelMetalRunError.invalidDeviceContacts(invalid)
                 throw failure!
             }
+        }
+        if checkFiniteness {
+            markNonFiniteStateInDiagnostics()
         }
         try solver.checkTorsionStatus()
         try applyFailurePolicy()
@@ -1358,6 +1399,7 @@ public final class SteelResidentSolver {
                     ops.templates + ops.history, mask: mask, worlds: model.worldCount,
                     stamp: solver.stepCounter, consumeMask: true, into: encoder)
             }
+            var usedFullStepInRun = false
             do {
                 guard let clear = command.makeBlitCommandEncoder() else {
                     throw SteelMetalRunError.commandEncoderUnavailable
@@ -1390,7 +1432,6 @@ public final class SteelResidentSolver {
             producer?.setRigidContactTimeStep(dt * Float(interval))
             var published = false
             var producerEncoded = false
-            var usedFullStepInRun = false
             lastRunUsedSpecializedFullStep = false
             solver.lastStepUsedSpecializedDynamics = false
             let activeFullStep = solver.canUseSpecializedFullStep
@@ -1429,6 +1470,7 @@ public final class SteelResidentSolver {
                     fusedFullStepHandled = true
                     usedFullStepInRun = true
                     lastRunUsedSpecializedFullStep = true
+                    solver.lastStepUsedSpecializedDynamics = false
                     solver.stepCounter += remaining
                     solver.simulationTime += Double(remaining) * Double(dt)
                     // Full-step encoders do not populate `bL`; force mass refresh if a later run falls back.
@@ -1467,6 +1509,7 @@ public final class SteelResidentSolver {
                         stepHandledByFullStep = true
                         usedFullStepInRun = true
                         lastRunUsedSpecializedFullStep = true
+                        solver.lastStepUsedSpecializedDynamics = false
                         solver.massFactorTimeStep = nil
                         stepContacts = .primitives
                         recordedInterval?.index = 0
@@ -1561,6 +1604,9 @@ public final class SteelResidentSolver {
         }
         if let completionEvent { realCommand.encodeSignalEvent(completionEvent, value: UInt64(solver.stepCounter)) }
         command.commit()
+        if usedFullStepInRun {
+            pendingFullStepFinitenessCheck = true
+        }
         if !blocking {
             inFlight.append(command)
             unsyncedRuns = true
@@ -1717,6 +1763,7 @@ public final class SteelResidentSolver {
         for command in inFlight { command.waitUntilCompleted() }
         inFlight = []
         unsyncedRuns = false
+        pendingFullStepFinitenessCheck = false
         pendingSparseRun = nil
         try solver.uploadChecked(state, resetSolverHistory: true)
         preparation?.resetHistory()

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence, Union
@@ -74,6 +75,8 @@ class _Export:
         if cpu:  # unified memory: the same bytes through their CPU address
             return _dlpack.export_capsule(data=self.address, device=(_dlpack.KDL_CPU, 0), shape=self.shape,
                                           owner=self._owner, versioned=versioned, read_only=not self.writable)
+        if self.mtl_buffer == 0:
+            raise BufferError("Metal DLPack export is unavailable without a Metal device")
         return _dlpack.export_capsule(data=self.mtl_buffer, device=(_dlpack.KDL_METAL, 0), shape=self.shape,
                                       byte_offset=self.byte_offset, owner=self._owner, versioned=versioned,
                                       read_only=not self.writable)
@@ -103,7 +106,7 @@ class Buffer:
         self.writable = bool(desc.writable)
         self.nbytes = int(desc.byte_length)
         self.address = int(desc.data)  # CPU address of element 0
-        self.mtl_buffer = int(desc.mtl_buffer)  # id<MTLBuffer>
+        self.mtl_buffer = int(desc.mtl_buffer or 0)  # id<MTLBuffer> (0 if headless CPU)
         self.byte_offset = int(desc.byte_offset)  # of element 0 in mtl_buffer
         count = int(np.prod(self.shape)) if self.shape else 0
         storage = (ctypes.c_float * max(count, 1)).from_address(self.address)
@@ -269,6 +272,37 @@ class BucketView:
     @property
     def body_rot(self) -> Buffer:
         return self._buffers["body_rotation"]
+
+
+@dataclass(frozen=True)
+class CompileReport:
+    """Diagnostic report returned by ``Sim.compile(...)``."""
+
+    strategy: str
+    cache_tier: str
+    backend: str
+    dofs_per_world: int
+    world_count: int
+    compile_ms: float
+    verification_passed: bool
+    max_error: float
+    injected: bool
+    rolled_pgs: bool
+
+    @staticmethod
+    def _from(raw: native.CompileReportStruct) -> "CompileReport":
+        return CompileReport(
+            strategy=native.COMPILE_STRATEGY_NAMES.get(int(raw.strategy), "fallback"),
+            cache_tier=native.COMPILE_CACHE_TIER_NAMES.get(int(raw.cache_tier), "none"),
+            backend=native.BACKEND_NAMES.get(int(raw.backend), "metal"),
+            dofs_per_world=int(raw.dofs_per_world),
+            world_count=int(raw.world_count),
+            compile_ms=float(raw.compile_ms),
+            verification_passed=bool(raw.verification_passed),
+            max_error=float(raw.max_error),
+            injected=bool(raw.injected),
+            rolled_pgs=bool(raw.rolled_pgs),
+        )
 
 
 @dataclass(frozen=True)
@@ -458,9 +492,28 @@ class Sim:
                  contact_hertz: Optional[float] = None,
                  contact_damping_ratio: Optional[float] = None,
                  observables=(),
-                 bucket_inputs: bool = False):
+                 bucket_inputs: bool = False,
+                 backend: str = "metal",
+                 compile: Union[bool, str] = False,
+                 compile_cache_dir: Optional[Union[str, os.PathLike]] = None,
+                 compile_verify: bool = True):
         if contact_response is None:
             contact_response = "scene" if preset == "scene" else "auto"
+        if not isinstance(backend, str) or backend not in native.BACKEND:
+            raise InvalidArgumentError(f"backend must be one of {sorted(native.BACKEND)}, not {backend!r}")
+        compile_mode: Optional[str]
+        if isinstance(compile, bool):
+            compile_mode = "auto" if compile else None
+        elif compile is None:
+            compile_mode = None
+        elif isinstance(compile, str):
+            if compile not in native.COMPILE_MODE:
+                raise InvalidArgumentError(
+                    f"compile must be a bool or one of {sorted(native.COMPILE_MODE)}, not {compile!r}")
+            compile_mode = None if compile == "disabled" else compile
+        else:
+            raise InvalidArgumentError(
+                f"compile must be a bool or one of {sorted(native.COMPILE_MODE)}, not {compile!r}")
         for name, value, table in (("contact_response", contact_response, native.CONTACT_RESPONSE),
                                    ("contacts", contacts, native.CONTACTS),
                                    ("friction_law", friction_law, native.FRICTION_LAW),
@@ -515,6 +568,7 @@ class Sim:
         native.lib.steel_sim_desc_init(ctypes.byref(desc))
         desc.worlds = int(worlds)
         desc.solve_mode = native.SOLVE_MODE[solve_mode]
+        desc.backend = native.BACKEND[backend]
         if sleep_steps is not None:
             if isinstance(sleep_steps, bool) or not isinstance(sleep_steps, (int, np.integer)) or not 1 <= sleep_steps <= 0xffffffff:
                 raise InvalidArgumentError("sleep_steps must be in [1, 4294967295]")
@@ -699,6 +753,87 @@ class Sim:
         self.links: list[LinkLayout] = layouts
         self._by_joint = {l.joint_name: l for l in layouts if l.joint_name}
         self._by_link = {l.name: l for l in layouts if l.name}
+        self._compile_report: Optional[CompileReport] = None
+        if compile_mode is not None:
+            try:
+                self.compile(mode=compile_mode, verify=bool(compile_verify), cache_dir=compile_cache_dir)
+            except Exception:
+                self.close()
+                raise
+
+    @property
+    def backend(self) -> str:
+        """Resolved execution backend: ``'metal'`` or ``'cpu'``."""
+        self._check_open()
+        out = ctypes.c_int32()
+        native.check(native.lib.steel_sim_get_backend(self._handle, ctypes.byref(out)))
+        return native.BACKEND_NAMES[int(out.value)]
+
+    @property
+    def compile_report(self) -> Optional[CompileReport]:
+        """Diagnostic report from the most recent ``compile(...)`` call, or ``None``."""
+        return self._compile_report
+
+    @property
+    def last_step_used_compiled(self) -> bool:
+        """Whether the most recent ``step(...)`` executed a compiled/specialized kernel."""
+        self._check_open()
+        out = ctypes.c_int32()
+        native.check(native.lib.steel_sim_last_step_used_compiled(self._handle, ctypes.byref(out)))
+        return bool(out.value)
+
+    def compile(
+        self,
+        mode: str = "auto",
+        *,
+        verify: bool = True,
+        verify_tolerance: float = 2e-3,
+        verify_steps: int = 2,
+        allow_fallback: bool = True,
+        loop_rolled_pgs: bool = True,
+        schedule_live_range: bool = True,
+        cache_dir: Optional[Union[str, os.PathLike]] = None,
+    ) -> CompileReport:
+        """Trace, compile, differentially verify, and inject specialized solver kernels.
+
+        ``mode`` selects the compilation strategy: ``'auto'`` (profitability model),
+        ``'full_step'`` (Metal 1-thread-per-world contact-free full step),
+        ``'dynamics'`` (specialized dynamics stage on Metal or baked dynamics on CPU),
+        or ``'disabled'`` (clear compiled hooks and return a fallback report).
+        """
+        self._check_open()
+        if not isinstance(mode, str) or mode not in native.COMPILE_MODE:
+            raise InvalidArgumentError(
+                f"mode must be one of {sorted(native.COMPILE_MODE)}, not {mode!r}")
+        if isinstance(verify_steps, bool) or not isinstance(verify_steps, (int, np.integer)) or int(verify_steps) < 0:
+            raise InvalidArgumentError("verify_steps must be a non-negative integer")
+        if verify and int(verify_steps) < 1:
+            raise InvalidArgumentError("verify_steps must be at least 1 when verify=True")
+        tol = float(verify_tolerance)
+        if not np.isfinite(tol) or tol < 0:
+            raise InvalidArgumentError("verify_tolerance must be finite and non-negative")
+        opts = native.CompileOptions()
+        native.lib.steel_compile_options_init(ctypes.byref(opts))
+        opts.mode = native.COMPILE_MODE[mode]
+        opts.verify = int(bool(verify))
+        opts.verify_tolerance = tol
+        opts.verify_steps = int(verify_steps)
+        opts.allow_fallback = int(bool(allow_fallback))
+        opts.loop_rolled_pgs = int(bool(loop_rolled_pgs))
+        opts.schedule_live_range = int(bool(schedule_live_range))
+        cache_dir_bytes = os.fsencode(os.fspath(cache_dir)) if cache_dir is not None else None
+        opts.cache_dir = cache_dir_bytes
+        raw = native.CompileReportStruct()
+        native.check(native.lib.steel_sim_compile(self._handle, ctypes.byref(opts), ctypes.byref(raw)))
+        report = CompileReport._from(raw)
+        self._compile_report = report
+        return report
+
+    def clear_compiled(self) -> None:
+        """Remove any compiled kernel hooks and revert to the general solver."""
+        self._check_open()
+        native.check(native.lib.steel_sim_clear_compiled(self._handle))
+        self._compile_report = None
 
     @property
     def bucket_inputs(self) -> bool:

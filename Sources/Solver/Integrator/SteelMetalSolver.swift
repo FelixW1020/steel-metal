@@ -4165,7 +4165,6 @@ public final class SteelMetalSolver {
             && !model.hasDahlHysteresis
             && model.kinematicRotations.isEmpty
             && bClosureMotion == nil
-            && options.speculativeContactGapMax == nil
             && options.massMatrixInterval <= 1
             && !hasJointFrictionLoad
             && !hasPrescribedMotion
