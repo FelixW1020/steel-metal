@@ -121,6 +121,7 @@ target_link_libraries(steel_ref INTERFACE steel_ref_solver)
 if(STEEL_REF_BUILD_TOOLS)
     add_library(steel_ref_tools STATIC
         tools/src/articulation_baker.cpp
+        tools/src/metal_codegen.cpp
         tools/src/tools_c_api.cpp
         tools/src/trace_and_codegen.cpp
     )

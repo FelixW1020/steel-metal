@@ -8,6 +8,7 @@
 #include "steel_ref/runtime/c_handles.hpp"
 #include "steel_ref/tools/articulation_baker.hpp"
 #include "steel_ref/tools/codegen.hpp"
+#include "steel_ref/tools/metal_codegen.hpp"
 #include "steel_ref/tools/trace_scalar.hpp"
 
 #include <algorithm>
@@ -128,6 +129,34 @@ steel_ref_tape* steel_ref_trace_solver_articulation_dynamics(
     return handle;
 }
 
+steel_ref_tape* steel_ref_trace_solver_world_metal_dynamics(
+    const steel_ref_solver* solver,
+    int32_t world
+) {
+    if (solver == nullptr || !solver->impl) return nullptr;
+    const ModelData& m = solver->impl->model();
+    if (world < 0 || world >= m.world_count) return nullptr;
+    TraceTape traced = trace_world_metal_dynamics(m, solver->impl->options(), world);
+    if (traced.outputs().empty()) return nullptr;
+    auto* handle = new steel_ref_tape();
+    handle->tape = std::move(traced);
+    return handle;
+}
+
+steel_ref_tape* steel_ref_trace_solver_world_metal_full_step(
+    const steel_ref_solver* solver,
+    int32_t world
+) {
+    if (solver == nullptr || !solver->impl) return nullptr;
+    const ModelData& m = solver->impl->model();
+    if (world < 0 || world >= m.world_count) return nullptr;
+    TraceTape traced = trace_world_metal_full_step(m, solver->impl->options(), world);
+    if (traced.outputs().empty()) return nullptr;
+    auto* handle = new steel_ref_tape();
+    handle->tape = std::move(traced);
+    return handle;
+}
+
 size_t steel_ref_tape_node_count(const steel_ref_tape* tape) {
     return tape != nullptr ? tape->tape.nodes().size() : 0u;
 }
@@ -155,6 +184,42 @@ size_t steel_ref_tape_emit_code(
     cg.target = static_cast<CodegenTarget>(target);
     cg.single_precision = single_precision;
     const std::string code = emit_kernel(tape->tape, cg);
+    if (out_buf != nullptr && out_buf_cap > 0) {
+        const size_t n = std::min(code.size(), out_buf_cap - 1u);
+        if (n > 0) std::memcpy(out_buf, code.data(), n);
+        out_buf[n] = '\0';
+    }
+    return code.size();
+}
+
+size_t steel_ref_tape_emit_metal_dynamics_kernel(
+    const steel_ref_tape* tape,
+    const char* kernel_name,
+    char* out_buf,
+    size_t out_buf_cap
+) {
+    if (tape == nullptr) return 0u;
+    const std::string name = (kernel_name != nullptr && kernel_name[0] != '\0')
+        ? std::string(kernel_name) : std::string("steel_baked_dynamics");
+    const std::string code = emit_metal_dynamics_kernel(tape->tape, name);
+    if (out_buf != nullptr && out_buf_cap > 0) {
+        const size_t n = std::min(code.size(), out_buf_cap - 1u);
+        if (n > 0) std::memcpy(out_buf, code.data(), n);
+        out_buf[n] = '\0';
+    }
+    return code.size();
+}
+
+size_t steel_ref_tape_emit_metal_full_step_kernel(
+    const steel_ref_tape* tape,
+    const char* kernel_name,
+    char* out_buf,
+    size_t out_buf_cap
+) {
+    if (tape == nullptr) return 0u;
+    const std::string name = (kernel_name != nullptr && kernel_name[0] != '\0')
+        ? std::string(kernel_name) : std::string("steel_baked_full_step");
+    const std::string code = emit_metal_full_step_kernel(tape->tape, name);
     if (out_buf != nullptr && out_buf_cap > 0) {
         const size_t n = std::min(code.size(), out_buf_cap - 1u);
         if (n > 0) std::memcpy(out_buf, code.data(), n);

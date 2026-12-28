@@ -88,7 +88,27 @@ public struct SteelResidentState {
 /// bitwise untouched and never advance physics.
 public final class SteelResidentSolver {
     public var model: SteelModel { solver.model }
+    /// Monotonically incremented whenever live model edits mutate inertia, frames, DOFs, or materials.
+    public var modelRevision: Int { solver.modelRevision }
     public internal(set) var options: SteelOptions
+    /// Currently installed Metal pipeline specialization hooks, if any.
+    public private(set) var specializationHooks: SteelMetalSpecializationHooks?
+    /// True when the most recent `run(...)` executed an injected `SteelMetalFullStepEncoder`.
+    public private(set) var lastRunUsedSpecializedFullStep = false
+    /// True when the most recent substep executed an injected `SteelMetalDynamicsEncoder`.
+    public var lastStepUsedSpecializedDynamics: Bool { solver.lastStepUsedSpecializedDynamics }
+    /// True when an external GPU contact producer is attached.
+    public var hasExternalContactProducer: Bool { producer != nil }
+    /// Observables enabled on the underlying solver.
+    public var observables: SteelObservables { solver.observables }
+
+    /// Install or clear Metal pipeline specialization hooks between completed runs.
+    public func setSpecializationHooks(_ hooks: SteelMetalSpecializationHooks?) throws {
+        try checkUsable("specialization hooks update")
+        specializationHooks = hooks
+        solver.specializationHooks = hooks
+        solver.invalidateMassMatrix()
+    }
 
     public func setIterations(_ count: Int) throws {
         try setRuntimeIterations(count)
@@ -1369,13 +1389,90 @@ public final class SteelResidentSolver {
             // can move a world inside the run, so it collides every substep.
             producer?.setRigidContactTimeStep(dt * Float(interval))
             var published = false
-            for step in startStep..<steps {
+            var producerEncoded = false
+            var usedFullStepInRun = false
+            lastRunUsedSpecializedFullStep = false
+            solver.lastStepUsedSpecializedDynamics = false
+            let activeFullStep = solver.canUseSpecializedFullStep
+                ? specializationHooks?.activeFullStepEncoder(
+                    modelRevision: solver.modelRevision, options: solver.options)
+                : nil
+            var fusedFullStepHandled = false
+            var resetEncodedForStartStep = false
+            var skipPerStepFullStep = false
+            if let activeFullStep,
+               beforeStep == nil && afterStep == nil && afterReset == nil
+            {
                 if let resetMask {
+                    let resets = try computeEncoder(command)
+                    encodeMaskReset(resetMask, into: resets)
+                    resets.endEncoding()
+                    resetEncodedForStartStep = true
+                }
+                let remaining = steps - startStep
+                let ctx = SteelMetalFullStepContext(
+                    device: device,
+                    state: state,
+                    steps: remaining,
+                    dt: dt,
+                    startStep: startStep,
+                    stepCounter: solver.stepCounter,
+                    simulationTime: solver.simulationTime,
+                    gravity: solver.gravityState.uniform,
+                    hasWorldGravity: solver.gravityState.modeWord != 0,
+                    worldGravity: solver.bModel["worldGravity"]!,
+                    modelRevision: solver.modelRevision,
+                    options: solver.options,
+                    hasExternalProducer: producer != nil,
+                    hasCallbacks: false)
+                if try activeFullStep.encodeFullStep(into: command, context: ctx) {
+                    fusedFullStepHandled = true
+                    usedFullStepInRun = true
+                    lastRunUsedSpecializedFullStep = true
+                    solver.stepCounter += remaining
+                    solver.simulationTime += Double(remaining) * Double(dt)
+                    // Full-step encoders do not populate `bL`; force mass refresh if a later run falls back.
+                    solver.massFactorTimeStep = nil
+                } else if remaining == 1 {
+                    // Avoid invoking the same 1-step full-step hook a second time immediately below.
+                    skipPerStepFullStep = true
+                }
+            }
+            if !fusedFullStepHandled {
+            for step in startStep..<steps {
+                if let resetMask, !(step == startStep && resetEncodedForStartStep) {
                     let resets = try computeEncoder(command)
                     encodeMaskReset(resetMask, into: resets)
                     resets.endEncoding()
                 }
                 try beforeStep?(command, state, step)
+                var stepHandledByFullStep = false
+                if let activeFullStep, !skipPerStepFullStep {
+                    let ctx = SteelMetalFullStepContext(
+                        device: device,
+                        state: state,
+                        steps: 1,
+                        dt: dt,
+                        startStep: step,
+                        stepCounter: solver.stepCounter,
+                        simulationTime: solver.simulationTime,
+                        gravity: solver.gravityState.uniform,
+                        hasWorldGravity: solver.gravityState.modeWord != 0,
+                        worldGravity: solver.bModel["worldGravity"]!,
+                        modelRevision: solver.modelRevision,
+                        options: solver.options,
+                        hasExternalProducer: producer != nil,
+                        hasCallbacks: beforeStep != nil || afterStep != nil || afterReset != nil)
+                    if try activeFullStep.encodeFullStep(into: command, context: ctx) {
+                        stepHandledByFullStep = true
+                        usedFullStepInRun = true
+                        lastRunUsedSpecializedFullStep = true
+                        solver.massFactorTimeStep = nil
+                        stepContacts = .primitives
+                        recordedInterval?.index = 0
+                    }
+                }
+                if !stepHandledByFullStep {
                 let collides = producer != nil && (step + (recordedInterval?.index ?? 0)) % interval == 0
                 if SteelGPUDebugLabels.enabled {
                     command.pushDebugGroup(
@@ -1388,6 +1485,7 @@ public final class SteelResidentSolver {
                     publication.encode(into: poses, time: solver.simulationTime)
                     poses.endEncoding()
                     batch = try producer.encodeRigidContacts(into: command)
+                    producerEncoded = true
                 }
                 var encoder = try stageEncoder(producer == nil ? "Steel dynamics" : "Steel preparation", step)
                 do {
@@ -1416,6 +1514,7 @@ public final class SteelResidentSolver {
                     throw error
                 }
                 solver.massFactorTimeStep = dt
+                }
                 solver.stepCounter += 1
                 solver.simulationTime += Double(dt)
                 published = false
@@ -1434,12 +1533,23 @@ public final class SteelResidentSolver {
                     }
                 }
             }
-            recordedInterval?.contacts = stepContacts
-            recordedInterval?.index += steps
+            } // end if !fusedFullStepHandled
+            if usedFullStepInRun {
+                // Full-step encoders do not populate cached external contacts; force a fresh
+                // collision pass if a subsequent run falls back inside a recorded interval.
+                recordedInterval?.contacts = .primitives
+                recordedInterval?.index = 0
+            } else {
+                recordedInterval?.contacts = stepContacts
+                recordedInterval?.index += steps
+            }
             if !published {
                 let poses = try computeEncoder(command)
                 encodePoses(into: poses)
                 poses.endEncoding()
+            }
+            if !producerEncoded {
+                try producer?.cancelRigidEncoding(command)
             }
         } catch {
             try producer?.cancelRigidEncoding(command)

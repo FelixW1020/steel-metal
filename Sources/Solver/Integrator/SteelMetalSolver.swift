@@ -90,14 +90,19 @@ public typealias SteelMetalContactStream = Scene.RigidContactMetalStream
 /// `SteelCPUSolver` (the oracle); parity is enforced by tests.
 public final class SteelMetalSolver {
     public internal(set) var model: SteelModel { didSet { modelRevision &+= 1 } }
+    /// Optional Metal pipeline specialization hooks (fused dynamics / full-step injection).
+    package var specializationHooks: SteelMetalSpecializationHooks?
+    /// True when the most recent `encodeStep` executed an injected `SteelMetalDynamicsEncoder`.
+    public internal(set) var lastStepUsedSpecializedDynamics = false
     /// Counts changes to `model`.
-    private(set) var modelRevision = 0
+    public internal(set) var modelRevision = 0
     /// Frames of bodies whose mass properties were edited, in the edits' frame (`setBodyMassProperties`).
     var authoredBodyFrames: [Int: SteelAuthoredBodyFrames] = [:]
     public let capacity: SteelCapacity
     public let contactStorage: SteelContactStorage
     var hasJointPositionLimits: Bool
     let hasCompiledVelocityPrescale: Bool
+    let hasJointFrictionLoad: Bool
     let hasCompiledPassiveMaterial, hasCompiledLimitedDrive: Bool
     var usesBodyCorrectionLimits: Bool
     var usesPassiveMaterial: Bool
@@ -740,6 +745,22 @@ public final class SteelMetalSolver {
     public internal(set) var bodyActive: [Bool]
     let updateSleep, updateSleepTG: MTLComputePipelineState
     private var hadSleepEnabled = false
+    /// True when the solver's runtime state is eligible for a `SteelMetalFullStepEncoder`.
+    var canUseSpecializedFullStep: Bool {
+        recordingTape == nil
+            && !readsBodyWrenches
+            && observables.isEmpty
+            && !hasPrescribedMotion
+            && !options.sleepEnabled
+            && !hadSleepEnabled
+            && !isHeterogeneousWorlds
+            && bCableJoints == nil
+            && bClosureMotion == nil
+            && model.kinematicRotations.isEmpty
+            && articulationActive.allSatisfy({ $0 })
+            && bodyActive.allSatisfy({ $0 })
+    }
+
     var bClosureRowStart, bClosureFactors: MTLBuffer
     var bMomentumHistory: MTLBuffer?
     var bPairRowCount, bPairRowOffset: MTLBuffer
@@ -1113,6 +1134,7 @@ public final class SteelMetalSolver {
         let dynamicsWorldDofs = serialWorldDofs
         usesBodyCorrectionLimits = model.bodyMotionParameters.contains { $0.z > 0 }
         let hasJointFrictionLoad = model.jointFrictionLoadCoefficient.contains { $0 > 0 }
+        self.hasJointFrictionLoad = hasJointFrictionLoad
         // Eligible 24-64 DOF articulations with a homogeneous tree topology use a
         // sparse SIMD-group-per-articulation factor in shared memory at any batch
         // size. Small batches of chains or heterogeneous trees use the dense threadgroup
@@ -4051,7 +4073,61 @@ public final class SteelMetalSolver {
             return enc
         }
 
-        // K1 dynamics (fused per-articulation pipeline)
+        // K1 dynamics (fused per-articulation pipeline — or injected specialized dynamics encoder)
+        lastStepUsedSpecializedDynamics = false
+        let canUseSpecializedDynamics =
+            recordingTape == nil
+            && bParentWrenchBodies == nil
+            && bCableJoints == nil
+            && bClosureMotion == nil
+            && options.speculativeContactGapMax == nil
+            && !hasJointFrictionLoad
+            && !hasPrescribedMotion
+            && !readsBodyWrenches
+            && !options.sleepEnabled
+            && !hadSleepEnabled
+            && !isHeterogeneousWorlds
+            && articulationActive.allSatisfy({ $0 })
+            && bodyActive.allSatisfy({ $0 })
+        var specializedDynamicsHandled = false
+        if canUseSpecializedDynamics,
+           let dynEncoder = specializationHooks?.activeDynamicsEncoder(
+               modelRevision: modelRevision, options: options)
+        {
+            let ctx = SteelMetalDynamicsContext(
+                device: device,
+                worldCount: model.worldCount,
+                articulationCount: model.articulationCount,
+                bodyCount: model.bodyCount,
+                coordCount: model.coordCount,
+                dofCount: model.dofCount,
+                dt: dt,
+                gravity: gravityState.uniform,
+                hasWorldGravity: gravityState.modeWord != 0,
+                refreshMass: refreshMass || partialRefresh,
+                partialMassRefresh: partialRefresh,
+                posesPublished: posesPublished,
+                stepCounter: stepCounter,
+                modelRevision: modelRevision,
+                options: options,
+                q: bQ,
+                qd: bQd,
+                controls: bControls,
+                worldGravity: M("worldGravity"),
+                bodyRadius: M("bodyRadius"),
+                bodyQ: bBodyQ,
+                bodyComWorld: bBodyComWorld,
+                artOrigin: bArtOrigin,
+                jointS: bJointS,
+                qdWork: bQdWork,
+                vHat: bVHat,
+                L: bL,
+                bodySpeed: bBodySpeed,
+                observationTime: bObservationTime)
+            specializedDynamicsHandled = try dynEncoder.encodeDynamics(into: enc, context: ctx)
+            lastStepUsedSpecializedDynamics = specializedDynamicsHandled
+        }
+        if !specializedDynamicsHandled {
         bindPositionParameters()
         enc.setBuffer(M("topo"), offset: 0, index: 1)
         enc.setBuffer(M("dofParams"), offset: 0, index: 2)
@@ -4177,6 +4253,7 @@ public final class SteelMetalSolver {
                     threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
             }
         }
+        } // end if !specializedDynamicsHandled
         try recordingTape?.capture(dt: dt)
         try splitStage("Steel contacts")
 
