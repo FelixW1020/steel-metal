@@ -17,12 +17,18 @@ public final class ViewerStage: ObservableObject, GPUSimRendererSource {
 
     /// The images every scene this stage draws may use (the renderer's material library).
     public let textures: SceneTextures
+    /// Whether this GPU supports HQ ray tracing (`metal-sim-renderer` `qualityBeta`).
+    public let supportsHQ: Bool
+    /// Whether this GPU supports Open Image Denoise 3 in HQ mode.
+    public let supportsOIDN3: Bool
 
-    /// Creates a Fast (raster) renderer for the player's scene, with its textures, and points the
+    /// Creates a renderer for the player's scene, with its textures, and points the
     /// camera at the scene's default view.
     public init(player: Player, device: MTLDevice) throws {
         self.player = player
         textures = player.renderScene.textures
+        supportsHQ = GPUSimRenderer.supportsHQ(device: device)
+        supportsOIDN3 = GPUSimRenderer.supportsOIDN3(device: device)
         do {
             renderer = try GPUSimRenderer(device: device, scene: nil, materials: textures.library)
         } catch {
