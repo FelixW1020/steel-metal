@@ -203,10 +203,11 @@ final class SceneFolderSolverTests: XCTestCase {
             }
         }
 
-        // Explicit immediate response (even without solve_mode) stays immediate when opened in
-        // colored mode and does not require propagation's contact_torsion_device=true.
+        // A scene folder with articulated_contact_response=immediate (and no solve_mode) stays on
+        // colored propagation when opened in colored mode and uses Metal device torsion intrinsically.
         let immediateNoMode = try load(["articulated_contact_response": .string("immediate")])
-        XCTAssertEqual(immediateNoMode.coloredResponse, .immediate)
+        XCTAssertEqual(immediateNoMode.coloredResponse, .propagation)
+        XCTAssertNoThrow(try ColoredSceneInput(newtonScene: immediateNoMode))
         XCTAssertNoThrow(try NewtonSceneConversion.description(of: immediateNoMode, lenient: true))
     }
 
