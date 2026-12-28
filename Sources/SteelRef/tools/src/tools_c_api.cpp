@@ -32,9 +32,37 @@ static_assert(STEEL_REF_CODEGEN_METAL_SL == static_cast<int32_t>(CodegenTarget::
               "steel_ref_codegen_target METAL_SL mismatch");
 static_assert(STEEL_REF_CODEGEN_CUDA == static_cast<int32_t>(CodegenTarget::Cuda),
               "steel_ref_codegen_target CUDA mismatch");
+static_assert(STEEL_REF_CODEGEN_CPP20_SIMD == static_cast<int32_t>(CodegenTarget::Cpp20Simd),
+              "steel_ref_codegen_target CPP20_SIMD mismatch");
+static_assert(static_cast<uint32_t>(STEEL_REF_BAKE_DYNAMIC_NONE) == static_cast<uint32_t>(BAKE_DYNAMIC_NONE),
+              "steel_ref_bake_dynamic_mask NONE mismatch");
+static_assert(static_cast<uint32_t>(STEEL_REF_BAKE_DYNAMIC_MASS_INERTIA) == static_cast<uint32_t>(BAKE_DYNAMIC_MASS_INERTIA),
+              "steel_ref_bake_dynamic_mask MASS_INERTIA mismatch");
+static_assert(static_cast<uint32_t>(STEEL_REF_BAKE_DYNAMIC_DRIVES) == static_cast<uint32_t>(BAKE_DYNAMIC_DRIVES),
+              "steel_ref_bake_dynamic_mask DRIVES mismatch");
+static_assert(static_cast<uint32_t>(STEEL_REF_BAKE_DYNAMIC_LIMITS) == static_cast<uint32_t>(BAKE_DYNAMIC_LIMITS),
+              "steel_ref_bake_dynamic_mask LIMITS mismatch");
+static_assert(static_cast<uint32_t>(STEEL_REF_BAKE_DYNAMIC_DAMPING) == static_cast<uint32_t>(BAKE_DYNAMIC_DAMPING),
+              "steel_ref_bake_dynamic_mask DAMPING mismatch");
+static_assert(STEEL_REF_COMPILE_FALLBACK_GENERAL == static_cast<int32_t>(CompilationStrategy::FallbackGeneral),
+              "steel_ref_compilation_strategy FALLBACK_GENERAL mismatch");
+static_assert(STEEL_REF_COMPILE_FULL_STEP_1T_PER_WORLD == static_cast<int32_t>(CompilationStrategy::FullStep1TPerWorld),
+              "steel_ref_compilation_strategy FULL_STEP_1T_PER_WORLD mismatch");
+static_assert(STEEL_REF_COMPILE_DYNAMICS_STAGE_1T_PER_WORLD == static_cast<int32_t>(CompilationStrategy::DynamicsStage1TPerWorld),
+              "steel_ref_compilation_strategy DYNAMICS_STAGE_1T_PER_WORLD mismatch");
+static_assert(STEEL_REF_COMPILE_STAGED_DYNAMICS == static_cast<int32_t>(CompilationStrategy::StagedDynamics),
+              "steel_ref_compilation_strategy STAGED_DYNAMICS mismatch");
 
 struct steel_ref_tape {
     TraceTape tape;
+};
+
+struct steel_ref_solver_dynamics_trace {
+    SolverDynamicsTraceResult result;
+};
+
+struct steel_ref_staged_dynamics {
+    StagedDynamicsPlan plan;
 };
 
 namespace {
@@ -72,9 +100,65 @@ Status c_stage_hook_trampoline(StepContext& ctx, void* user_ctx) {
     return static_cast<Status>(rc);
 }
 
+BakeConfig from_c_bake_config(const steel_ref_bake_config* cfg) {
+    BakeConfig out;
+    if (cfg == nullptr) return out;
+    out.use_reverse_cholesky = cfg->use_reverse_cholesky;
+    out.loop_rolled_pgs = cfg->loop_rolled_pgs;
+    out.schedule_live_range = cfg->schedule_live_range;
+    out.dynamic_mask = cfg->dynamic_mask;
+    if (cfg->fission_dof_threshold > 0) out.fission_dof_threshold = cfg->fission_dof_threshold;
+    if (cfg->fission_live_threshold > 0) out.fission_live_threshold = cfg->fission_live_threshold;
+    return out;
+}
+
+steel_ref_tape_stats to_c_tape_stats(const TraceTapeStats& st) {
+    steel_ref_tape_stats out{};
+    out.total_nodes = st.total_nodes;
+    out.arith_nodes = st.arith_nodes;
+    out.trans_nodes = st.trans_nodes;
+    out.select_nodes = st.select_nodes;
+    out.input_nodes = st.input_nodes;
+    out.const_nodes = st.const_nodes;
+    out.output_count = st.output_count;
+    out.loop_count = st.loop_count;
+    out.call_count = st.call_count;
+    out.loop_body_nodes = st.loop_body_nodes;
+    out.peak_live_values = st.peak_live_values;
+    out.scheduled_peak_live_values = st.scheduled_peak_live_values;
+    return out;
+}
+
+size_t copy_string_out(const std::string& str, char* out_buf, size_t out_buf_cap) noexcept {
+    if (out_buf != nullptr && out_buf_cap > 0) {
+        const size_t n = std::min(str.size(), out_buf_cap - 1u);
+        if (n > 0) std::memcpy(out_buf, str.data(), n);
+        out_buf[n] = '\0';
+    }
+    return str.size();
+}
+
+void clear_string_out(char* out_buf, size_t out_buf_cap) noexcept {
+    if (out_buf != nullptr && out_buf_cap > 0) {
+        out_buf[0] = '\0';
+    }
+}
+
 }  // namespace
 
 extern "C" {
+
+steel_ref_bake_config steel_ref_bake_config_default(void) {
+    BakeConfig def;
+    steel_ref_bake_config out{};
+    out.use_reverse_cholesky = def.use_reverse_cholesky;
+    out.loop_rolled_pgs = def.loop_rolled_pgs;
+    out.schedule_live_range = def.schedule_live_range;
+    out.dynamic_mask = def.dynamic_mask;
+    out.fission_dof_threshold = def.fission_dof_threshold;
+    out.fission_live_threshold = def.fission_live_threshold;
+    return out;
+}
 
 // ── Symbolic Tracing & Codegen C API ───────────────────────────────────────
 
@@ -83,11 +167,17 @@ steel_ref_tape* steel_ref_trace_articulation_fk(
     int32_t art
 ) {
     if (model == nullptr || art < 0 || art >= model->data.articulation_count) return nullptr;
-    ModelData integrated = model->data;
-    integrated.finalize_integrated();
-    auto* handle = new steel_ref_tape();
-    handle->tape = trace_articulation_fk(integrated, art);
-    return handle;
+    try {
+        ModelData integrated = model->data;
+        integrated.finalize_integrated();
+        TraceTape traced = trace_articulation_fk(integrated, art);
+        if (traced.outputs().empty()) return nullptr;
+        auto* handle = new steel_ref_tape();
+        handle->tape = std::move(traced);
+        return handle;
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 steel_ref_tape* steel_ref_trace_solver_articulation_fk(
@@ -95,11 +185,17 @@ steel_ref_tape* steel_ref_trace_solver_articulation_fk(
     int32_t art
 ) {
     if (solver == nullptr || !solver->impl) return nullptr;
-    const ModelData& m = solver->impl->model();
-    if (art < 0 || art >= m.articulation_count) return nullptr;
-    auto* handle = new steel_ref_tape();
-    handle->tape = trace_articulation_fk(m, art);
-    return handle;
+    try {
+        const ModelData& m = solver->impl->model();
+        if (art < 0 || art >= m.articulation_count) return nullptr;
+        TraceTape traced = trace_articulation_fk(m, art);
+        if (traced.outputs().empty()) return nullptr;
+        auto* handle = new steel_ref_tape();
+        handle->tape = std::move(traced);
+        return handle;
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 steel_ref_tape* steel_ref_trace_articulation_dynamics(
@@ -110,11 +206,17 @@ steel_ref_tape* steel_ref_trace_articulation_dynamics(
     if (model == nullptr || art < 0 || art >= model->data.articulation_count) {
         return nullptr;
     }
-    ModelData integrated = model->data;
-    integrated.finalize_integrated();
-    auto* handle = new steel_ref_tape();
-    handle->tape = trace_articulation_free_dynamics(integrated, from_c_options(opt), art);
-    return handle;
+    try {
+        ModelData integrated = model->data;
+        integrated.finalize_integrated();
+        TraceTape traced = trace_articulation_free_dynamics(integrated, from_c_options(opt), art);
+        if (traced.outputs().empty()) return nullptr;
+        auto* handle = new steel_ref_tape();
+        handle->tape = std::move(traced);
+        return handle;
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 steel_ref_tape* steel_ref_trace_solver_articulation_dynamics(
@@ -122,11 +224,17 @@ steel_ref_tape* steel_ref_trace_solver_articulation_dynamics(
     int32_t art
 ) {
     if (solver == nullptr || !solver->impl) return nullptr;
-    const ModelData& m = solver->impl->model();
-    if (art < 0 || art >= m.articulation_count) return nullptr;
-    auto* handle = new steel_ref_tape();
-    handle->tape = trace_articulation_free_dynamics(m, solver->impl->options(), art);
-    return handle;
+    try {
+        const ModelData& m = solver->impl->model();
+        if (art < 0 || art >= m.articulation_count) return nullptr;
+        TraceTape traced = trace_articulation_free_dynamics(m, solver->impl->options(), art);
+        if (traced.outputs().empty()) return nullptr;
+        auto* handle = new steel_ref_tape();
+        handle->tape = std::move(traced);
+        return handle;
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 steel_ref_tape* steel_ref_trace_solver_world_metal_dynamics(
@@ -134,13 +242,17 @@ steel_ref_tape* steel_ref_trace_solver_world_metal_dynamics(
     int32_t world
 ) {
     if (solver == nullptr || !solver->impl) return nullptr;
-    const ModelData& m = solver->impl->model();
-    if (world < 0 || world >= m.world_count) return nullptr;
-    TraceTape traced = trace_world_metal_dynamics(m, solver->impl->options(), world);
-    if (traced.outputs().empty()) return nullptr;
-    auto* handle = new steel_ref_tape();
-    handle->tape = std::move(traced);
-    return handle;
+    try {
+        const ModelData& m = solver->impl->model();
+        if (world < 0 || world >= m.world_count) return nullptr;
+        TraceTape traced = trace_world_metal_dynamics(m, solver->impl->options(), world);
+        if (traced.outputs().empty()) return nullptr;
+        auto* handle = new steel_ref_tape();
+        handle->tape = std::move(traced);
+        return handle;
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 steel_ref_tape* steel_ref_trace_solver_world_metal_full_step(
@@ -148,13 +260,225 @@ steel_ref_tape* steel_ref_trace_solver_world_metal_full_step(
     int32_t world
 ) {
     if (solver == nullptr || !solver->impl) return nullptr;
-    const ModelData& m = solver->impl->model();
-    if (world < 0 || world >= m.world_count) return nullptr;
-    TraceTape traced = trace_world_metal_full_step(m, solver->impl->options(), world);
-    if (traced.outputs().empty()) return nullptr;
-    auto* handle = new steel_ref_tape();
-    handle->tape = std::move(traced);
-    return handle;
+    try {
+        const ModelData& m = solver->impl->model();
+        if (world < 0 || world >= m.world_count) return nullptr;
+        TraceTape traced = trace_world_metal_full_step(m, solver->impl->options(), world);
+        if (traced.outputs().empty()) return nullptr;
+        auto* handle = new steel_ref_tape();
+        handle->tape = std::move(traced);
+        return handle;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+steel_ref_tape* steel_ref_trace_solver_world_full_step(
+    const steel_ref_solver* solver,
+    int32_t world,
+    const steel_ref_bake_config* config
+) {
+    if (solver == nullptr || !solver->impl) return nullptr;
+    try {
+        const ModelData& m = solver->impl->model();
+        if (world < 0 || world >= m.world_count) return nullptr;
+        TraceTape traced = trace_world_full_step(m, solver->impl->options(), world, from_c_bake_config(config));
+        if (traced.outputs().empty()) return nullptr;
+        auto* handle = new steel_ref_tape();
+        handle->tape = std::move(traced);
+        return handle;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+steel_ref_tape* steel_ref_trace_solver_world_dynamics(
+    const steel_ref_solver* solver,
+    int32_t world,
+    const steel_ref_bake_config* config
+) {
+    if (solver == nullptr || !solver->impl) return nullptr;
+    try {
+        const ModelData& m = solver->impl->model();
+        if (world < 0 || world >= m.world_count) return nullptr;
+        TraceTape traced = trace_world_dynamics(m, solver->impl->options(), world, from_c_bake_config(config));
+        if (traced.outputs().empty()) return nullptr;
+        auto* handle = new steel_ref_tape();
+        handle->tape = std::move(traced);
+        return handle;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+steel_ref_solver_dynamics_trace* steel_ref_trace_solver_world_dynamics_layout(
+    const steel_ref_solver* solver,
+    int32_t world,
+    const steel_ref_bake_config* config
+) {
+    if (solver == nullptr || !solver->impl) return nullptr;
+    try {
+        const ModelData& m = solver->impl->model();
+        if (world < 0 || world >= m.world_count) return nullptr;
+        SolverDynamicsTraceResult traced = trace_world_solver_dynamics(
+            m, solver->impl->options(), world, from_c_bake_config(config));
+        if (traced.tape.outputs().empty()) return nullptr;
+        auto* handle = new steel_ref_solver_dynamics_trace();
+        handle->result = std::move(traced);
+        return handle;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+size_t steel_ref_solver_dynamics_trace_emit_metal(
+    const steel_ref_solver_dynamics_trace* trace,
+    const char* prefix,
+    char* out_buf,
+    size_t out_buf_cap
+) {
+    if (trace == nullptr) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
+    }
+    try {
+        const std::string pfx = (prefix != nullptr && prefix[0] != '\0') ? std::string(prefix) : std::string("compiled");
+        const std::string code = emit_metal_solver_dynamics_hook(trace->result.tape, pfx, trace->result.layout);
+        return copy_string_out(code, out_buf, out_buf_cap);
+    } catch (...) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
+    }
+}
+
+void steel_ref_solver_dynamics_trace_stats(
+    const steel_ref_solver_dynamics_trace* trace,
+    steel_ref_tape_stats* out_stats
+) {
+    if (out_stats == nullptr) return;
+    *out_stats = steel_ref_tape_stats{};
+    if (trace == nullptr) return;
+    try {
+        *out_stats = to_c_tape_stats(compute_tape_stats(trace->result.tape));
+    } catch (...) {
+        *out_stats = steel_ref_tape_stats{};
+    }
+}
+
+void steel_ref_solver_dynamics_trace_destroy(steel_ref_solver_dynamics_trace* trace) {
+    delete trace;
+}
+
+steel_ref_staged_dynamics* steel_ref_trace_solver_world_staged_dynamics(
+    const steel_ref_solver* solver,
+    int32_t world,
+    const steel_ref_bake_config* config
+) {
+    if (solver == nullptr || !solver->impl) return nullptr;
+    try {
+        const ModelData& m = solver->impl->model();
+        if (world < 0 || world >= m.world_count) return nullptr;
+        StagedDynamicsPlan plan = trace_world_staged_dynamics(
+            m, solver->impl->options(), world, from_c_bake_config(config));
+        if (plan.stage0_fk_rnea_crba.outputs().empty() ||
+            plan.stage1_factor_predict.outputs().empty()) {
+            return nullptr;
+        }
+        auto* handle = new steel_ref_staged_dynamics();
+        handle->plan = std::move(plan);
+        return handle;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+size_t steel_ref_staged_dynamics_emit_metal(
+    const steel_ref_staged_dynamics* plan,
+    const char* prefix,
+    bool schedule_live_range,
+    char* out_buf,
+    size_t out_buf_cap
+) {
+    if (plan == nullptr) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
+    }
+    try {
+        const std::string pfx = (prefix != nullptr && prefix[0] != '\0') ? std::string(prefix) : std::string("staged");
+        const std::string code = emit_metal_staged_dynamics(plan->plan, pfx, schedule_live_range);
+        return copy_string_out(code, out_buf, out_buf_cap);
+    } catch (...) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
+    }
+}
+
+void steel_ref_staged_dynamics_stats(
+    const steel_ref_staged_dynamics* plan,
+    steel_ref_tape_stats* out_stage0_stats,
+    steel_ref_tape_stats* out_stage1_stats,
+    int32_t* out_hnz_count,
+    int32_t* out_lnz_count
+) {
+    if (out_stage0_stats != nullptr) *out_stage0_stats = steel_ref_tape_stats{};
+    if (out_stage1_stats != nullptr) *out_stage1_stats = steel_ref_tape_stats{};
+    if (out_hnz_count != nullptr) *out_hnz_count = 0;
+    if (out_lnz_count != nullptr) *out_lnz_count = 0;
+    if (plan == nullptr) return;
+    try {
+        if (out_stage0_stats != nullptr) *out_stage0_stats = to_c_tape_stats(compute_tape_stats(plan->plan.stage0_fk_rnea_crba));
+        if (out_stage1_stats != nullptr) *out_stage1_stats = to_c_tape_stats(compute_tape_stats(plan->plan.stage1_factor_predict));
+        if (out_hnz_count != nullptr) *out_hnz_count = plan->plan.hnz_count;
+        if (out_lnz_count != nullptr) *out_lnz_count = plan->plan.lnz_count;
+    } catch (...) {
+        if (out_stage0_stats != nullptr) *out_stage0_stats = steel_ref_tape_stats{};
+        if (out_stage1_stats != nullptr) *out_stage1_stats = steel_ref_tape_stats{};
+        if (out_hnz_count != nullptr) *out_hnz_count = 0;
+        if (out_lnz_count != nullptr) *out_lnz_count = 0;
+    }
+}
+
+void steel_ref_staged_dynamics_destroy(steel_ref_staged_dynamics* plan) {
+    delete plan;
+}
+
+uint64_t steel_ref_solver_world_compilation_hash(
+    const steel_ref_solver* solver,
+    int32_t world,
+    const steel_ref_bake_config* config
+) {
+    if (solver == nullptr || !solver->impl) return 0ULL;
+    try {
+        const ModelData& m = solver->impl->model();
+        if (world < 0 || world >= m.world_count) return 0ULL;
+        return compute_world_compilation_hash(
+            m, solver->impl->options(), world, from_c_bake_config(config));
+    } catch (...) {
+        return 0ULL;
+    }
+}
+
+steel_ref_compilation_decision steel_ref_solver_choose_compilation_plan(
+    const steel_ref_solver* solver,
+    int32_t world_count,
+    bool has_dynamic_contacts,
+    const steel_ref_bake_config* config
+) {
+    steel_ref_compilation_decision out{};
+    if (solver == nullptr || !solver->impl) return out;
+    try {
+        const CompilationDecision dec = choose_compilation_plan(
+            solver->impl->model(), solver->impl->options(), world_count, has_dynamic_contacts,
+            from_c_bake_config(config));
+        out.strategy = static_cast<int32_t>(dec.strategy);
+        out.dofs_per_world = dec.dofs_per_world;
+        out.world_count = dec.world_count;
+        out.estimated_nodes = dec.estimated_nodes;
+        out.estimated_peak_live = dec.estimated_peak_live;
+        return out;
+    } catch (...) {
+        return steel_ref_compilation_decision{};
+    }
 }
 
 size_t steel_ref_tape_node_count(const steel_ref_tape* tape) {
@@ -165,6 +489,17 @@ size_t steel_ref_tape_output_count(const steel_ref_tape* tape) {
     return tape != nullptr ? tape->tape.outputs().size() : 0u;
 }
 
+void steel_ref_tape_get_stats(const steel_ref_tape* tape, steel_ref_tape_stats* out_stats) {
+    if (out_stats == nullptr) return;
+    *out_stats = steel_ref_tape_stats{};
+    if (tape == nullptr) return;
+    try {
+        *out_stats = to_c_tape_stats(compute_tape_stats(tape->tape));
+    } catch (...) {
+        *out_stats = steel_ref_tape_stats{};
+    }
+}
+
 size_t steel_ref_tape_emit_code(
     const steel_ref_tape* tape,
     const char* function_name,
@@ -173,23 +508,70 @@ size_t steel_ref_tape_emit_code(
     char* out_buf,
     size_t out_buf_cap
 ) {
-    if (tape == nullptr) return 0u;
-    if (target < STEEL_REF_CODEGEN_CPP20 || target > STEEL_REF_CODEGEN_CUDA) {
-        if (out_buf != nullptr && out_buf_cap > 0) out_buf[0] = '\0';
+    if (tape == nullptr || target < STEEL_REF_CODEGEN_CPP20 || target > STEEL_REF_CODEGEN_CPP20_SIMD) {
+        clear_string_out(out_buf, out_buf_cap);
         return 0u;
     }
-    CodegenOptions cg;
-    cg.function_name = (function_name != nullptr && function_name[0] != '\0')
-        ? std::string(function_name) : std::string("baked_kernel");
-    cg.target = static_cast<CodegenTarget>(target);
-    cg.single_precision = single_precision;
-    const std::string code = emit_kernel(tape->tape, cg);
-    if (out_buf != nullptr && out_buf_cap > 0) {
-        const size_t n = std::min(code.size(), out_buf_cap - 1u);
-        if (n > 0) std::memcpy(out_buf, code.data(), n);
-        out_buf[n] = '\0';
+    try {
+        CodegenOptions cg;
+        cg.function_name = (function_name != nullptr && function_name[0] != '\0')
+            ? std::string(function_name) : std::string("baked_kernel");
+        cg.target = static_cast<CodegenTarget>(target);
+        cg.single_precision = single_precision;
+        const std::string code = emit_kernel(tape->tape, cg);
+        return copy_string_out(code, out_buf, out_buf_cap);
+    } catch (...) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
     }
-    return code.size();
+}
+
+size_t steel_ref_tape_emit_metal_world_step(
+    const steel_ref_tape* tape,
+    const char* prefix,
+    int32_t nq,
+    int32_t nd,
+    bool schedule_live_range,
+    char* out_buf,
+    size_t out_buf_cap
+) {
+    if (tape == nullptr || nq < 0 || nd < 0) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
+    }
+    try {
+        const std::string pfx = (prefix != nullptr && prefix[0] != '\0') ? std::string(prefix) : std::string("baked_world");
+        const std::string code = emit_metal_batched_world_step(tape->tape, pfx, nq, nd, schedule_live_range);
+        return copy_string_out(code, out_buf, out_buf_cap);
+    } catch (...) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
+    }
+}
+
+size_t steel_ref_tape_emit_metal_world_dynamics(
+    const steel_ref_tape* tape,
+    const char* prefix,
+    int32_t nq,
+    int32_t nd,
+    int32_t nb,
+    int32_t lnz_count,
+    bool schedule_live_range,
+    char* out_buf,
+    size_t out_buf_cap
+) {
+    if (tape == nullptr || nq < 0 || nd < 0 || nb < 0 || lnz_count < 0) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
+    }
+    try {
+        const std::string pfx = (prefix != nullptr && prefix[0] != '\0') ? std::string(prefix) : std::string("baked_dyn");
+        const std::string code = emit_metal_batched_world_dynamics(tape->tape, pfx, nq, nd, nb, lnz_count, schedule_live_range);
+        return copy_string_out(code, out_buf, out_buf_cap);
+    } catch (...) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
+    }
 }
 
 size_t steel_ref_tape_emit_metal_dynamics_kernel(
@@ -198,16 +580,19 @@ size_t steel_ref_tape_emit_metal_dynamics_kernel(
     char* out_buf,
     size_t out_buf_cap
 ) {
-    if (tape == nullptr) return 0u;
-    const std::string name = (kernel_name != nullptr && kernel_name[0] != '\0')
-        ? std::string(kernel_name) : std::string("steel_baked_dynamics");
-    const std::string code = emit_metal_dynamics_kernel(tape->tape, name);
-    if (out_buf != nullptr && out_buf_cap > 0) {
-        const size_t n = std::min(code.size(), out_buf_cap - 1u);
-        if (n > 0) std::memcpy(out_buf, code.data(), n);
-        out_buf[n] = '\0';
+    if (tape == nullptr) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
     }
-    return code.size();
+    try {
+        const std::string name = (kernel_name != nullptr && kernel_name[0] != '\0')
+            ? std::string(kernel_name) : std::string("steel_baked_dynamics");
+        const std::string code = emit_metal_dynamics_kernel(tape->tape, name);
+        return copy_string_out(code, out_buf, out_buf_cap);
+    } catch (...) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
+    }
 }
 
 size_t steel_ref_tape_emit_metal_full_step_kernel(
@@ -216,16 +601,19 @@ size_t steel_ref_tape_emit_metal_full_step_kernel(
     char* out_buf,
     size_t out_buf_cap
 ) {
-    if (tape == nullptr) return 0u;
-    const std::string name = (kernel_name != nullptr && kernel_name[0] != '\0')
-        ? std::string(kernel_name) : std::string("steel_baked_full_step");
-    const std::string code = emit_metal_full_step_kernel(tape->tape, name);
-    if (out_buf != nullptr && out_buf_cap > 0) {
-        const size_t n = std::min(code.size(), out_buf_cap - 1u);
-        if (n > 0) std::memcpy(out_buf, code.data(), n);
-        out_buf[n] = '\0';
+    if (tape == nullptr) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
     }
-    return code.size();
+    try {
+        const std::string name = (kernel_name != nullptr && kernel_name[0] != '\0')
+            ? std::string(kernel_name) : std::string("steel_baked_full_step");
+        const std::string code = emit_metal_full_step_kernel(tape->tape, name);
+        return copy_string_out(code, out_buf, out_buf_cap);
+    } catch (...) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
+    }
 }
 
 void steel_ref_tape_destroy(steel_ref_tape* tape) {
@@ -243,20 +631,24 @@ int32_t steel_ref_registry_register_stage_hook(
     if (reg == nullptr || stage_id < 0 || stage_id >= STEEL_REF_STAGE_COUNT) {
         return STEEL_REF_INVALID_ARGUMENT;
     }
-    ToolsRegistryCState& c_state = ensure_tools_c_state(reg);
-    SpecializationRegistry& sreg = solver_registry(reg->reg);
-    const size_t idx = static_cast<size_t>(stage_id);
-    if (fn == nullptr) {
-        c_state.hooks[idx] = StageHookSlot{};
-        sreg.register_stage(static_cast<StageId>(stage_id), nullptr, nullptr);
-    } else {
-        c_state.hooks[idx] = StageHookSlot{fn, user_ctx};
-        sreg.register_stage(
-            static_cast<StageId>(stage_id),
-            &c_stage_hook_trampoline,
-            &c_state.hooks[idx]);
+    try {
+        ToolsRegistryCState& c_state = ensure_tools_c_state(reg);
+        SpecializationRegistry& sreg = solver_registry(reg->reg);
+        const size_t idx = static_cast<size_t>(stage_id);
+        if (fn == nullptr) {
+            c_state.hooks[idx] = StageHookSlot{};
+            sreg.register_stage(static_cast<StageId>(stage_id), nullptr, nullptr);
+        } else {
+            c_state.hooks[idx] = StageHookSlot{fn, user_ctx};
+            sreg.register_stage(
+                static_cast<StageId>(stage_id),
+                &c_stage_hook_trampoline,
+                &c_state.hooks[idx]);
+        }
+        return STEEL_REF_OK;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
     }
-    return STEEL_REF_OK;
 }
 
 int32_t steel_ref_registry_register_baked_articulation(
@@ -270,21 +662,25 @@ int32_t steel_ref_registry_register_baked_articulation(
         art >= model->data.articulation_count) {
         return STEEL_REF_INVALID_ARGUMENT;
     }
-    ModelData integrated = model->data;
-    integrated.finalize_integrated();
-    auto baked = std::make_unique<BakedArticulationTape>(
-        bake_articulation(integrated, from_c_options(opt), art));
-    const ArticulationKernelSet ks = make_tape_backed_kernels(baked.get());
+    try {
+        ModelData integrated = model->data;
+        integrated.finalize_integrated();
+        auto baked = std::make_unique<BakedArticulationTape>(
+            bake_articulation(integrated, from_c_options(opt), art));
+        const ArticulationKernelSet ks = make_tape_backed_kernels(baked.get());
 
-    ToolsRegistryCState& c_state = ensure_tools_c_state(reg);
-    SpecializationRegistry& sreg = solver_registry(reg->reg);
-    if (by_morphology_hash) {
-        sreg.register_morphology(baked->morphology_hash, ks);
-    } else {
-        sreg.register_articulation(art, ks);
+        ToolsRegistryCState& c_state = ensure_tools_c_state(reg);
+        SpecializationRegistry& sreg = solver_registry(reg->reg);
+        if (by_morphology_hash) {
+            sreg.register_morphology(baked->morphology_hash, ks);
+        } else {
+            sreg.register_articulation(art, ks);
+        }
+        c_state.owned_baked.push_back(std::move(baked));
+        return STEEL_REF_OK;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
     }
-    c_state.owned_baked.push_back(std::move(baked));
-    return STEEL_REF_OK;
 }
 
 int32_t steel_ref_registry_register_baked_solver_articulation(
@@ -296,23 +692,27 @@ int32_t steel_ref_registry_register_baked_solver_articulation(
     if (reg == nullptr || solver == nullptr || !solver->impl) {
         return STEEL_REF_INVALID_ARGUMENT;
     }
-    const ModelData& m = solver->impl->model();
-    if (art < 0 || art >= m.articulation_count) {
-        return STEEL_REF_INVALID_ARGUMENT;
-    }
-    auto baked = std::make_unique<BakedArticulationTape>(
-        bake_articulation(m, solver->impl->options(), art));
-    const ArticulationKernelSet ks = make_tape_backed_kernels(baked.get());
+    try {
+        const ModelData& m = solver->impl->model();
+        if (art < 0 || art >= m.articulation_count) {
+            return STEEL_REF_INVALID_ARGUMENT;
+        }
+        auto baked = std::make_unique<BakedArticulationTape>(
+            bake_articulation(m, solver->impl->options(), art));
+        const ArticulationKernelSet ks = make_tape_backed_kernels(baked.get());
 
-    ToolsRegistryCState& c_state = ensure_tools_c_state(reg);
-    SpecializationRegistry& sreg = solver_registry(reg->reg);
-    if (by_morphology_hash) {
-        sreg.register_morphology(baked->morphology_hash, ks);
-    } else {
-        sreg.register_articulation(art, ks);
+        ToolsRegistryCState& c_state = ensure_tools_c_state(reg);
+        SpecializationRegistry& sreg = solver_registry(reg->reg);
+        if (by_morphology_hash) {
+            sreg.register_morphology(baked->morphology_hash, ks);
+        } else {
+            sreg.register_articulation(art, ks);
+        }
+        c_state.owned_baked.push_back(std::move(baked));
+        return STEEL_REF_OK;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
     }
-    c_state.owned_baked.push_back(std::move(baked));
-    return STEEL_REF_OK;
 }
 
 void steel_ref_registry_enable_verifier(
@@ -323,41 +723,52 @@ void steel_ref_registry_enable_verifier(
     bool abort_on_failure
 ) {
     if (reg == nullptr) return;
-    ToolsRegistryCState& c_state = ensure_tools_c_state(reg);
-    SpecializationRegistry& sreg = solver_registry(reg->reg);
-    sreg.verifier.enabled = enabled;
-    sreg.verifier.abs_tol = abs_tol;
-    sreg.verifier.rel_tol = rel_tol;
-    sreg.verifier.abort_on_failure = abort_on_failure;
-    sreg.verifier.reports = &c_state.reports;
-    c_state.reports.clear();
+    try {
+        ToolsRegistryCState& c_state = ensure_tools_c_state(reg);
+        SpecializationRegistry& sreg = solver_registry(reg->reg);
+        sreg.verifier.enabled = enabled;
+        sreg.verifier.abs_tol = abs_tol;
+        sreg.verifier.rel_tol = rel_tol;
+        sreg.verifier.abort_on_failure = abort_on_failure;
+        sreg.verifier.reports = &c_state.reports;
+        c_state.reports.clear();
+    } catch (...) {
+    }
 }
 
 size_t steel_ref_registry_verifier_report_count(const steel_ref_registry* reg) {
     if (reg == nullptr) return 0u;
-    if (const auto* sreg = find_solver_registry(&reg->reg);
-        sreg != nullptr && sreg->verifier.reports != nullptr) {
-        return sreg->verifier.reports->size();
+    try {
+        if (const auto* sreg = find_solver_registry(&reg->reg);
+            sreg != nullptr && sreg->verifier.reports != nullptr) {
+            return sreg->verifier.reports->size();
+        }
+        const auto* c_state = find_tools_c_state(reg);
+        return c_state != nullptr ? c_state->reports.size() : 0u;
+    } catch (...) {
+        return 0u;
     }
-    const auto* c_state = find_tools_c_state(reg);
-    return c_state != nullptr ? c_state->reports.size() : 0u;
 }
 
 size_t steel_ref_registry_verifier_failure_count(const steel_ref_registry* reg) {
     if (reg == nullptr) return 0u;
-    const std::vector<VerificationReport>* reports = nullptr;
-    if (const auto* sreg = find_solver_registry(&reg->reg);
-        sreg != nullptr && sreg->verifier.reports != nullptr) {
-        reports = sreg->verifier.reports;
-    } else if (const auto* c_state = find_tools_c_state(reg); c_state != nullptr) {
-        reports = &c_state->reports;
+    try {
+        const std::vector<VerificationReport>* reports = nullptr;
+        if (const auto* sreg = find_solver_registry(&reg->reg);
+            sreg != nullptr && sreg->verifier.reports != nullptr) {
+            reports = sreg->verifier.reports;
+        } else if (const auto* c_state = find_tools_c_state(reg); c_state != nullptr) {
+            reports = &c_state->reports;
+        }
+        if (reports == nullptr) return 0u;
+        size_t failures = 0u;
+        for (const auto& r : *reports) {
+            if (!r.passed) ++failures;
+        }
+        return failures;
+    } catch (...) {
+        return 0u;
     }
-    if (reports == nullptr) return 0u;
-    size_t failures = 0u;
-    for (const auto& r : *reports) {
-        if (!r.passed) ++failures;
-    }
-    return failures;
 }
 
 }  // extern "C"

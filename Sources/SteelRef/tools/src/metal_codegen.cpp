@@ -13,8 +13,10 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace steel_ref {
@@ -56,9 +58,16 @@ std::string sanitize_ident(const std::string& s, const char* fallback) {
 
 std::string format_f32_literal(double v) {
     if (!std::isfinite(v)) {
-        return "0.0f";
+        if (std::isnan(v)) return "NAN";
+        return v > 0.0 ? "INFINITY" : "-INFINITY";
     }
+    constexpr double kFloatMax = static_cast<double>(std::numeric_limits<float>::max());
+    if (v > kFloatMax) return "INFINITY";
+    if (v < -kFloatMax) return "-INFINITY";
     const float fv = static_cast<float>(v);
+    if (!std::isfinite(fv)) {
+        return fv > 0.0f ? "INFINITY" : "-INFINITY";
+    }
     if (fv == 0.0f) {
         return "0.0f";
     }
@@ -70,6 +79,7 @@ std::string format_f32_literal(double v) {
 const char* metal_math_fn(TraceOp op) noexcept {
     switch (op) {
         case TraceOp::Sqrt: return "sqrt";
+        case TraceOp::Rsqrt: return "rsqrt";
         case TraceOp::Abs: return "fabs";
         case TraceOp::Sin: return "sin";
         case TraceOp::Cos: return "cos";
@@ -338,46 +348,246 @@ void emit_metal_ssa_body(
     std::ostringstream& os,
     const TraceTape& tape,
     const std::vector<std::string>& input_exprs,
-    const std::string& indent
+    const std::string& indent,
+    const std::vector<std::string>& out_exprs = {},
+    uint32_t guarded_out_slot = UINT32_MAX,
+    const char* guarded_out_cond = nullptr,
+    const std::string& var_prefix = ""
 ) {
     const auto& nodes = tape.nodes();
+    const auto& calls = tape.calls();
+    const auto& loops = tape.loops();
     const auto& outputs = tape.outputs();
 
-    std::vector<uint8_t> live(nodes.size(), 0);
-    for (const auto& out : outputs) {
-        if (out.node_id < nodes.size()) live[out.node_id] = 1;
-    }
-    for (size_t i = nodes.size(); i-- > 0;) {
-        if (!live[i]) continue;
-        const TraceNode& n = nodes[i];
-        if (n.op == TraceOp::Const || n.op == TraceOp::Input) continue;
-        if (n.a < nodes.size()) live[n.a] = 1;
-        if (n.b < nodes.size()) live[n.b] = 1;
-        if (n.c < nodes.size()) live[n.c] = 1;
-    }
+    // Live-range-minimizing topological order (Sethi-Ullman / root-clustered / urgency).
+    const std::vector<uint32_t> order = compute_live_range_schedule(tape);
 
+    auto vname = [&](uint32_t id) -> std::string {
+        return var_prefix + "v" + std::to_string(id);
+    };
     auto ref_scalar = [&](uint32_t id) -> std::string {
         const TraceNode& n = nodes[id];
         if (n.op == TraceOp::Const) return format_f32_literal(n.imm);
-        if (op_is_bool(n.op)) return "(v" + std::to_string(id) + " ? 1.0f : 0.0f)";
-        return "v" + std::to_string(id);
+        if (op_is_bool(n.op)) return "(" + vname(id) + " ? 1.0f : 0.0f)";
+        return vname(id);
     };
     auto ref_bool = [&](uint32_t id) -> std::string {
         const TraceNode& n = nodes[id];
         if (n.op == TraceOp::Const) return (n.imm != 0.0) ? "true" : "false";
-        if (op_is_bool(n.op)) return "v" + std::to_string(id);
-        return "(v" + std::to_string(id) + " != 0.0f)";
+        if (op_is_bool(n.op)) return vname(id);
+        return "(" + vname(id) + " != 0.0f)";
     };
 
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        if (!live[i]) continue;
+    // Deduplicate outputs by (slot, index), keeping the last-recorded write for each target.
+    std::vector<size_t> final_outputs;
+    {
+        std::unordered_map<uint64_t, size_t> last_oi;
+        last_oi.reserve(outputs.size());
+        for (size_t oi = 0; oi < outputs.size(); ++oi) {
+            const uint64_t key = (static_cast<uint64_t>(outputs[oi].slot) << 32) |
+                                 static_cast<uint64_t>(outputs[oi].index);
+            last_oi[key] = oi;
+        }
+        final_outputs.reserve(last_oi.size());
+        for (size_t oi = 0; oi < outputs.size(); ++oi) {
+            const uint64_t key = (static_cast<uint64_t>(outputs[oi].slot) << 32) |
+                                 static_cast<uint64_t>(outputs[oi].index);
+            if (last_oi[key] == oi) {
+                final_outputs.push_back(oi);
+            }
+        }
+    }
+
+    // Index eager outputs per node so outputs are written immediately and release GPU registers!
+    const bool eager_outs = !out_exprs.empty();
+    std::vector<std::vector<size_t>> eager_by_node;
+    if (eager_outs) {
+        eager_by_node.resize(nodes.size());
+        for (size_t oi : final_outputs) {
+            const auto& out = outputs[oi];
+            if (out.slot < out_exprs.size() && !out_exprs[out.slot].empty() &&
+                out.node_id < nodes.size() && nodes[out.node_id].op != TraceOp::Const) {
+                eager_by_node[out.node_id].push_back(oi);
+            }
+        }
+    }
+    auto emit_eager = [&](uint32_t nid) {
+        if (!eager_outs) return;
+        for (size_t oi : eager_by_node[nid]) {
+            const auto& out = outputs[oi];
+            if (out.slot == guarded_out_slot && guarded_out_cond != nullptr) {
+                os << indent << "if (" << guarded_out_cond << ") "
+                   << out_exprs[out.slot] << "[" << out.index << "] = " << ref_scalar(nid) << ";\n";
+            } else {
+                os << indent << out_exprs[out.slot] << "[" << out.index << "] = "
+                   << ref_scalar(nid) << ";\n";
+            }
+        }
+    };
+
+    // Hardware sincos fusion for paired Sin(u) / Cos(u), plus (Sqrt(u), Rsqrt(u)) fusion
+    // so Cholesky pivots share a single sqrt instead of emitting a second rsqrt SFU call.
+    std::unordered_map<uint32_t, uint32_t> sin_by_arg, cos_by_arg, sqrt_by_arg, rsqrt_by_arg;
+    std::vector<uint32_t> sincos_partner(nodes.size(), UINT32_MAX);
+    std::vector<uint32_t> sqrtrsqrt_partner(nodes.size(), UINT32_MAX);
+    for (uint32_t id : order) {
+        if (nodes[id].op == TraceOp::Sin) sin_by_arg[nodes[id].a] = id;
+        if (nodes[id].op == TraceOp::Cos) cos_by_arg[nodes[id].a] = id;
+        if (nodes[id].op == TraceOp::Sqrt) sqrt_by_arg[nodes[id].a] = id;
+        if (nodes[id].op == TraceOp::Rsqrt) rsqrt_by_arg[nodes[id].a] = id;
+    }
+    for (const auto& [arg, sid] : sin_by_arg) {
+        if (auto it = cos_by_arg.find(arg); it != cos_by_arg.end()) {
+            sincos_partner[sid] = it->second;
+            sincos_partner[it->second] = sid;
+        }
+    }
+    for (const auto& [arg, sqid] : sqrt_by_arg) {
+        if (auto it = rsqrt_by_arg.find(arg); it != rsqrt_by_arg.end()) {
+            sqrtrsqrt_partner[sqid] = it->second;
+            sqrtrsqrt_partner[it->second] = sqid;
+        }
+    }
+
+    std::vector<uint8_t> emitted(nodes.size(), 0);
+    std::vector<uint8_t> call_emitted(calls.size(), 0);
+    std::vector<uint8_t> loop_emitted(loops.size(), 0);
+
+    for (uint32_t i : order) {
+        if (emitted[i]) continue;
         const TraceNode& n = nodes[i];
         if (n.op == TraceOp::Const) continue;
+
+        if (n.op == TraceOp::CallResult) {
+            const uint32_t cid = n.a;
+            if (cid >= calls.size()) {
+                os << indent << "const float " << vname(i) << " = 0.0f;\n";
+                emitted[i] = 1;
+                emit_eager(i);
+                continue;
+            }
+            const std::string cbase = var_prefix + "c" + std::to_string(cid) + "_out";
+            if (!call_emitted[cid]) {
+                call_emitted[cid] = 1;
+                const TraceCall& call = calls[cid];
+                os << indent << "float " << cbase << "[" << std::max<uint32_t>(1u, call.output_count) << "];\n";
+                os << indent << sanitize_ident(call.callee, "opaque_op") << "(";
+                for (size_t k = 0; k < call.args.size(); ++k) {
+                    if (k > 0) os << ", ";
+                    os << ref_scalar(call.args[k]);
+                }
+                if (!call.args.empty()) os << ", ";
+                os << cbase << ");\n";
+            }
+            os << indent << "const float " << vname(i) << " = " << cbase << "[" << n.b << "];\n";
+            emitted[i] = 1;
+            emit_eager(i);
+            continue;
+        }
+
+        if (n.op == TraceOp::LoopResult) {
+            const uint32_t lid = n.a;
+            if (lid >= loops.size()) {
+                os << indent << "const float " << vname(i) << " = 0.0f;\n";
+                emitted[i] = 1;
+                emit_eager(i);
+                continue;
+            }
+            const std::string lpre = var_prefix + "lp" + std::to_string(lid) + "_";
+            if (!loop_emitted[lid]) {
+                loop_emitted[lid] = 1;
+                const TraceLoop& lp = loops[lid];
+                const size_t k_st = lp.init_state.size();
+                const size_t k_inv = lp.invariant_inputs.size();
+                os << indent << "float " << lpre << "st[" << std::max<size_t>(1u, k_st) << "];\n";
+                for (size_t k = 0; k < k_st; ++k) {
+                    os << indent << lpre << "st[" << k << "] = " << ref_scalar(lp.init_state[k]) << ";\n";
+                }
+                if (k_inv > 0) {
+                    os << indent << "const float " << lpre << "inv[" << k_inv << "] = {\n";
+                    for (size_t k = 0; k < k_inv; ++k) {
+                        os << indent << "    " << ref_scalar(lp.invariant_inputs[k])
+                           << (k + 1 < k_inv ? ",\n" : "\n");
+                    }
+                    os << indent << "};\n";
+                }
+                if (lp.trip_count_input_slot != UINT32_MAX) {
+                    if (lp.trip_count_input_slot < input_exprs.size() &&
+                        !input_exprs[lp.trip_count_input_slot].empty()) {
+                        const std::string raw_in =
+                            input_exprs[lp.trip_count_input_slot] + "[" +
+                            std::to_string(lp.trip_count_input_index) + "]";
+                        os << indent << "const float " << lpre << "raw_trips = " << raw_in << ";\n";
+                        os << indent << "const uint " << lpre << "trips = (isfinite(" << lpre
+                           << "raw_trips) && " << lpre << "raw_trips > 0.0f) ? (" << lpre
+                           << "raw_trips < 1048576.0f ? uint(" << lpre
+                           << "raw_trips + 0.5f) : 1048576u) : 0u;\n";
+                        os << indent << "for (uint " << lpre << "it = 0u; " << lpre << "it < "
+                           << lpre << "trips; ++" << lpre << "it) {\n";
+                    } else {
+                        os << indent << "for (uint " << lpre << "it = 0u; " << lpre
+                           << "it < 0u; ++" << lpre << "it) {\n";
+                    }
+                } else {
+                    os << indent << "for (uint " << lpre << "it = 0u; " << lpre << "it < "
+                       << lp.iter_count << "u; ++" << lpre << "it) {\n";
+                }
+                if (lp.body) {
+                    os << indent << "    float " << lpre << "next[" << std::max<size_t>(1u, k_st) << "];\n";
+                    for (size_t k = 0; k < k_st; ++k) {
+                        os << indent << "    " << lpre << "next[" << k << "] = " << lpre << "st[" << k << "];\n";
+                    }
+                    emit_metal_ssa_body(
+                        os, *lp.body, {lpre + "st", k_inv > 0 ? (lpre + "inv") : ""},
+                        indent + "    ", {lpre + "next"}, UINT32_MAX, nullptr, lpre);
+                    for (size_t k = 0; k < k_st; ++k) {
+                        os << indent << "    " << lpre << "st[" << k << "] = " << lpre << "next[" << k << "];\n";
+                    }
+                }
+                os << indent << "}\n";
+            }
+            os << indent << "const float " << vname(i) << " = " << lpre << "st[" << n.b << "];\n";
+            emitted[i] = 1;
+            emit_eager(i);
+            continue;
+        }
+
+        if ((n.op == TraceOp::Sin || n.op == TraceOp::Cos) &&
+            sincos_partner[i] != UINT32_MAX && !emitted[sincos_partner[i]]) {
+            const uint32_t sid = (n.op == TraceOp::Sin) ? i : sincos_partner[i];
+            const uint32_t cid = (n.op == TraceOp::Cos) ? i : sincos_partner[i];
+            os << indent << "float " << vname(cid) << ";\n";
+            os << indent << "const float " << vname(sid) << " = sincos("
+               << ref_scalar(n.a) << ", " << vname(cid) << ");\n";
+            emitted[sid] = 1;
+            emitted[cid] = 1;
+            emit_eager(sid);
+            emit_eager(cid);
+            continue;
+        }
+
+        if ((n.op == TraceOp::Sqrt || n.op == TraceOp::Rsqrt) &&
+            sqrtrsqrt_partner[i] != UINT32_MAX && !emitted[sqrtrsqrt_partner[i]]) {
+            const uint32_t sqid = (n.op == TraceOp::Sqrt) ? i : sqrtrsqrt_partner[i];
+            const uint32_t rsqid = (n.op == TraceOp::Rsqrt) ? i : sqrtrsqrt_partner[i];
+            os << indent << "const float " << vname(sqid) << " = sqrt(" << ref_scalar(n.a) << ");\n";
+            os << indent << "const float " << vname(rsqid) << " = 1.0f / " << vname(sqid) << ";\n";
+            emitted[sqid] = 1;
+            emitted[rsqid] = 1;
+            emit_eager(sqid);
+            emit_eager(rsqid);
+            continue;
+        }
+
         const bool is_bool = op_is_bool(n.op);
-        os << indent << "const " << (is_bool ? "bool" : "float") << " v" << i << " = ";
+        os << indent << "const " << (is_bool ? "bool" : "float") << " " << vname(i) << " = ";
         switch (n.op) {
             case TraceOp::Input:
-                os << input_exprs[n.input_slot] << "[" << n.input_index << "]";
+                if (n.input_slot < input_exprs.size() && !input_exprs[n.input_slot].empty()) {
+                    os << input_exprs[n.input_slot] << "[" << n.input_index << "]";
+                } else {
+                    os << "0.0f";
+                }
                 break;
             case TraceOp::Add:
                 os << ref_scalar(n.a) << " + " << ref_scalar(n.b);
@@ -395,6 +605,7 @@ void emit_metal_ssa_body(
                 os << "-" << ref_scalar(n.a);
                 break;
             case TraceOp::Sqrt:
+            case TraceOp::Rsqrt:
             case TraceOp::Abs:
             case TraceOp::Sin:
             case TraceOp::Cos:
@@ -410,18 +621,12 @@ void emit_metal_ssa_body(
             case TraceOp::Pow:
                 os << metal_math_fn(n.op) << "(" << ref_scalar(n.a) << ", " << ref_scalar(n.b) << ")";
                 break;
-            case TraceOp::Min: {
-                const std::string a = ref_scalar(n.a);
-                const std::string b = ref_scalar(n.b);
-                os << "(" << a << " < " << b << " ? " << a << " : " << b << ")";
+            case TraceOp::Min:
+                os << "min(" << ref_scalar(n.a) << ", " << ref_scalar(n.b) << ")";
                 break;
-            }
-            case TraceOp::Max: {
-                const std::string a = ref_scalar(n.a);
-                const std::string b = ref_scalar(n.b);
-                os << "(" << a << " > " << b << " ? " << a << " : " << b << ")";
+            case TraceOp::Max:
+                os << "max(" << ref_scalar(n.a) << ", " << ref_scalar(n.b) << ")";
                 break;
-            }
             case TraceOp::CmpLt:
                 os << "(" << ref_scalar(n.a) << " < " << ref_scalar(n.b) << ")";
                 break;
@@ -453,33 +658,78 @@ void emit_metal_ssa_body(
                 os << "(" << ref_bool(n.a) << " ? " << ref_scalar(n.b) << " : " << ref_scalar(n.c) << ")";
                 break;
             case TraceOp::Const:
+            case TraceOp::CallResult:
+            case TraceOp::LoopResult:
                 break;
         }
         os << ";\n";
+        emitted[i] = 1;
+        emit_eager(i);
+    }
+
+    // Emit constant outputs once at the end.
+    if (eager_outs) {
+        for (size_t oi : final_outputs) {
+            const auto& out = outputs[oi];
+            if (out.slot < out_exprs.size() && !out_exprs[out.slot].empty() &&
+                out.node_id < nodes.size() && nodes[out.node_id].op == TraceOp::Const) {
+                if (out.slot == guarded_out_slot && guarded_out_cond != nullptr) {
+                    os << indent << "if (" << guarded_out_cond << ") "
+                       << out_exprs[out.slot] << "[" << out.index << "] = " << ref_scalar(out.node_id) << ";\n";
+                } else {
+                    os << indent << out_exprs[out.slot] << "[" << out.index << "] = "
+                       << ref_scalar(out.node_id) << ";\n";
+                }
+            }
+        }
+    }
+}
+
+void scan_metal_math_helpers(const TraceTape& tape, bool& need_expm1, bool& need_log1p) {
+    for (const auto& n : tape.nodes()) {
+        if (n.op == TraceOp::Expm1) need_expm1 = true;
+        if (n.op == TraceOp::Log1p) need_log1p = true;
+    }
+    for (const auto& lp : tape.loops()) {
+        if (lp.body) {
+            scan_metal_math_helpers(*lp.body, need_expm1, need_log1p);
+        }
     }
 }
 
 void emit_metal_math_helpers(std::ostringstream& os, const TraceTape& tape) {
     bool need_expm1 = false;
     bool need_log1p = false;
-    for (const auto& n : tape.nodes()) {
-        if (n.op == TraceOp::Expm1) need_expm1 = true;
-        if (n.op == TraceOp::Log1p) need_log1p = true;
-    }
+    scan_metal_math_helpers(tape, need_expm1, need_log1p);
     if (need_expm1) {
         os << "static inline float steel_expm1(float x) {\n"
-           << "    return fabs(x) < 1e-4f ? (x + 0.5f * x * x + (1.0f / 6.0f) * x * x * x) : (exp(x) - 1.0f);\n"
+           << "    return fabs(x) < 1.0e-3f ? (x * (1.0f + x * (0.5f + x * (1.0f / 6.0f)))) : (exp(x) - 1.0f);\n"
            << "}\n\n";
     }
     if (need_log1p) {
         os << "static inline float steel_log1p(float x) {\n"
-           << "    return fabs(x) < 1e-4f ? (x - 0.5f * x * x + (1.0f / 3.0f) * x * x * x) : log(1.0f + x);\n"
+           << "    if (!isfinite(x)) return x < 0.0f ? NAN : x;\n"
+           << "    return fabs(x) < 1.0e-3f ? (x * (1.0f + x * (-0.5f + x * (1.0f / 3.0f)))) : log(1.0f + x);\n"
            << "}\n\n";
     }
 }
 
+bool metal_tape_inputs_fit(const TraceTape& tape, size_t expected_slots) noexcept {
+    if (tape.input_slots().size() != expected_slots) return false;
+    for (const auto& n : tape.nodes()) {
+        if (n.op == TraceOp::Input && n.input_slot >= expected_slots) return false;
+    }
+    for (const auto& lp : tape.loops()) {
+        if (lp.trip_count_input_slot != UINT32_MAX && lp.trip_count_input_slot >= expected_slots) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool world_metal_trace_eligible(const ModelData& m, const Options& opt, const WorldSpan& span) noexcept {
-    if (!span.valid || m.has_cable_joints || m.has_dahl_hysteresis || !m.closure_body_a.empty() || opt.sleep_enabled) {
+    if (!span.valid || m.has_cable_joints || m.has_dahl_hysteresis ||
+        !m.closure_body_a.empty() || opt.sleep_enabled || opt.mass_matrix_interval > 1) {
         return false;
     }
     if (span.art_end <= span.art_start || span.body_end <= span.body_start || span.dof_end <= span.dof_start) {
@@ -812,14 +1062,14 @@ std::string emit_metal_dynamics_kernel(
 ) {
     const auto& in_slots = tape.input_slots();
     const auto& out_slots = tape.output_slots();
-    if (in_slots.size() < 8 || out_slots.size() < 8) {
+    if (!metal_tape_inputs_fit(tape, 8u) || out_slots.size() != 8u) {
         return "";
     }
-    const uint32_t nq = in_slots[0].size;
-    const uint32_t nd = in_slots[1].size;
-    const uint32_t nb = in_slots[7].size;
-    const uint32_t na = out_slots[2].size / 4u;
-    const uint32_t l_stride = out_slots[6].size;
+    const uint64_t nq = in_slots[0].size;
+    const uint64_t nd = in_slots[1].size;
+    const uint64_t nb = in_slots[7].size;
+    const uint64_t na = out_slots[2].size / 4u;
+    const uint64_t l_stride = out_slots[6].size;
 
     const std::string fn = sanitize_ident(kernel_name, "steel_baked_dynamics");
     std::ostringstream os;
@@ -862,16 +1112,18 @@ std::string emit_metal_dynamics_kernel(
        << "    uint w [[thread_position_in_grid]]\n"
        << ") {\n"
        << "    if (w >= P.worldCount) return;\n"
-       << "    if (P.hasObservationTime != 0u) observationTimeOut[w] = P.dt;\n"
-       << "    const device float* q = qIn + w * " << nq << "u;\n"
-       << "    const device float* qd = qdIn + w * " << nd << "u;\n"
-       << "    const device float* tp = ctrlIn + w * " << nd << "u;\n"
-       << "    const device float* tv = ctrlIn + P.totalDofs + w * " << nd << "u;\n"
-       << "    const device float* atau = ctrlIn + 2u * P.totalDofs + w * " << nd << "u;\n"
-       << "    const device float* rad = bodyRadiusIn + w * " << nb << "u;\n"
+       << "    const ulong wu = ulong(w);\n"
+       << "    const ulong totalDofsU = ulong(P.totalDofs);\n"
+       << "    if (P.hasObservationTime != 0u) observationTimeOut[wu] = P.dt;\n"
+       << "    const device float* q = qIn + wu * " << nq << "ul;\n"
+       << "    const device float* qd = qdIn + wu * " << nd << "ul;\n"
+       << "    const device float* tp = ctrlIn + wu * " << nd << "ul;\n"
+       << "    const device float* tv = ctrlIn + totalDofsU + wu * " << nd << "ul;\n"
+       << "    const device float* atau = ctrlIn + 2ul * totalDofsU + wu * " << nd << "ul;\n"
+       << "    const device float* rad = bodyRadiusIn + wu * " << nb << "ul;\n"
        << "    float grav[3];\n"
        << "    if (P.hasWorldGravity != 0u) {\n"
-       << "        const float4 g4 = worldGravity[w * " << std::max(na, 1u) << "u];\n"
+       << "        const float4 g4 = worldGravity[wu * " << std::max<uint64_t>(na, 1u) << "ul];\n"
        << "        grav[0] = g4.x; grav[1] = g4.y; grav[2] = g4.z;\n"
        << "    } else {\n"
        << "        grav[0] = P.gx; grav[1] = P.gy; grav[2] = P.gz;\n"
@@ -879,43 +1131,27 @@ std::string emit_metal_dynamics_kernel(
        << "    float dtArr[1] = { P.dt };\n"
        << "    (void)q; (void)qd; (void)tp; (void)tv; (void)atau; (void)rad; (void)grav; (void)dtArr;\n\n";
 
+    os << "    device float* oBodyQ = bodyQOut + wu * " << (8ull * nb) << "ul;\n"
+       << "    device float* oBodyCom = bodyComOut + wu * " << (4ull * nb) << "ul;\n"
+       << "    device float* oArtOrigin = artOriginOut + wu * " << (4ull * na) << "ul;\n"
+       << "    device float* oJointS = jointSOut + wu * " << (6ull * nd) << "ul;\n"
+       << "    device float* oQdWork = qdWorkOut + wu * " << nd << "ul;\n"
+       << "    device float* oVHat = vHatOut + wu * " << nd << "ul;\n"
+       << "    device float* oL = LOut + wu * " << l_stride << "ul;\n"
+       << "    device float* oSpeed = bodySpeedOut + wu * " << nb << "ul;\n"
+       << "    (void)oBodyQ; (void)oBodyCom; (void)oArtOrigin; (void)oJointS;\n"
+       << "    (void)oQdWork; (void)oVHat; (void)oL; (void)oSpeed;\n\n";
+
     const std::vector<std::string> in_exprs = {
         "q", "qd", "tp", "tv", "atau", "grav", "dtArr", "rad"
     };
-    emit_metal_ssa_body(os, tape, in_exprs, "    ");
-
-    os << "\n    device float* oBodyQ = bodyQOut + w * " << (8u * nb) << "u;\n"
-       << "    device float* oBodyCom = bodyComOut + w * " << (4u * nb) << "u;\n"
-       << "    device float* oArtOrigin = artOriginOut + w * " << (4u * na) << "u;\n"
-       << "    device float* oJointS = jointSOut + w * " << (6u * nd) << "u;\n"
-       << "    device float* oQdWork = qdWorkOut + w * " << nd << "u;\n"
-       << "    device float* oVHat = vHatOut + w * " << nd << "u;\n"
-       << "    device float* oL = LOut + w * " << l_stride << "u;\n"
-       << "    device float* oSpeed = bodySpeedOut + w * " << nb << "u;\n"
-       << "    (void)oBodyQ; (void)oBodyCom; (void)oArtOrigin; (void)oJointS;\n"
-       << "    (void)oQdWork; (void)oVHat; (void)oL; (void)oSpeed;\n";
-
-    const auto& nodes = tape.nodes();
-    auto ref_out = [&](uint32_t id) -> std::string {
-        const TraceNode& n = nodes[id];
-        if (n.op == TraceOp::Const) return format_f32_literal(n.imm);
-        if (op_is_bool(n.op)) return "(v" + std::to_string(id) + " ? 1.0f : 0.0f)";
-        return "v" + std::to_string(id);
-    };
-
-    const char* out_ptrs[8] = {
+    const std::vector<std::string> out_exprs = {
         "oBodyQ", "oBodyCom", "oArtOrigin", "oJointS", "oQdWork", "oVHat", "oL", "oSpeed"
     };
-    for (const auto& out : tape.outputs()) {
-        if (out.slot >= 8 || out.slot == 6) continue;
-        os << "    " << out_ptrs[out.slot] << "[" << out.index << "] = " << ref_out(out.node_id) << ";\n";
-    }
-    os << "    if (P.refreshMass != 0u) {\n";
-    for (const auto& out : tape.outputs()) {
-        if (out.slot != 6) continue;
-        os << "        oL[" << out.index << "] = " << ref_out(out.node_id) << ";\n";
-    }
-    os << "    }\n}\n";
+    // Emit live-range-scheduled SSA with eager output stores so early FK/ID outputs release
+    // GPU registers before CRBA and reverse Cholesky execute.
+    emit_metal_ssa_body(os, tape, in_exprs, "    ", out_exprs, 6u, "P.refreshMass != 0u");
+    os << "}\n";
     return os.str();
 }
 
@@ -925,7 +1161,7 @@ std::string emit_metal_full_step_kernel(
 ) {
     const auto& in_slots = tape.input_slots();
     const auto& out_slots = tape.output_slots();
-    if (in_slots.size() < 7 || out_slots.size() < 2) {
+    if (!metal_tape_inputs_fit(tape, 7u) || out_slots.size() != 2u) {
         return "";
     }
     const uint32_t nq = in_slots[0].size;
@@ -962,18 +1198,20 @@ std::string emit_metal_full_step_kernel(
        << "    uint w [[thread_position_in_grid]]\n"
        << ") {\n"
        << "    if (w >= P.worldCount) return;\n"
-       << "    device float* qDev = qBuf + w * " << nq << "u;\n"
-       << "    device float* qdDev = qdBuf + w * " << nd << "u;\n"
-       << "    const device float* tp = ctrlIn + w * " << nd << "u;\n"
-       << "    const device float* tv = ctrlIn + P.totalDofs + w * " << nd << "u;\n"
-       << "    const device float* atau = ctrlIn + 2u * P.totalDofs + w * " << nd << "u;\n"
+       << "    const ulong wu = ulong(w);\n"
+       << "    const ulong totalDofsU = ulong(P.totalDofs);\n"
+       << "    device float* qDev = qBuf + wu * " << static_cast<uint64_t>(nq) << "ul;\n"
+       << "    device float* qdDev = qdBuf + wu * " << static_cast<uint64_t>(nd) << "ul;\n"
+       << "    const device float* tp = ctrlIn + wu * " << static_cast<uint64_t>(nd) << "ul;\n"
+       << "    const device float* tv = ctrlIn + totalDofsU + wu * " << static_cast<uint64_t>(nd) << "ul;\n"
+       << "    const device float* atau = ctrlIn + 2ul * totalDofsU + wu * " << static_cast<uint64_t>(nd) << "ul;\n"
        << "    float q[" << std::max(nq, 1u) << "];\n"
        << "    float qd[" << std::max(nd, 1u) << "];\n"
        << "    for (uint i = 0u; i < " << nq << "u; ++i) q[i] = qDev[i];\n"
        << "    for (uint i = 0u; i < " << nd << "u; ++i) qd[i] = qdDev[i];\n"
        << "    float grav[3];\n"
        << "    if (P.hasWorldGravity != 0u) {\n"
-       << "        const float4 g4 = worldGravity[w * P.artsPerWorld];\n"
+       << "        const float4 g4 = worldGravity[wu * ulong(P.artsPerWorld)];\n"
        << "        grav[0] = g4.x; grav[1] = g4.y; grav[2] = g4.z;\n"
        << "    } else {\n"
        << "        grav[0] = P.gx; grav[1] = P.gy; grav[2] = P.gz;\n"
@@ -982,28 +1220,14 @@ std::string emit_metal_full_step_kernel(
        << "    (void)tp; (void)tv; (void)atau; (void)grav; (void)dtArr;\n"
        << "    for (uint step = 0u; step < P.steps; ++step) {\n";
 
+    os << "        float qNext[" << std::max(nq, 1u) << "];\n"
+       << "        float qdNext[" << std::max(nd, 1u) << "];\n"
+       << "        for (uint i = 0u; i < " << nq << "u; ++i) qNext[i] = q[i];\n"
+       << "        for (uint i = 0u; i < " << nd << "u; ++i) qdNext[i] = qd[i];\n";
     const std::vector<std::string> in_exprs = {
         "q", "qd", "tp", "tv", "atau", "grav", "dtArr"
     };
-    emit_metal_ssa_body(os, tape, in_exprs, "        ");
-
-    const auto& nodes = tape.nodes();
-    auto ref_out = [&](uint32_t id) -> std::string {
-        const TraceNode& n = nodes[id];
-        if (n.op == TraceOp::Const) return format_f32_literal(n.imm);
-        if (op_is_bool(n.op)) return "(v" + std::to_string(id) + " ? 1.0f : 0.0f)";
-        return "v" + std::to_string(id);
-    };
-
-    os << "        float qNext[" << std::max(nq, 1u) << "];\n"
-       << "        float qdNext[" << std::max(nd, 1u) << "];\n";
-    for (const auto& out : tape.outputs()) {
-        if (out.slot == 0) {
-            os << "        qNext[" << out.index << "] = " << ref_out(out.node_id) << ";\n";
-        } else if (out.slot == 1) {
-            os << "        qdNext[" << out.index << "] = " << ref_out(out.node_id) << ";\n";
-        }
-    }
+    emit_metal_ssa_body(os, tape, in_exprs, "        ", {"qNext", "qdNext"});
     os << "        for (uint i = 0u; i < " << nq << "u; ++i) q[i] = qNext[i];\n"
        << "        for (uint i = 0u; i < " << nd << "u; ++i) qd[i] = qdNext[i];\n"
        << "    }\n"

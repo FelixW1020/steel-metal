@@ -8,11 +8,15 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace steel_ref {
+
+class TraceTape;
 
 /// SSA operation kinds recorded by `TraceTape` when running Steel dynamics
 /// kernels with `Scalar = TraceScalar` (symbolic expression tracing).
@@ -48,6 +52,12 @@ enum class TraceOp : uint8_t {
     Or = 28,
     Not = 29,
     Select = 30,
+    /// Hardware reciprocal square root: `1 / sqrt(a)`.
+    Rsqrt = 31,
+    /// Output `b` of opaque primitive call `calls_[a]`.
+    CallResult = 32,
+    /// Loop-carried state element `b` produced by structured loop `loops_[a]`.
+    LoopResult = 33,
 };
 
 struct TraceNode {
@@ -71,8 +81,64 @@ struct TraceOutput {
     uint32_t node_id = 0;
 };
 
-/// Append-only SSA expression DAG with on-the-fly constant folding,
-/// algebraic identity pruning (zero/one sparsity elimination), CSE, DCE,
+/// Opaque multi-input, multi-output primitive call inside a `TraceTape`
+/// (e.g., `svd3`, `eig3`, analytic contact query, or specialized small-hull SAT).
+struct TraceCall {
+    std::string callee;
+    std::vector<uint32_t> args;
+    uint32_t output_count = 0;
+};
+
+/// Structured loop region inside a `TraceTape`.
+/// `body` traces a single iteration with:
+///   - input slot 0 ("state"):     loop-carried state of size `init_state.size()`
+///   - input slot 1 ("invariant"): loop-invariant parent values of size `invariant_inputs.size()`
+///   - output slot 0 ("state_next"): updated loop-carried state of size `init_state.size()`
+struct TraceLoop {
+    std::string name;
+    uint32_t iter_count = 0;
+    /// Optional runtime trip count (if != UINT32_MAX, read from parent input[slot][index]).
+    uint32_t trip_count_input_slot = UINT32_MAX;
+    uint32_t trip_count_input_index = 0;
+    std::vector<uint32_t> init_state;
+    std::vector<uint32_t> invariant_inputs;
+    std::unique_ptr<TraceTape> body;
+
+    TraceLoop() = default;
+    TraceLoop(TraceLoop&&) noexcept = default;
+    TraceLoop& operator=(TraceLoop&&) noexcept = default;
+    TraceLoop(const TraceLoop& other);
+    TraceLoop& operator=(const TraceLoop& other);
+};
+
+/// Callback for concrete CPU evaluation of opaque `TraceCall` primitives.
+using TraceCallHandler = std::function<void(
+    const std::string& callee,
+    const double* args,
+    size_t arg_count,
+    double* outputs,
+    size_t output_count
+)>;
+
+/// Summary statistics for a `TraceTape`, including live-range register pressure estimates.
+struct TraceTapeStats {
+    size_t total_nodes = 0;
+    size_t arith_nodes = 0;
+    size_t trans_nodes = 0;
+    size_t select_nodes = 0;
+    size_t input_nodes = 0;
+    size_t const_nodes = 0;
+    size_t output_count = 0;
+    size_t loop_count = 0;
+    size_t call_count = 0;
+    size_t loop_body_nodes = 0;
+    size_t peak_live_values = 0;
+    size_t scheduled_peak_live_values = 0;
+};
+
+/// Append-only structured SSA expression DAG with on-the-fly constant folding,
+/// algebraic/trig identity pruning, `rsqrt` lowering, structured `TraceLoop`
+/// regions, opaque `TraceCall` primitives, CSE, DCE, live-range scheduling,
 /// and direct float/double evaluation.
 class TraceTape {
 public:
@@ -103,21 +169,52 @@ public:
     uint32_t make_binary(TraceOp op, uint32_t a, uint32_t b);
     uint32_t make_select(uint32_t cond, uint32_t a, uint32_t b);
 
+    /// Record an opaque multi-output primitive call and return the SSA node IDs
+    /// for its `output_count` outputs.
+    std::vector<uint32_t> make_call(
+        std::string callee,
+        const std::vector<uint32_t>& args,
+        uint32_t output_count
+    );
+
+    /// Record a structured loop region (`iter_count` iterations of `body` over
+    /// `init_state` with read-only `invariant_inputs`) and return the final
+    /// state SSA node IDs.
+    std::vector<uint32_t> make_loop(
+        std::string name,
+        uint32_t iter_count,
+        const std::vector<uint32_t>& init_state,
+        const std::vector<uint32_t>& invariant_inputs,
+        TraceTape body,
+        uint32_t trip_count_input_slot = UINT32_MAX,
+        uint32_t trip_count_input_index = 0
+    );
+
     void record_output(uint32_t slot, uint32_t index, uint32_t node_id) {
         outputs_.push_back({slot, index, node_id});
     }
 
-    /// Eliminate nodes unreachable from recorded outputs and compact IDs.
+    /// Eliminate nodes, calls, and loops unreachable from recorded outputs and compact IDs.
     void compact_dce();
 
     /// Concrete evaluation of the tape for verification against `float` / `double` reference.
-    void evaluate(const float* const* inputs, float* const* outputs) const;
-    void evaluate(const double* const* inputs, double* const* outputs) const;
+    void evaluate(
+        const float* const* inputs,
+        float* const* outputs,
+        const TraceCallHandler& call_handler = {}
+    ) const;
+    void evaluate(
+        const double* const* inputs,
+        double* const* outputs,
+        const TraceCallHandler& call_handler = {}
+    ) const;
 
     const std::vector<TraceNode>& nodes() const noexcept { return nodes_; }
     const std::vector<TraceSlot>& input_slots() const noexcept { return input_slots_; }
     const std::vector<TraceSlot>& output_slots() const noexcept { return output_slots_; }
     const std::vector<TraceOutput>& outputs() const noexcept { return outputs_; }
+    const std::vector<TraceCall>& calls() const noexcept { return calls_; }
+    const std::vector<TraceLoop>& loops() const noexcept { return loops_; }
 
     static TraceTape*& active_slot() noexcept {
         thread_local TraceTape* current = nullptr;
@@ -163,17 +260,62 @@ private:
         return true;
     }
 
+    /// Extract `(coeff, inner_id)` if `id` is `const * inner` or `inner * const` or `-inner`.
+    bool split_const_mul(uint32_t id, double& coeff, uint32_t& inner) const noexcept;
+    /// True if `id` is `trig_op(arg)^2` (allowing sign negation inside the square).
+    bool is_trig_square(uint32_t id, TraceOp trig_op, uint32_t& arg_out) const noexcept;
+    /// True if `id` is provably strictly positive (> 0) for all non-NaN inputs.
+    bool is_provably_positive(uint32_t id, int depth = 0) const noexcept;
+    /// True if `id` is provably non-negative (>= 0) for all non-NaN inputs.
+    bool is_provably_nonneg(uint32_t id, int depth = 0) const noexcept;
+
     uint32_t emit_node(const TraceNode& node);
 
     std::vector<TraceNode> nodes_;
     std::vector<TraceSlot> input_slots_;
     std::vector<TraceSlot> output_slots_;
     std::vector<TraceOutput> outputs_;
+    std::vector<TraceCall> calls_;
+    std::vector<TraceLoop> loops_;
     std::unordered_map<uint64_t, uint32_t> const_map_;
     std::unordered_map<ExprKey, uint32_t, ExprKeyHash> cse_map_;
     uint32_t zero_id_ = 0;
     uint32_t one_id_ = 1;
 };
+
+inline TraceLoop::TraceLoop(const TraceLoop& other)
+    : name(other.name),
+      iter_count(other.iter_count),
+      trip_count_input_slot(other.trip_count_input_slot),
+      trip_count_input_index(other.trip_count_input_index),
+      init_state(other.init_state),
+      invariant_inputs(other.invariant_inputs),
+      body(other.body ? std::make_unique<TraceTape>(*other.body) : nullptr) {}
+
+inline TraceLoop& TraceLoop::operator=(const TraceLoop& other) {
+    if (this == &other) return *this;
+    name = other.name;
+    iter_count = other.iter_count;
+    trip_count_input_slot = other.trip_count_input_slot;
+    trip_count_input_index = other.trip_count_input_index;
+    init_state = other.init_state;
+    invariant_inputs = other.invariant_inputs;
+    body = other.body ? std::make_unique<TraceTape>(*other.body) : nullptr;
+    return *this;
+}
+
+/// Compute a live-range-minimizing valid topological node order for `tape`.
+std::vector<uint32_t> compute_live_range_schedule(const TraceTape& tape);
+
+/// Estimate peak simultaneously live non-constant SSA values under `order`
+/// (or natural trace order when `order == nullptr`).
+size_t estimate_peak_live_values(
+    const TraceTape& tape,
+    const std::vector<uint32_t>* order = nullptr
+);
+
+/// Compute summary statistics (node breakdown + unscheduled vs scheduled peak live values).
+TraceTapeStats compute_tape_stats(const TraceTape& tape);
 
 // ── TraceBool & TraceScalar ────────────────────────────────────────────────
 

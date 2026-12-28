@@ -1074,6 +1074,124 @@ static void test_c_api_body_parent_forces_and_tools(void) {
 
         steel_ref_model_destroy(free_m);
     }
+
+    /* 3b. Tier 1-3 compiler C99 ABI: compilation hash, cost model, rolled step, solver dynamics, staged fission */
+    {
+        steel_ref_solver* c_solver = steel_ref_solver_create(m, &cfg, &err);
+        CHECK(c_solver != NULL);
+
+        steel_ref_bake_config bcfg = steel_ref_bake_config_default();
+        CHECK(bcfg.use_reverse_cholesky);
+        CHECK(bcfg.loop_rolled_pgs);
+        CHECK(bcfg.schedule_live_range);
+        CHECK(bcfg.dynamic_mask == STEEL_REF_BAKE_DYNAMIC_NONE);
+
+        uint64_t h1 = steel_ref_solver_world_compilation_hash(c_solver, 0, &bcfg);
+        bcfg.dynamic_mask = STEEL_REF_BAKE_DYNAMIC_MASS_INERTIA;
+        uint64_t h2 = steel_ref_solver_world_compilation_hash(c_solver, 0, &bcfg);
+        CHECK(h1 != 0ULL && h2 != 0ULL && h1 != h2);
+
+        bcfg.dynamic_mask = STEEL_REF_BAKE_DYNAMIC_NONE;
+        steel_ref_compilation_decision dec = steel_ref_solver_choose_compilation_plan(c_solver, 64, true, &bcfg);
+        CHECK(dec.dofs_per_world == 8);
+        CHECK(dec.strategy == STEEL_REF_COMPILE_DYNAMICS_STAGE_1T_PER_WORLD);
+
+        steel_ref_tape* wstep = steel_ref_trace_solver_world_full_step(c_solver, 0, &bcfg);
+        CHECK(wstep != NULL);
+        steel_ref_tape_stats st;
+        steel_ref_tape_get_stats(wstep, &st);
+        CHECK(st.total_nodes > 0u);
+        CHECK(st.scheduled_peak_live_values <= st.peak_live_values);
+        size_t msl_len = steel_ref_tape_emit_metal_world_step(wstep, "c_wstep", 9, 8, true, NULL, 0);
+        CHECK(msl_len > 200u);
+
+        /* Negative dimension guards on metal world step emitter */
+        CHECK(steel_ref_tape_emit_metal_world_step(wstep, "neg", -1, 8, true, NULL, 0) == 0u);
+        CHECK(steel_ref_tape_emit_metal_world_step(wstep, "neg", 9, -1, true, NULL, 0) == 0u);
+        CHECK(steel_ref_tape_emit_metal_world_step(NULL, "neg", 9, 8, true, NULL, 0) == 0u);
+        steel_ref_tape_destroy(wstep);
+
+        /* Standalone world dynamics trace & Metal emitter */
+        steel_ref_tape* wdyn = steel_ref_trace_solver_world_dynamics(c_solver, 0, &bcfg);
+        CHECK(wdyn != NULL);
+        if (wdyn != NULL) {
+            steel_ref_tape_stats wdst;
+            steel_ref_tape_get_stats(wdyn, &wdst);
+            CHECK(wdst.total_nodes > 0u);
+            /* World 0 has 2-DOF chain (3 lnz) + 6-DOF free box (21 lnz) = 24 lnz */
+            size_t wdyn_len = steel_ref_tape_emit_metal_world_dynamics(wdyn, "c_wdyn", 9, 8, 3, 24, true, NULL, 0);
+            CHECK(wdyn_len > 200u);
+            char* wdyn_buf = (char*)malloc(wdyn_len + 1u);
+            CHECK(wdyn_buf != NULL);
+            if (wdyn_buf != NULL) {
+                size_t wdyn_written = steel_ref_tape_emit_metal_world_dynamics(
+                    wdyn, "c_wdyn", 9, 8, 3, 24, true, wdyn_buf, wdyn_len + 1u);
+                CHECK(wdyn_written == wdyn_len);
+                CHECK(wdyn_buf[wdyn_len] == '\0');
+                CHECK(strstr(wdyn_buf, "c_wdyn_dynamics_aos") != NULL);
+                CHECK(strstr(wdyn_buf, "c_wdyn_dynamics_soa") != NULL);
+                free(wdyn_buf);
+            }
+            /* Negative dimension guards on metal world dynamics emitter */
+            CHECK(steel_ref_tape_emit_metal_world_dynamics(wdyn, "neg", -1, 8, 3, 24, true, NULL, 0) == 0u);
+            CHECK(steel_ref_tape_emit_metal_world_dynamics(wdyn, "neg", 9, -1, 3, 24, true, NULL, 0) == 0u);
+            CHECK(steel_ref_tape_emit_metal_world_dynamics(wdyn, "neg", 9, 8, -1, 24, true, NULL, 0) == 0u);
+            CHECK(steel_ref_tape_emit_metal_world_dynamics(wdyn, "neg", 9, 8, 3, -1, true, NULL, 0) == 0u);
+            CHECK(steel_ref_tape_emit_metal_world_dynamics(NULL, "neg", 9, 8, 3, 24, true, NULL, 0) == 0u);
+            steel_ref_tape_destroy(wdyn);
+        }
+
+        steel_ref_solver_dynamics_trace* sdyn = steel_ref_trace_solver_world_dynamics_layout(c_solver, 0, &bcfg);
+        CHECK(sdyn != NULL);
+        steel_ref_tape_stats dst;
+        steel_ref_solver_dynamics_trace_stats(sdyn, &dst);
+        CHECK(dst.total_nodes > 0u);
+        size_t dyn_msl_len = steel_ref_solver_dynamics_trace_emit_metal(sdyn, "c_sdyn", NULL, 0);
+        CHECK(dyn_msl_len > 200u);
+        steel_ref_solver_dynamics_trace_destroy(sdyn);
+
+        steel_ref_staged_dynamics* staged = steel_ref_trace_solver_world_staged_dynamics(c_solver, 0, &bcfg);
+        CHECK(staged != NULL);
+        steel_ref_tape_stats s0, s1;
+        int32_t hnz = 0, lnz = 0;
+        steel_ref_staged_dynamics_stats(staged, &s0, &s1, &hnz, &lnz);
+        CHECK(hnz > 0 && hnz == lnz);
+        CHECK(s0.total_nodes > 0u && s1.total_nodes > 0u);
+        size_t stg_msl_len = steel_ref_staged_dynamics_emit_metal(staged, "c_stg", true, NULL, 0);
+        CHECK(stg_msl_len > 200u);
+        steel_ref_staged_dynamics_destroy(staged);
+
+        /* Null / OOB / ineligible guards across C ABI */
+        CHECK(steel_ref_solver_world_compilation_hash(NULL, 0, &bcfg) == 0ULL);
+        CHECK(steel_ref_solver_world_compilation_hash(c_solver, -1, &bcfg) == 0ULL);
+        CHECK(steel_ref_solver_world_compilation_hash(c_solver, 999, &bcfg) == 0ULL);
+        CHECK(steel_ref_trace_solver_world_full_step(c_solver, -1, &bcfg) == NULL);
+        CHECK(steel_ref_trace_solver_world_full_step(c_solver, 999, &bcfg) == NULL);
+        CHECK(steel_ref_trace_solver_world_dynamics(c_solver, -1, &bcfg) == NULL);
+        CHECK(steel_ref_trace_solver_world_dynamics(c_solver, 999, &bcfg) == NULL);
+        CHECK(steel_ref_trace_solver_world_dynamics_layout(c_solver, -1, &bcfg) == NULL);
+        CHECK(steel_ref_trace_solver_world_dynamics_layout(c_solver, 999, &bcfg) == NULL);
+        CHECK(steel_ref_trace_solver_world_staged_dynamics(c_solver, -1, &bcfg) == NULL);
+        CHECK(steel_ref_trace_solver_world_staged_dynamics(c_solver, 999, &bcfg) == NULL);
+
+        /* Dynamic mask != 0 cleanly returns NULL for layout & staged traces */
+        bcfg.dynamic_mask = STEEL_REF_BAKE_DYNAMIC_MASS_INERTIA;
+        CHECK(steel_ref_trace_solver_world_dynamics_layout(c_solver, 0, &bcfg) == NULL);
+        CHECK(steel_ref_trace_solver_world_staged_dynamics(c_solver, 0, &bcfg) == NULL);
+
+        /* steel_ref_staged_dynamics_stats(NULL, ...) zeroes all out-params */
+        s0.total_nodes = 123u;
+        s1.total_nodes = 456u;
+        hnz = 77;
+        lnz = 88;
+        steel_ref_staged_dynamics_stats(NULL, &s0, &s1, &hnz, &lnz);
+        CHECK(s0.total_nodes == 0u);
+        CHECK(s1.total_nodes == 0u);
+        CHECK(hnz == 0);
+        CHECK(lnz == 0);
+
+        steel_ref_solver_destroy(c_solver);
+    }
 #endif
 
     /* 4. Verify steel_ref_get_body_parent_forces on hanging chains in both worlds */

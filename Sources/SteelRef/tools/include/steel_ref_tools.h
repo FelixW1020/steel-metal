@@ -13,6 +13,8 @@ extern "C" {
 /* ── Opaque Handles ─────────────────────────────────────────────────────── */
 
 typedef struct steel_ref_tape steel_ref_tape;
+typedef struct steel_ref_solver_dynamics_trace steel_ref_solver_dynamics_trace;
+typedef struct steel_ref_staged_dynamics steel_ref_staged_dynamics;
 
 /* ── Enums (ABI-aligned with steel_ref C++ Specialization & Codegen) ────── */
 
@@ -37,8 +39,60 @@ typedef enum steel_ref_stage_id {
 typedef enum steel_ref_codegen_target {
     STEEL_REF_CODEGEN_CPP20 = 0,
     STEEL_REF_CODEGEN_METAL_SL = 1,
-    STEEL_REF_CODEGEN_CUDA = 2
+    STEEL_REF_CODEGEN_CUDA = 2,
+    STEEL_REF_CODEGEN_CPP20_SIMD = 3
 } steel_ref_codegen_target;
+
+typedef enum steel_ref_bake_dynamic_mask {
+    STEEL_REF_BAKE_DYNAMIC_NONE = 0,
+    STEEL_REF_BAKE_DYNAMIC_MASS_INERTIA = 1 << 0,
+    STEEL_REF_BAKE_DYNAMIC_DRIVES = 1 << 1,
+    STEEL_REF_BAKE_DYNAMIC_LIMITS = 1 << 2,
+    STEEL_REF_BAKE_DYNAMIC_DAMPING = 1 << 3
+} steel_ref_bake_dynamic_mask;
+
+typedef enum steel_ref_compilation_strategy {
+    STEEL_REF_COMPILE_FALLBACK_GENERAL = 0,
+    STEEL_REF_COMPILE_FULL_STEP_1T_PER_WORLD = 1,
+    STEEL_REF_COMPILE_DYNAMICS_STAGE_1T_PER_WORLD = 2,
+    STEEL_REF_COMPILE_STAGED_DYNAMICS = 3
+} steel_ref_compilation_strategy;
+
+/* ── Configuration & Statistics Structs ─────────────────────────────────── */
+
+typedef struct steel_ref_bake_config {
+    bool use_reverse_cholesky;
+    bool loop_rolled_pgs;
+    bool schedule_live_range;
+    uint32_t dynamic_mask;
+    int32_t fission_dof_threshold;
+    int32_t fission_live_threshold;
+} steel_ref_bake_config;
+
+typedef struct steel_ref_tape_stats {
+    size_t total_nodes;
+    size_t arith_nodes;
+    size_t trans_nodes;
+    size_t select_nodes;
+    size_t input_nodes;
+    size_t const_nodes;
+    size_t output_count;
+    size_t loop_count;
+    size_t call_count;
+    size_t loop_body_nodes;
+    size_t peak_live_values;
+    size_t scheduled_peak_live_values;
+} steel_ref_tape_stats;
+
+typedef struct steel_ref_compilation_decision {
+    int32_t strategy;
+    int32_t dofs_per_world;
+    int32_t world_count;
+    size_t estimated_nodes;
+    size_t estimated_peak_live;
+} steel_ref_compilation_decision;
+
+steel_ref_bake_config steel_ref_bake_config_default(void);
 
 /* ── Stage Hook Callback Signature ──────────────────────────────────────── */
 
@@ -56,22 +110,17 @@ steel_ref_tape* steel_ref_trace_articulation_fk(
     int32_t art
 );
 
-/* Traces forward kinematics directly from a solver's live authoritative model. */
 steel_ref_tape* steel_ref_trace_solver_articulation_fk(
     const steel_ref_solver* solver,
     int32_t art
 );
 
-/* Traces unconstrained articulation dynamics with runtime `dt` as an explicit
- * symbolic input slot `dt[1]`. */
 steel_ref_tape* steel_ref_trace_articulation_dynamics(
     const steel_ref_model* model,
     const steel_ref_options* opt,
     int32_t art
 );
 
-/* Traces unconstrained articulation dynamics directly from a solver's live
- * authoritative model and options. */
 steel_ref_tape* steel_ref_trace_solver_articulation_dynamics(
     const steel_ref_solver* solver,
     int32_t art
@@ -91,11 +140,81 @@ steel_ref_tape* steel_ref_trace_solver_world_metal_full_step(
     int32_t world
 );
 
+steel_ref_tape* steel_ref_trace_solver_world_full_step(
+    const steel_ref_solver* solver,
+    int32_t world,
+    const steel_ref_bake_config* config
+);
+
+steel_ref_tape* steel_ref_trace_solver_world_dynamics(
+    const steel_ref_solver* solver,
+    int32_t world,
+    const steel_ref_bake_config* config
+);
+
+steel_ref_solver_dynamics_trace* steel_ref_trace_solver_world_dynamics_layout(
+    const steel_ref_solver* solver,
+    int32_t world,
+    const steel_ref_bake_config* config
+);
+
+size_t steel_ref_solver_dynamics_trace_emit_metal(
+    const steel_ref_solver_dynamics_trace* trace,
+    const char* prefix,
+    char* out_buf,
+    size_t out_buf_cap
+);
+
+void steel_ref_solver_dynamics_trace_stats(
+    const steel_ref_solver_dynamics_trace* trace,
+    steel_ref_tape_stats* out_stats
+);
+
+void steel_ref_solver_dynamics_trace_destroy(
+    steel_ref_solver_dynamics_trace* trace
+);
+
+steel_ref_staged_dynamics* steel_ref_trace_solver_world_staged_dynamics(
+    const steel_ref_solver* solver,
+    int32_t world,
+    const steel_ref_bake_config* config
+);
+
+size_t steel_ref_staged_dynamics_emit_metal(
+    const steel_ref_staged_dynamics* plan,
+    const char* prefix,
+    bool schedule_live_range,
+    char* out_buf,
+    size_t out_buf_cap
+);
+
+void steel_ref_staged_dynamics_stats(
+    const steel_ref_staged_dynamics* plan,
+    steel_ref_tape_stats* out_stage0_stats,
+    steel_ref_tape_stats* out_stage1_stats,
+    int32_t* out_hnz_count,
+    int32_t* out_lnz_count
+);
+
+void steel_ref_staged_dynamics_destroy(steel_ref_staged_dynamics* plan);
+
+uint64_t steel_ref_solver_world_compilation_hash(
+    const steel_ref_solver* solver,
+    int32_t world,
+    const steel_ref_bake_config* config
+);
+
+steel_ref_compilation_decision steel_ref_solver_choose_compilation_plan(
+    const steel_ref_solver* solver,
+    int32_t world_count,
+    bool has_dynamic_contacts,
+    const steel_ref_bake_config* config
+);
+
 size_t steel_ref_tape_node_count(const steel_ref_tape* tape);
 size_t steel_ref_tape_output_count(const steel_ref_tape* tape);
+void steel_ref_tape_get_stats(const steel_ref_tape* tape, steel_ref_tape_stats* out_stats);
 
-/* Returns required character count (excluding NUL), writing NUL-terminated
- * source if out_buf != NULL and out_buf_cap > 0. */
 size_t steel_ref_tape_emit_code(
     const steel_ref_tape* tape,
     const char* function_name,
@@ -121,11 +240,31 @@ size_t steel_ref_tape_emit_metal_full_step_kernel(
     size_t out_buf_cap
 );
 
+size_t steel_ref_tape_emit_metal_world_step(
+    const steel_ref_tape* tape,
+    const char* prefix,
+    int32_t nq,
+    int32_t nd,
+    bool schedule_live_range,
+    char* out_buf,
+    size_t out_buf_cap
+);
+
+size_t steel_ref_tape_emit_metal_world_dynamics(
+    const steel_ref_tape* tape,
+    const char* prefix,
+    int32_t nq,
+    int32_t nd,
+    int32_t nb,
+    int32_t lnz_count,
+    bool schedule_live_range,
+    char* out_buf,
+    size_t out_buf_cap
+);
+
 void steel_ref_tape_destroy(steel_ref_tape* tape);
 
 /* ── Specialization Registry & Differential Verifier Controls ───────────── */
-/* Note: `steel_ref_registry_create` and `steel_ref_registry_destroy` live in
- * `steel_ref_base.h`. */
 
 int32_t steel_ref_registry_register_stage_hook(
     steel_ref_registry* reg,
@@ -142,7 +281,6 @@ int32_t steel_ref_registry_register_baked_articulation(
     bool by_morphology_hash
 );
 
-/* Bakes and registers directly from a solver's live authoritative model and options. */
 int32_t steel_ref_registry_register_baked_solver_articulation(
     steel_ref_registry* reg,
     const steel_ref_solver* solver,
