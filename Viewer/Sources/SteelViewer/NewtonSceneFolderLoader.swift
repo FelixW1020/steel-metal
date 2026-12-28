@@ -29,7 +29,9 @@ enum NewtonSceneFolderLoader {
             }
             let images = try textures(of: scene, folder: scene.folder)
             var content: SimulationContent
-            if mode == .colored && scene.coloredResponse == .propagation {
+            if mode == .colored
+                && scene.coloredResponse(preferPropagation: request.preferColoredPropagation) == .propagation
+            {
                 guard request.worlds == 1 else {
                     throw ViewerError.invalidArgument("colored propagation requires one world")
                 }
@@ -102,7 +104,10 @@ enum NewtonSceneFolderLoader {
         var input = try ColoredSceneInput(newtonScene: scene)
         notes += input.issues.map(\.description)
         // Without its controller the scene's drives hold the targets it starts with.
-        if !request.runsController { input.bakedTargets = nil }
+        if !request.runsController {
+            input.bakedTargets = nil
+            input.control = nil
+        }
         // Rebuild contacts at every substep during playback of exported scenes.
         var content = SimulationContent(
             name: scene.folder.lastPathComponent, scene: input, visuals: visuals, collisionVisuals: collisionVisuals, notes: notes,

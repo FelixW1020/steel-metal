@@ -125,9 +125,10 @@ final class SceneFolderTests: XCTestCase {
 
     func testSceneFolderPlaysItsBakedTargetsPerSubstep() throws {
         let content = try Fixtures.folder(Fixtures.sceneIO("synthetic_driven"))
-        let playback = try XCTUnwrap(content.controller as? BakedTargetPlayback)
+        let fader = try XCTUnwrap(content.controller as? FaderController)
+        let playback = try XCTUnwrap(fader.baked)
         XCTAssertEqual(content.controlSubsteps, 1)
-        XCTAssertTrue(content.notes.contains { $0.contains("control") }, "the unsupported fader is reported")
+        XCTAssertFalse(content.notes.contains { $0.contains("control") }, "fader is now supported")
         let session = try SimulationSession(content: content, backend: .cpu)
         try session.step()
         // The last control step of frame 0 started one substep before the frame's end.
@@ -329,5 +330,99 @@ final class SceneFolderTests: XCTestCase {
         try session.grab(MouseSpring(body: 0, localAnchor: .zero, target: SIMD3<Float>(0, 0, 1.5)))
         try session.step(frames: 1)
         XCTAssertEqual(session.frame, 1)
+    }
+
+    func testFaderControllerReadsLiveSliderStateAcrossSubsteps() throws {
+        // Two independent 1-DOF joints: prismatic slider (q[0]) and revolute wheel (dof 1).
+        let sliderBody = SteelBody(mass: 1, inertia: F3(repeating: 0.01))
+        let wheelBody = SteelBody(mass: 1, inertia: F3(repeating: 0.01))
+        let sliderJoint = SteelJoint(
+            type: .prismatic, parent: -1, child: 0,
+            parentAnchor: Transform(position: .zero, rotation: Quat(real: 1, imag: .zero)),
+            axis: F3(1, 0, 0))
+        let wheelJoint = SteelJoint(
+            type: .revolute, parent: -1, child: 0,
+            parentAnchor: Transform(position: F3(0, 1, 0), rotation: Quat(real: 1, imag: .zero)),
+            axis: F3(0, 0, 1))
+        let model = SteelModel(
+            articulations: [
+                SteelArticulation(bodies: [sliderBody], joints: [sliderJoint]),
+                SteelArticulation(bodies: [wheelBody], joints: [wheelJoint]),
+            ],
+            worlds: 1)
+        var initialState = SteelState(model: model)
+        initialState.q[0] = 0.12
+        initialState.qd[0] = 0.6
+
+        let fader = FaderController(faderCoordinate: 0, wheelDof: 1, travel: 0.24, maxSpeed: 6.0, baked: nil)
+        XCTAssertTrue(fader.requiresPerSubstepState, "fader must read live slider q on each substep")
+
+        let options = SteelOptions()
+        let visuals = VisualScene(bodiesPerWorld: 2, shapes: [], camera: VisualCamera(target: .zero, distance: 3), showsGround: false)
+        let content = SimulationContent(
+            name: "fader_live", model: model, initialState: initialState, options: options,
+            capacity: SteelCapacity(), frameDt: 1.0 / 60, substeps: 4, controlSubsteps: 1,
+            controller: fader, visuals: visuals, notes: [])
+
+        let session = try SimulationSession(content: content, backend: .metal)
+        try session.step()
+        // At frame start q = 0.12 -> targetVel = 3.0. With qd = 0.6 over 3 substeps (0.0125 s),
+        // q advances to ~0.1275, so the final substep's target velocity must exceed 3.0.
+        XCTAssertGreaterThan(session.state.targetVel[1], 3.1,
+            "final substep wheel target should track the moving slider instead of staying frozen at 3.0")
+    }
+
+    func testGalleryPreferColoredPropagationAndNoControllerClearsFader() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("steel_gallery_override_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // Copy synthetic_driven and author articulated_contact_response=immediate (no solve_mode)
+        // plus a fader control block.
+        let src = Fixtures.sceneIO("synthetic_driven")
+        for file in try FileManager.default.contentsOfDirectory(atPath: src.path) {
+            try FileManager.default.copyItem(
+                at: src.appendingPathComponent(file),
+                to: tmp.appendingPathComponent(file))
+        }
+        let jsonURL = tmp.appendingPathComponent("scene.json")
+        var doc = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: try Data(contentsOf: jsonURL)) as? [String: Any])
+        var solver = (doc["solver"] as? [String: Any]) ?? [:]
+        solver["articulated_contact_response"] = "immediate"
+        solver.removeValue(forKey: "solve_mode")
+        doc["solver"] = solver
+        doc["visuals"] = []
+        doc["control"] = ["type": "fader", "fader_q": 0, "wheel_v": 1, "travel": 0.24, "max_speed": 6.0]
+        try JSONSerialization.data(withJSONObject: doc).write(to: jsonURL)
+
+        // Default colored load honors authored immediate response.
+        let defaultReq = ContentLoadRequest(url: tmp)
+        let defaultContent = try NewtonSceneFolderLoader.load(defaultReq, mode: .colored)
+        if case .model = defaultContent.source {
+            XCTAssertEqual(defaultContent.articulatedContactResponse, .immediate)
+        } else {
+            XCTFail("non-gallery colored load should honor authored articulated_contact_response=immediate")
+        }
+
+        // Gallery override explicitly prefers colored propagation and preserves GPU fader when enabled.
+        var galleryReq = ContentLoadRequest(url: tmp)
+        galleryReq.preferColoredPropagation = true
+        let galleryEnabled = try NewtonSceneFolderLoader.load(galleryReq, mode: .colored)
+        guard case .scene(let enabledInput) = galleryEnabled.source else {
+            return XCTFail("gallery override should route to colored propagation")
+        }
+        XCTAssertNotNil(enabledInput.control, "colored fader control should be active when runsController=true")
+
+        // --no-controller clears both bakedTargets and GPU control on the colored path.
+        var noCtrlReq = galleryReq
+        noCtrlReq.runsController = false
+        let galleryDisabled = try NewtonSceneFolderLoader.load(noCtrlReq, mode: .colored)
+        guard case .scene(let disabledInput) = galleryDisabled.source else {
+            return XCTFail("gallery override should route to colored propagation")
+        }
+        XCTAssertNil(disabledInput.bakedTargets)
+        XCTAssertNil(disabledInput.control, "runsController=false must clear GPU fader control too")
     }
 }

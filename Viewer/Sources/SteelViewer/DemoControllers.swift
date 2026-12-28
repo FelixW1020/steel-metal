@@ -211,8 +211,6 @@ final class FaderController: Controller {
         )
     }
 
-    var requiresPerSubstepState: Bool { false }
-
     func prepare(for layout: ControlLayout) throws {
         try baked?.prepare(for: layout)
         try layout.validate(dofs: [wheelDof], for: "fader")
