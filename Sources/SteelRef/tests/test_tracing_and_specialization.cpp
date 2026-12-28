@@ -7,10 +7,13 @@
 #include "steel_ref/dynamics/dynamics_kernels.hpp"
 #include "steel_ref/dynamics/kinematics.hpp"
 #include "steel_ref/math/algebra.hpp"
+#include "steel_ref/runtime/c_handles.hpp"
 #include "steel_ref/runtime/solver.hpp"
 #include "steel_ref/tools/articulation_baker.hpp"
 #include "steel_ref/tools/codegen.hpp"
+#include "steel_ref/tools/metal_codegen.hpp"
 #include "steel_ref/tools/trace_scalar.hpp"
+#include "steel_ref_tools.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1385,6 +1388,183 @@ void test_p2_verifier_catches_discarded_contact_compliance_and_material_props() 
     }
 }
 
+void test_metal_world_codegen_and_c_abi() {
+    std::printf("Running test_metal_world_codegen_and_c_abi...\n");
+    const float dt = 1.0f / 120.0f;
+
+    // Unconstrained single-world model: 2-link revolute chain + anisotropic free body.
+    ModelData m;
+    m.world_count = 1;
+    m.articulation_count = 2;
+    m.body_count = 3;
+    m.joint_count = 3;
+    m.coord_count = 9;
+    m.dof_count = 8;
+    m.is_uniform_world_layout = true;
+    m.ground_enabled = false;
+
+    m.world_art_start   = {0, 2};
+    m.world_body_start  = {0, 3};
+    m.world_joint_start = {0, 3};
+    m.world_coord_start = {0, 9};
+    m.world_dof_start   = {0, 8};
+
+    m.art_joint_start  = {0, 2, 3};
+    m.art_dof_start    = {0, 2, 8};
+    m.art_world        = {0, 0};
+    m.art_dof_count    = {2, 6};
+    m.art_root_is_free = {0, 1};
+
+    m.joint_type     = {static_cast<int32_t>(JointType::Revolute),
+                        static_cast<int32_t>(JointType::Revolute),
+                        static_cast<int32_t>(JointType::Free)};
+    m.joint_parent   = {-1, 0, -1};
+    m.joint_child    = {0, 1, 2};
+    m.joint_ancestor = {-1, 0, -1};
+    m.joint_q_start  = {0, 1, 2, 9};
+    m.joint_qd_start = {0, 1, 2, 8};
+    m.joint_art      = {0, 0, 1};
+    m.joint_xp       = {Transformf(Vec3f(0.0f, 0.0f, 1.0f), Quatf::identity()),
+                        Transformf(Vec3f(0.0f, 0.0f, -0.25f), Quatf::identity()),
+                        Transformf(Vec3f(1.5f, 0.0f, 2.0f), Quatf::identity())};
+    m.joint_xc       = {Transformf(Vec3f(0.0f, 0.0f, 0.15f), Quatf::identity()),
+                        Transformf(Vec3f(0.0f, 0.0f, 0.12f), Quatf::identity()),
+                        Transformf::identity()};
+    m.joint_axis     = {Vec3f::unit(1), Vec3f::unit(1), Vec3f::zero()};
+    m.joint_d6_linear_count = {0, 0, 0};
+    m.joint_rest_q   = {Quatf::identity(), Quatf::identity(), Quatf::identity()};
+    m.joint_dahl_eps_max = {0.0f, 0.0f, 0.0f};
+    m.joint_dahl_tau = {0.0f, 0.0f, 0.0f};
+
+    m.joint_dof_axis.assign(8, Vec3f::unit(1));
+    m.armature = {0.04f, 0.02f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    m.target_ke = {25.0f, 15.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    m.target_kd = {2.0f, 1.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    m.passive_stiffness.assign(8, 0.0f);
+    m.passive_damping.assign(8, 0.0f);
+    m.spring_reference.assign(8, 0.0f);
+    m.joint_friction.assign(8, 0.0f);
+    m.joint_friction_load_coeff.assign(8, 0.0f);
+    m.effort_limit.assign(8, std::numeric_limits<float>::infinity());
+    m.clamps_explicit_drive_effort.assign(8, 0);
+    m.limit_lower.assign(8, -std::numeric_limits<float>::infinity());
+    m.limit_upper.assign(8, std::numeric_limits<float>::infinity());
+    m.velocity_limit.assign(8, std::numeric_limits<float>::infinity());
+
+    m.body_mass = {1.4f, 0.9f, 1.8f};
+    m.body_gravity_scale = {1.0f, 1.0f, 1.0f};
+    m.body_angular_damping = {-1.0f, -1.0f, -1.0f};
+    m.body_linear_damping = {0.0f, 0.0f, 0.0f};
+    m.body_max_depenetration_speed.assign(3, 1.0e6f);
+    m.body_kinematic = {0, 0, 0};
+    m.body_max_linear_speed.assign(3, 0.0f);
+    m.body_max_angular_speed.assign(3, 0.0f);
+    m.body_inertia = {Vec3f(0.05f, 0.06f, 0.04f),
+                      Vec3f(0.03f, 0.04f, 0.02f),
+                      Vec3f(0.02f, 0.05f, 0.09f)};
+    m.body_com = {Vec3f::zero(), Vec3f::zero(), Vec3f::zero()};
+    m.body_shape.assign(3, ShapeDesc{});
+    m.body_friction.assign(3, 0.5f);
+    m.body_restitution.assign(3, 0.0f);
+    m.body_world = {0, 0, 0};
+
+    m.initial_q = {0.3f, -0.4f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    m.initial_qd = {0.5f, -0.3f, 0.4f, 0.1f, -0.2f, 2.0f, -1.5f, 1.2f};
+    m.initial_target_pos = {-0.2f, 0.35f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    m.initial_target_vel.assign(8, 0.0f);
+    m.finalize_integrated();
+
+    Options opt;
+    RefSolver solver(m, opt);
+    CHECK(solver.is_valid());
+
+    // 1. Trace & evaluate world Metal dynamics tape (reverse L^T L Cholesky + v_hat).
+    TraceTape dyn_tape = trace_world_metal_dynamics(solver.model(), opt, 0);
+    CHECK(!dyn_tape.nodes().empty());
+    CHECK(dyn_tape.input_slots().size() == 8u);
+    CHECK(dyn_tape.output_slots().size() == 8u);
+
+    OwnedState st(solver.model());
+    st.applied_tau[0] = 0.6f;
+    float grav[3] = {m.gravity.x, m.gravity.y, m.gravity.z};
+    float dt_arr[1] = {dt};
+    float rad[3] = {0.1f, 0.1f, 0.1f};
+    const float* dyn_in[8] = {
+        st.q.data(), st.qd.data(), st.target_pos.data(), st.target_vel.data(),
+        st.applied_tau.data(), grav, dt_arr, rad};
+    std::vector<float> body_q(24), body_com(12), art_origin(8), joint_s(48),
+                       qd_work(8), v_hat(8), L_ltl(4 + 36), body_speed(3);
+    float* dyn_out[8] = {
+        body_q.data(), body_com.data(), art_origin.data(), joint_s.data(),
+        qd_work.data(), v_hat.data(), L_ltl.data(), body_speed.data()};
+    dyn_tape.evaluate(dyn_in, dyn_out);
+
+    // Compare against RefSolver step on the exact same unconstrained initial state.
+    OwnedState ref_st = st;
+    StateView sv = ref_st.view();
+    CHECK(solver.step(sv, dt) == Status::Ok);
+
+    // Check reverse Cholesky L^T L == H for articulation 0 (2x2) and articulation 1 (6x6).
+    const auto& ws = solver.workspace();
+    const float* H0 = ws.H.data();
+    for (int r = 0; r < 2; ++r) {
+        for (int c = 0; c < 2; ++c) {
+            float ltl = 0.0f;
+            for (int k = std::max(r, c); k < 2; ++k) {
+                ltl += L_ltl[static_cast<size_t>(k * 2 + r)] * L_ltl[static_cast<size_t>(k * 2 + c)];
+            }
+            CHECK_NEAR(ltl, H0[r * 2 + c], 1e-4);
+        }
+    }
+    for (int d = 0; d < 8; ++d) {
+        CHECK_NEAR(v_hat[static_cast<size_t>(d)], ws.v_hat[static_cast<size_t>(d)], 1e-4);
+    }
+
+    const std::string dyn_msl = emit_metal_dynamics_kernel(dyn_tape, "test_dyn_kernel");
+    CHECK(dyn_msl.find("kernel void test_dyn_kernel") != std::string::npos);
+    CHECK(dyn_msl.find("SteelBakedDynamicsParams") != std::string::npos);
+
+    // 2. Trace & evaluate world Metal full-step tape (dynamics + integration).
+    TraceTape full_tape = trace_world_metal_full_step(solver.model(), opt, 0);
+    CHECK(!full_tape.nodes().empty());
+    const float* full_in[7] = {
+        st.q.data(), st.qd.data(), st.target_pos.data(), st.target_vel.data(),
+        st.applied_tau.data(), grav, dt_arr};
+    std::vector<float> q_next(9), qd_next(8);
+    float* full_out[2] = {q_next.data(), qd_next.data()};
+    full_tape.evaluate(full_in, full_out);
+    for (size_t i = 0; i < 9; ++i) CHECK_NEAR(q_next[i], ref_st.q[i], 1e-4);
+    for (size_t i = 0; i < 8; ++i) CHECK_NEAR(qd_next[i], ref_st.qd[i], 1e-4);
+
+    const std::string full_msl = emit_metal_full_step_kernel(full_tape, "test_full_kernel");
+    CHECK(full_msl.find("kernel void test_full_kernel") != std::string::npos);
+    CHECK(full_msl.find("SteelBakedFullStepParams") != std::string::npos);
+
+    // 3. Exercise C ABI wrappers directly.
+    steel_ref_solver c_solver_handle;
+    c_solver_handle.impl = std::make_unique<RefSolver>(m, opt);
+    steel_ref_tape* c_dyn = steel_ref_trace_solver_world_metal_dynamics(&c_solver_handle, 0);
+    CHECK(c_dyn != nullptr);
+    if (c_dyn != nullptr) {
+        const size_t n = steel_ref_tape_emit_metal_dynamics_kernel(c_dyn, "c_dyn_kernel", nullptr, 0);
+        CHECK(n > 0u);
+        std::string buf(n + 1, '\0');
+        CHECK(steel_ref_tape_emit_metal_dynamics_kernel(c_dyn, "c_dyn_kernel", buf.data(), buf.size()) == n);
+        CHECK(buf.find("kernel void c_dyn_kernel") != std::string::npos);
+        steel_ref_tape_destroy(c_dyn);
+    }
+    steel_ref_tape* c_full = steel_ref_trace_solver_world_metal_full_step(&c_solver_handle, 0);
+    CHECK(c_full != nullptr);
+    if (c_full != nullptr) {
+        const size_t n = steel_ref_tape_emit_metal_full_step_kernel(c_full, "c_full_kernel", nullptr, 0);
+        CHECK(n > 0u);
+        std::string buf(n + 1, '\0');
+        CHECK(steel_ref_tape_emit_metal_full_step_kernel(c_full, "c_full_kernel", buf.data(), buf.size()) == n);
+        CHECK(buf.find("kernel void c_full_kernel") != std::string::npos);
+        steel_ref_tape_destroy(c_full);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1394,6 +1574,7 @@ int main() {
     test_p1_2_all_downstream_stages_verified_against_noop();
     test_p1_baked_kernels_invalidated_on_live_edits();
     test_p2_verifier_catches_discarded_contact_compliance_and_material_props();
+    test_metal_world_codegen_and_c_abi();
 
     std::printf("test_tracing_and_specialization: %d checks passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

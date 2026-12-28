@@ -77,6 +77,20 @@ steel_ref_tape* steel_ref_trace_solver_articulation_dynamics(
     int32_t art
 );
 
+/* Traces a full world's Metal-ABI fused dynamics stage (reverse L^T L Cholesky,
+ * body poses, COMs, motion subspace, v_hat, L, and body speeds). */
+steel_ref_tape* steel_ref_trace_solver_world_metal_dynamics(
+    const steel_ref_solver* solver,
+    int32_t world
+);
+
+/* Traces a full world's unconstrained fused substep (dynamics + integration) for
+ * 1-thread-per-world Metal rollout execution. */
+steel_ref_tape* steel_ref_trace_solver_world_metal_full_step(
+    const steel_ref_solver* solver,
+    int32_t world
+);
+
 size_t steel_ref_tape_node_count(const steel_ref_tape* tape);
 size_t steel_ref_tape_output_count(const steel_ref_tape* tape);
 
@@ -87,6 +101,22 @@ size_t steel_ref_tape_emit_code(
     const char* function_name,
     int32_t target,
     bool single_precision,
+    char* out_buf,
+    size_t out_buf_cap
+);
+
+/* Emits a standalone Metal compute kernel matching `SteelMetalDynamicsEncoder`. */
+size_t steel_ref_tape_emit_metal_dynamics_kernel(
+    const steel_ref_tape* tape,
+    const char* kernel_name,
+    char* out_buf,
+    size_t out_buf_cap
+);
+
+/* Emits a standalone Metal compute kernel matching `SteelMetalFullStepEncoder`. */
+size_t steel_ref_tape_emit_metal_full_step_kernel(
+    const steel_ref_tape* tape,
+    const char* kernel_name,
     char* out_buf,
     size_t out_buf_cap
 );

@@ -1,0 +1,170 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
+import Metal
+import Scene
+import simd
+
+/// Snapshot of the `SteelOptions` fields that alter unconstrained dynamics / Cholesky outputs.
+/// Used by `SteelMetalSpecializationHooks` to invalidate stale baked Metal kernels automatically
+/// when runtime options change.
+public struct SteelMetalDynamicsOptionsStamp: Equatable, Sendable {
+    public let angularDamping: Float
+    public let scaleSaturatedDrives: Bool
+    public let massMatrixRelativeLoad: Float
+    public let fuseJointVelocityLimits: Bool
+    public let velocityLimitActivationFraction: Float
+    public let sleepEnabled: Bool
+
+    public init(options: SteelOptions) {
+        angularDamping = options.angularDamping
+        scaleSaturatedDrives = options.scaleSaturatedDrives
+        massMatrixRelativeLoad = options.massMatrixRelativeLoad
+        fuseJointVelocityLimits = options.fuseJointVelocityLimits
+        velocityLimitActivationFraction = options.velocityLimitActivationFraction
+        sleepEnabled = options.sleepEnabled
+    }
+}
+
+/// Zero-copy GPU buffer contract passed to an injected Metal fused-dynamics stage
+/// (`SteelMetalDynamicsEncoder`).
+///
+/// The injected encoder runs on the active `MTLComputeCommandEncoder` inside `SteelMetalSolver`
+/// right before contact staging, row assembly, response, and PGS solve. When `encodeDynamics`
+/// returns `true`, it must populate every output buffer below for all worlds/articulations:
+/// - `bodyQ`: `[bodyCount]` `XForm` (`float4(pos, 0)`, `float4(quat xyzw)` — 32 bytes/body)
+/// - `bodyComWorld`: `[bodyCount]` `float4(comWorld, 0)`
+/// - `artOrigin`: `[articulationCount]` `float4(rootComWorld, 0)`
+/// - `jointS`: `[dofCount * 6]` `float` (world-frame motion subspace columns)
+/// - `qdWork`: `[dofCount]` `float` (prescaled generalized velocity)
+/// - `vHat`: `[dofCount]` `float` (unconstrained predicted velocity)
+/// - `L`: per-articulation lower-triangular reverse Cholesky factor (`H = L^T L`, matching
+///   `Solver.metal`'s `Lbuf` layout) when `refreshMass == true`
+/// - `bodySpeed`: `[bodyCount]` `float` (`|v_com| + |omega| * bodyRadius`)
+/// - `observationTime`: `[worldCount]` `float` set to `dt` when non-nil
+public struct SteelMetalDynamicsContext {
+    public let device: MTLDevice
+    public let worldCount: Int
+    public let articulationCount: Int
+    public let bodyCount: Int
+    public let coordCount: Int
+    public let dofCount: Int
+    public let dt: Float
+    public let gravity: F3
+    public let hasWorldGravity: Bool
+    public let refreshMass: Bool
+    public let partialMassRefresh: Bool
+    public let posesPublished: Bool
+    public let stepCounter: Int
+    public let modelRevision: Int
+    public let options: SteelOptions
+
+    // Inputs
+    public let q: MTLBuffer
+    public let qd: MTLBuffer
+    public let controls: MTLBuffer
+    public let worldGravity: MTLBuffer
+    public let bodyRadius: MTLBuffer
+
+    // Outputs consumed by downstream Metal contact / row / response / PGS / integrate stages
+    public let bodyQ: MTLBuffer
+    public let bodyComWorld: MTLBuffer
+    public let artOrigin: MTLBuffer
+    public let jointS: MTLBuffer
+    public let qdWork: MTLBuffer
+    public let vHat: MTLBuffer
+    public let L: MTLBuffer
+    public let bodySpeed: MTLBuffer
+    public let observationTime: MTLBuffer?
+}
+
+/// Injectable Metal fused-dynamics stage replacing `steel_dynamics` / `steel_dynamics_tg` /
+/// `groupedMassFactor` on the solver's active `MTLComputeCommandEncoder`.
+///
+/// Returning `false` cleanly falls back to the general Metal dynamics pipeline for that substep.
+public protocol SteelMetalDynamicsEncoder: AnyObject {
+    var label: String { get }
+    func encodeDynamics(into encoder: MTLComputeCommandEncoder, context: SteelMetalDynamicsContext) throws -> Bool
+}
+
+/// Zero-copy GPU buffer contract passed to an injected Metal fused full-step rollout stage
+/// (`SteelMetalFullStepEncoder`).
+///
+/// When `encodeFullStep` returns `true`, it advances `state.coordinates` (`q`) and
+/// `state.velocities` (`qd`) by `context.steps` substeps of `context.dt` directly on `command`.
+/// `SteelResidentSolver` then updates its step clock, refreshes `bodyTransforms` /
+/// `bodyPositions` / `bodyRotations` / `linkRotations`, and signals any `completionEvent`.
+public struct SteelMetalFullStepContext {
+    public let device: MTLDevice
+    public let state: SteelResidentState
+    public let steps: Int
+    public let dt: Float
+    public let startStep: Int
+    public let stepCounter: Int
+    public let simulationTime: Double
+    public let gravity: F3
+    public let hasWorldGravity: Bool
+    public let worldGravity: MTLBuffer
+    public let modelRevision: Int
+    public let options: SteelOptions
+    public let hasExternalProducer: Bool
+    public let hasCallbacks: Bool
+}
+
+/// Injectable Metal fused full-step rollout stage replacing the inner substep loop of
+/// `SteelResidentSolver.run(...)` on the solver's active `MTLCommandBuffer`.
+///
+/// Returning `false` cleanly falls back to the general multi-stage Metal substep loop.
+public protocol SteelMetalFullStepEncoder: AnyObject {
+    var label: String { get }
+    func encodeFullStep(into command: MTLCommandBuffer, context: SteelMetalFullStepContext) throws -> Bool
+}
+
+/// Collection of optional Metal pipeline specialization hooks attached to `SteelResidentSolver`
+/// (and its underlying `SteelMetalSolver`).
+///
+/// When `expectedModelRevision` or `expectedDynamicsOptions` is set, live model edits
+/// (`setBodyMassProperties`, `setBodyInertia`, `updateJointDOFs`, `updateLinkFrames`,
+/// `updateShapeMaterial`) or dynamics-option changes automatically invalidate the hooks and
+/// fall back to the general Metal pipeline until the caller re-specializes.
+public struct SteelMetalSpecializationHooks {
+    public var dynamicsEncoder: (any SteelMetalDynamicsEncoder)?
+    public var fullStepEncoder: (any SteelMetalFullStepEncoder)?
+    /// When non-nil, hooks are skipped if `solver.modelRevision != expectedModelRevision`.
+    public var expectedModelRevision: Int?
+    /// When non-nil, hooks are skipped if dynamics-affecting `SteelOptions` differ.
+    public var expectedDynamicsOptions: SteelMetalDynamicsOptionsStamp?
+
+    public init(
+        dynamicsEncoder: (any SteelMetalDynamicsEncoder)? = nil,
+        fullStepEncoder: (any SteelMetalFullStepEncoder)? = nil,
+        expectedModelRevision: Int? = nil,
+        expectedDynamicsOptions: SteelMetalDynamicsOptionsStamp? = nil
+    ) {
+        self.dynamicsEncoder = dynamicsEncoder
+        self.fullStepEncoder = fullStepEncoder
+        self.expectedModelRevision = expectedModelRevision
+        self.expectedDynamicsOptions = expectedDynamicsOptions
+    }
+
+    func matches(modelRevision: Int, options: SteelOptions) -> Bool {
+        if let expectedRev = expectedModelRevision, expectedRev != modelRevision {
+            return false
+        }
+        if let expectedOpt = expectedDynamicsOptions,
+           expectedOpt != SteelMetalDynamicsOptionsStamp(options: options) {
+            return false
+        }
+        return true
+    }
+
+    func activeDynamicsEncoder(modelRevision: Int, options: SteelOptions) -> (any SteelMetalDynamicsEncoder)? {
+        guard matches(modelRevision: modelRevision, options: options) else { return nil }
+        return dynamicsEncoder
+    }
+
+    func activeFullStepEncoder(modelRevision: Int, options: SteelOptions) -> (any SteelMetalFullStepEncoder)? {
+        guard matches(modelRevision: modelRevision, options: options) else { return nil }
+        return fullStepEncoder
+    }
+}
