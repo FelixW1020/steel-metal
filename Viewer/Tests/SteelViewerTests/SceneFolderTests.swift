@@ -210,6 +210,25 @@ final class SceneFolderTests: XCTestCase {
         XCTAssertEqual(state.targetVel[1], 0, accuracy: 1e-6)
     }
 
+    func testFaderControllerDrivesWheelVelocityAndBakedTargets() throws {
+        let layout = ControlLayout(worlds: 1, coordinatesPerWorld: 2, dofsPerWorld: 2)
+        let fader = FaderController(
+            faderCoordinate: 0, wheelDof: 1, travel: 0.24, maxSpeed: 6.0, baked: nil)
+        try fader.prepare(for: layout)
+
+        var state = SteelState(q: [-0.05, 0], qd: [0, 0], targetPos: [0, 0], targetVel: [0, 0])
+        fader.control(ControlTime(time: 0.0, step: 0, period: 1.0 / 60.0), state: &state, layout: layout)
+        XCTAssertEqual(state.targetVel[1], 0, accuracy: 1e-6, "negative fader clamps to 0")
+
+        state.q[0] = 0.12
+        fader.control(ControlTime(time: 1.0 / 60.0, step: 1, period: 1.0 / 60.0), state: &state, layout: layout)
+        XCTAssertEqual(state.targetVel[1], 3.0, accuracy: 1e-5, "half travel drives half maxSpeed")
+
+        state.q[0] = 0.50
+        fader.control(ControlTime(time: 2.0 / 60.0, step: 2, period: 1.0 / 60.0), state: &state, layout: layout)
+        XCTAssertEqual(state.targetVel[1], 6.0, accuracy: 1e-5, "past travel clamps to maxSpeed")
+    }
+
     func testInvisibleBodySkipsFallbackInertiaBox() throws {
         var d = SceneDescription(name: "hidden_rotor")
         let diagI: [Double] = [0.01, 0, 0, 0, 0.01, 0, 0, 0, 0.01]
