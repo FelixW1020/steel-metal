@@ -227,6 +227,30 @@ final class ProducerParityTests: XCTestCase {
         }
     }
 
+    /// A capsule penetrating the flat cap of a thin wide cylinder (like a bowl bottom) near its
+    /// center-to-center plane must escape vertically along the cap normal, not sideways out the rim.
+    func testCapsulePenetratingFlatCylinderCapReturnsAxialNormalNotRimRaycast() throws {
+        try CollisionTestSupport.requireMetal()
+        var scene = PhysicsScene(name: "flat_cylinder_capsule")
+        scene.settings.collisionMargin = 0.0004
+        let disc = scene.addBody(
+            size: F3(0.073, 0.006, 0), density: 0, friction: 0.35,
+            position: F3(0, 0, 0.006), rotation: CollisionTestSupport.identity,
+            shape: .cylinder)
+        _ = disc
+        let capsuleTilt = CollisionTestSupport.rotation(.pi / 2, F3(0, 1, 0))
+        _ = scene.addBody(
+            size: F3(0.01584, 0.00336, 0), density: 500, friction: 0.35,
+            position: F3(0.045, 0, 0.010), rotation: capsuleTilt,
+            shape: .capsule)
+        let gpu = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
+        XCTAssertFalse(gpu.isEmpty, "capsule penetrating flat cylinder cap must produce contacts")
+        for c in gpu {
+            XCTAssertGreaterThan(abs(c.normal.z), 0.99, "expected axial cap normal, got \(c.normal)")
+            XCTAssertEqual(c.depth, 0.00536, accuracy: 1e-3, "expected 5.36 mm top-cap depth, got \(c.depth)")
+        }
+    }
+
     /// Offset colliders and several colliders per body (a compound "dumbbell"
     /// of two offset boxes) against the ground, on both producers.
     func testCompoundOffsetCollidersMatch() throws {

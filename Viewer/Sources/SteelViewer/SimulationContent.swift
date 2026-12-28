@@ -228,7 +228,9 @@ public struct SimulationContent {
                 guard settings.backend == .metal, let device = MTLCreateSystemDefaultDevice() else {
                     throw ViewerError.invalidArgument("the colored step runs on Metal, not on \(settings.backend)")
                 }
-                let solver = try ColoredSolver(scene: ColoredScenePacker.pack(scene), device: device)
+                var packedInput = scene
+                packedInput.options.momentum = settings.nesterovMomentum
+                let solver = try ColoredSolver(scene: ColoredScenePacker.pack(packedInput), device: device)
                 solver.detectsContactsEverySubstep = detectsContactsEverySubstep
                 guard solver.setOptions(settings.options(loaded: options)) else {
                     throw ViewerError.invalidArgument(

@@ -135,6 +135,13 @@ struct SettingsPanel: View {
                         width: 44, alignment: .trailing)
                 }
             }
+            if model.settings.mode == .colored || model.settings.articulatedContactResponse == .immediate {
+                Toggle(
+                    "Nesterov momentum",
+                    isOn: Binding(
+                        get: { model.settings.nesterovMomentum },
+                        set: { value in model.change { $0.nesterovMomentum = value } }))
+            }
             if let error = model.settingsError {
                 Text("Couldn’t apply settings: \(error)").font(.caption).foregroundStyle(.red)
             }
