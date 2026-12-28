@@ -96,6 +96,13 @@ public final class SteelMetalSolver {
     public internal(set) var lastStepUsedSpecializedDynamics = false
     /// Counts changes to `model`.
     public internal(set) var modelRevision = 0
+    /// Read-only revision token for external compiled-kernel caches and invalidation hooks.
+    public var currentModelRevision: Int { modelRevision }
+    /// Number of built-in dynamic body-body candidate pairs in this solver.
+    public var builtInPairCount: Int { pairCount }
+    /// Optional compiled full-step kernel hook for contact-free batched runs on `SteelMetalSolver`.
+    /// Returning `true` encodes all `steps` in the hook; returning `false` falls back cleanly.
+    public var compiledFullStepHook: ((SteelMetalCompiledFullStepContext) -> Bool)?
     /// Frames of bodies whose mass properties were edited, in the edits' frame (`setBodyMassProperties`).
     var authoredBodyFrames: [Int: SteelAuthoredBodyFrames] = [:]
     public let capacity: SteelCapacity
@@ -3573,21 +3580,60 @@ public final class SteelMetalSolver {
             guard var enc = cmd.makeComputeCommandEncoder() else {
                 throw SteelMetalRunError.commandEncoderUnavailable
             }
-            for step in startStep..<steps {
-                if SteelGPUDebugLabels.enabled {
-                    enc.pushDebugGroup(
-                        "substep \(step + 1)/\(steps)"
-                            + (interval == 1 ? "" : step % interval == 0 ? " · collision" : " · reused contacts"))
+            var ranCompiledFullStep = false
+            if startStep == 0 && steps > 0 && contacts.stream == nil,
+               let fullHook = compiledFullStepHook,
+               !readsBodyWrenches,
+               recordingTape == nil,
+               constraintSolutionTape == nil,
+               observables.isEmpty,
+               !options.sleepEnabled,
+               rodTree == nil,
+               model.closureBodyA.isEmpty,
+               model.mimicConstraints.isEmpty,
+               !model.groundEnabled,
+               model.staticShapes.isEmpty,
+               pairCount == 0,
+               !hasPrescribedMotion,
+               articulationActive.allSatisfy({ $0 }),
+               !gravityState.usesAuthored,
+               gravityState.worldOverrides.isEmpty
+            {
+                let ctx = SteelMetalCompiledFullStepContext(
+                    encoder: enc,
+                    steps: steps,
+                    dt: dt,
+                    worldCount: model.worldCount,
+                    modelRevision: modelRevision,
+                    gravity: gravityState.uniform,
+                    iterations: options.iterations,
+                    bQ: bQ,
+                    bQd: bQd,
+                    bControls: bControls)
+                if fullHook(ctx) {
+                    ranCompiledFullStep = true
+                    massFactorTimeStep = dt
+                    stepCounter += steps
+                    simulationTime += Double(steps) * Double(dt)
                 }
-                enc = try encodeStep(
-                    enc, dt: dt,
-                    refreshMass: needsMassRefresh(dt: dt),
-                    contactInterval: interval, reusesContacts: step % interval != 0,
-                    publishesParentWrenches: step == steps - 1, contacts: contacts)
-                if SteelGPUDebugLabels.enabled { enc.popDebugGroup() }
-                massFactorTimeStep = dt
-                stepCounter += 1
-                simulationTime += Double(dt)
+            }
+            if !ranCompiledFullStep {
+                for step in startStep..<steps {
+                    if SteelGPUDebugLabels.enabled {
+                        enc.pushDebugGroup(
+                            "substep \(step + 1)/\(steps)"
+                                + (interval == 1 ? "" : step % interval == 0 ? " · collision" : " · reused contacts"))
+                    }
+                    enc = try encodeStep(
+                        enc, dt: dt,
+                        refreshMass: needsMassRefresh(dt: dt),
+                        contactInterval: interval, reusesContacts: step % interval != 0,
+                        publishesParentWrenches: step == steps - 1, contacts: contacts)
+                    if SteelGPUDebugLabels.enabled { enc.popDebugGroup() }
+                    massFactorTimeStep = dt
+                    stepCounter += 1
+                    simulationTime += Double(dt)
+                }
             }
             enc.endEncoding()
             cmd.commit()

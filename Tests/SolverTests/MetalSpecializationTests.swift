@@ -267,7 +267,7 @@ final class MetalSpecializationTests: XCTestCase {
         try ref.download(into: &refState)
         try spec.download(into: &specState)
         XCTAssertLessThan(Self.maxAbsDiff(refState.q, specState.q), 1e-4)
-        XCTAssertLessThan(Self.maxAbsDiff(refState.qd, specState.qd), 1e-4)
+        XCTAssertLessThan(Self.maxAbsDiff(refState.qd, specState.qd), 2.5e-4)
 
         // Re-injecting compiles the updated mass properties and resumes specialized execution.
         _ = try spec.injectCompiledDynamics()

@@ -1573,6 +1573,530 @@ void test_metal_world_codegen_and_c_abi() {
     CHECK(trace_world_metal_full_step(kin_m, opt, 0).outputs().empty());
 }
 
+// ── Tier 1–3 Compiler Tests ────────────────────────────────────────────────
+
+ModelData build_constrained_4dof_chain() {
+    ModelData m;
+    m.world_count = 1;
+    m.articulation_count = 1;
+    m.body_count = 4;
+    m.joint_count = 4;
+    m.coord_count = 4;
+    m.dof_count = 4;
+    m.ground_enabled = false;
+
+    m.world_art_start = {0, 1};
+    m.world_body_start = {0, 4};
+    m.world_joint_start = {0, 4};
+    m.world_coord_start = {0, 4};
+    m.world_dof_start = {0, 4};
+    m.art_joint_start = {0, 4};
+    m.art_dof_start = {0, 4};
+    m.art_world = {0};
+    m.art_dof_count = {4};
+    m.art_root_is_free = {0};
+    m.joint_q_start = {0, 1, 2, 3, 4};
+    m.joint_qd_start = {0, 1, 2, 3, 4};
+    m.joint_type = {
+        static_cast<int32_t>(JointType::Revolute),
+        static_cast<int32_t>(JointType::Revolute),
+        static_cast<int32_t>(JointType::Revolute),
+        static_cast<int32_t>(JointType::Revolute),
+    };
+    m.joint_parent = {-1, 0, 1, 2};
+    m.joint_child = {0, 1, 2, 3};
+    m.joint_ancestor = {-1, 0, 1, 2};
+    m.joint_art = {0, 0, 0, 0};
+    m.joint_xp = {
+        Transformf(Vec3f(0.0f, 0.0f, 2.0f), Quatf::identity()),
+        Transformf(Vec3f(0.0f, 0.0f, -0.35f), Quatf::identity()),
+        Transformf(Vec3f(0.0f, 0.0f, -0.32f), Quatf::identity()),
+        Transformf(Vec3f(0.0f, 0.0f, -0.30f), Quatf::identity()),
+    };
+    m.joint_xc.assign(4, Transformf::identity());
+    // Include an arbitrary unit-length non-cardinal axis (0.6, 0.8, 0) on joint 1!
+    m.joint_axis = {Vec3f(0.0f, 1.0f, 0.0f), Vec3f(0.6f, 0.8f, 0.0f), Vec3f(1.0f, 0.0f, 0.0f), Vec3f(0.0f, -1.0f, 0.0f)};
+    m.joint_dof_axis = m.joint_axis;
+    m.armature = {0.03f, 0.02f, 0.02f, 0.01f};
+    m.target_ke = {120.0f, 100.0f, 80.0f, 60.0f};
+    m.target_kd = {10.0f, 8.0f, 6.0f, 5.0f};
+    m.effort_limit = {8.0f, 6.0f, 5.0f, 4.0f};
+    m.velocity_limit = {3.0f, 3.0f, 4.0f, 4.0f};
+    m.limit_lower = {-1.1f, -1.0f, -1.2f, -1.2f};
+    m.limit_upper = {1.1f, 1.0f, 1.2f, 1.2f};
+    m.passive_damping = {0.15f, 0.12f, 0.1f, 0.08f};
+    m.body_mass = {1.4f, 1.1f, 0.9f, 0.7f};
+    m.body_inertia = {
+        Vec3f(0.06f, 0.07f, 0.05f), Vec3f(0.05f, 0.05f, 0.04f),
+        Vec3f(0.04f, 0.04f, 0.03f), Vec3f(0.03f, 0.03f, 0.02f),
+    };
+    m.body_com = {
+        Vec3f(0.0f, 0.0f, -0.15f), Vec3f(0.0f, 0.0f, -0.14f),
+        Vec3f(0.0f, 0.0f, -0.12f), Vec3f(0.0f, 0.0f, -0.10f),
+    };
+    m.body_shape.assign(4, ShapeDesc{ShapeType::None, Vec3f::zero()});
+    m.body_world.assign(4, 0);
+    m.initial_q = {0.35f, -0.4f, 0.25f, -0.2f};
+    m.initial_qd = {0.8f, -1.2f, 0.6f, -0.5f};
+    m.initial_target_pos = {-0.2f, 0.3f, -0.15f, 0.25f};
+    m.initial_target_vel = {0.0f, 0.0f, 0.0f, 0.0f};
+    m.finalize_integrated();
+    return m;
+}
+
+ModelData build_30dof_branched_tree() {
+    // 6-DOF free base + 4 limbs x 6 revolute joints = 30 DOFs, 25 bodies/joints, 31 coords.
+    ModelData m;
+    const int32_t nb = 1 + 4 * 6;
+    const int32_t nq = 7 + 4 * 6;
+    const int32_t nd = 6 + 4 * 6;
+    m.world_count = 1;
+    m.articulation_count = 1;
+    m.body_count = nb;
+    m.joint_count = nb;
+    m.coord_count = nq;
+    m.dof_count = nd;
+    m.ground_enabled = false;
+    m.world_art_start = {0, 1};
+    m.world_body_start = {0, nb};
+    m.world_joint_start = {0, nb};
+    m.world_coord_start = {0, nq};
+    m.world_dof_start = {0, nd};
+    m.art_joint_start = {0, nb};
+    m.art_dof_start = {0, nd};
+    m.art_world = {0};
+    m.art_dof_count = {nd};
+    m.art_root_is_free = {1};
+
+    m.joint_type.resize(static_cast<size_t>(nb));
+    m.joint_parent.resize(static_cast<size_t>(nb));
+    m.joint_child.resize(static_cast<size_t>(nb));
+    m.joint_ancestor.resize(static_cast<size_t>(nb));
+    m.joint_art.assign(static_cast<size_t>(nb), 0);
+    m.joint_xp.assign(static_cast<size_t>(nb), Transformf::identity());
+    m.joint_xc.assign(static_cast<size_t>(nb), Transformf::identity());
+    m.joint_axis.assign(static_cast<size_t>(nb), Vec3f::unit(1));
+    m.joint_q_start.resize(static_cast<size_t>(nb + 1));
+    m.joint_qd_start.resize(static_cast<size_t>(nb + 1));
+    m.joint_dof_axis.assign(static_cast<size_t>(nd), Vec3f::unit(1));
+    m.armature.assign(static_cast<size_t>(nd), 0.01f);
+    m.passive_damping.assign(static_cast<size_t>(nd), 0.1f);
+    m.body_mass.assign(static_cast<size_t>(nb), 0.7f);
+    m.body_inertia.assign(static_cast<size_t>(nb), Vec3f(0.015f, 0.015f, 0.01f));
+    m.body_com.assign(static_cast<size_t>(nb), Vec3f(0.0f, 0.0f, -0.1f));
+    m.body_shape.assign(static_cast<size_t>(nb), ShapeDesc{ShapeType::None, Vec3f::zero()});
+    m.body_world.assign(static_cast<size_t>(nb), 0);
+
+    m.joint_type[0] = static_cast<int32_t>(JointType::Free);
+    m.joint_parent[0] = -1;
+    m.joint_child[0] = 0;
+    m.joint_ancestor[0] = -1;
+    m.joint_q_start[0] = 0;
+    m.joint_qd_start[0] = 0;
+    m.body_mass[0] = 5.0f;
+    m.body_inertia[0] = Vec3f(0.12f, 0.10f, 0.08f);
+    m.body_com[0] = Vec3f::zero();
+
+    const Vec3f anchors[4] = {
+        Vec3f(0.15f, 0.15f, 0.0f), Vec3f(0.15f, -0.15f, 0.0f),
+        Vec3f(-0.15f, 0.15f, 0.0f), Vec3f(-0.15f, -0.15f, 0.0f),
+    };
+    int32_t jcur = 1, qcur = 7, dcur = 6;
+    for (int limb = 0; limb < 4; ++limb) {
+        int32_t parent = 0;
+        for (int seg = 0; seg < 6; ++seg) {
+            const size_t ju = static_cast<size_t>(jcur);
+            m.joint_type[ju] = static_cast<int32_t>(JointType::Revolute);
+            m.joint_parent[ju] = parent;
+            m.joint_child[ju] = jcur;
+            m.joint_ancestor[ju] = parent;
+            m.joint_xp[ju] = Transformf(seg == 0 ? anchors[limb] : Vec3f(0.0f, 0.0f, -0.2f), Quatf::identity());
+            m.joint_axis[ju] = (seg % 2 == 0) ? Vec3f::unit(1) : Vec3f::unit(0);
+            m.joint_dof_axis[static_cast<size_t>(dcur)] = m.joint_axis[ju];
+            m.joint_q_start[ju] = qcur;
+            m.joint_qd_start[ju] = dcur;
+            parent = jcur;
+            ++jcur;
+            ++qcur;
+            ++dcur;
+        }
+    }
+    m.joint_q_start[static_cast<size_t>(nb)] = qcur;
+    m.joint_qd_start[static_cast<size_t>(nb)] = dcur;
+
+    m.initial_q.assign(static_cast<size_t>(nq), 0.0f);
+    m.initial_q[2] = 1.5f;
+    m.initial_q[6] = 1.0f;
+    for (int32_t i = 7; i < nq; ++i) {
+        m.initial_q[static_cast<size_t>(i)] = 0.2f * std::sin(static_cast<float>(i));
+    }
+    m.initial_qd.assign(static_cast<size_t>(nd), 0.0f);
+    for (int32_t i = 0; i < nd; ++i) {
+        m.initial_qd[static_cast<size_t>(i)] = 0.15f * std::cos(static_cast<float>(i));
+    }
+    m.initial_target_pos.assign(static_cast<size_t>(nd), 0.0f);
+    m.initial_target_vel.assign(static_cast<size_t>(nd), 0.0f);
+    m.finalize_integrated();
+    return m;
+}
+
+void test_tier1_algebraic_rewrites_and_intrinsics() {
+    std::printf("Running test_tier1_algebraic_rewrites_and_intrinsics...\n");
+
+    // 1. Direct rewrite unit tests: rsqrt, sin^2+cos^2=1, constant reassociation, div-by-const, sincos
+    TraceTape tape;
+    {
+        TraceTape::Scope scope(tape);
+        const uint32_t s_in = tape.add_input_slot("x", 2u);
+        const uint32_t s_out = tape.add_output_slot("y", 4u);
+        const TraceScalar x = TraceScalar::input(s_in, 0u);
+        const TraceScalar angle = TraceScalar::input(s_in, 1u);
+
+        // y0 = 1 / sqrt(x) -> Rsqrt(x)
+        const TraceScalar y0 = TraceScalar(1.0) / ops::sqrt(x);
+        // y1 = (0.6*sin(angle))^2 + (0.8*sin(angle))^2 + cos(angle)^2 -> constant 1.0!
+        const TraceScalar sa = ops::sin(angle);
+        const TraceScalar ca = ops::cos(angle);
+        const TraceScalar y1 = (TraceScalar(0.6) * sa) * (TraceScalar(0.6) * sa) +
+                               (TraceScalar(0.8) * sa) * (TraceScalar(0.8) * sa) +
+                               ca * ca;
+        // y2 = ((x * 2.0) * 3.0) / 4.0 + (3.0 * x + 5.0 * x) -> 9.5 * x
+        const TraceScalar y2 = ((x * TraceScalar(2.0)) * TraceScalar(3.0)) / TraceScalar(4.0) +
+                               (TraceScalar(3.0) * x + TraceScalar(5.0) * x);
+        // y3 = sin(angle) + 2*cos(angle) -> fused sincos in MetalSL
+        const TraceScalar y3 = sa + TraceScalar(2.0) * ca;
+
+        tape.record_output(s_out, 0u, y0.id);
+        tape.record_output(s_out, 1u, y1.id);
+        tape.record_output(s_out, 2u, y2.id);
+        tape.record_output(s_out, 3u, y3.id);
+        tape.compact_dce();
+    }
+
+    // Verify y1 folded completely to Const(1.0)!
+    CHECK(tape.nodes()[tape.outputs()[1].node_id].op == TraceOp::Const);
+    CHECK_NEAR(tape.nodes()[tape.outputs()[1].node_id].imm, 1.0, 1e-12);
+
+    // Verify Rsqrt node exists and MetalSL emits both rsqrt() and sincos()
+    bool has_rsqrt = false;
+    for (const auto& n : tape.nodes()) {
+        if (n.op == TraceOp::Rsqrt) has_rsqrt = true;
+    }
+    CHECK(has_rsqrt);
+
+    CodegenOptions msl_opts;
+    msl_opts.function_name = "rewrite_test";
+    msl_opts.target = CodegenTarget::MetalSL;
+    const std::string msl = emit_kernel(tape, msl_opts);
+    CHECK(msl.find("rsqrt(") != std::string::npos);
+    CHECK(msl.find("sincos(") != std::string::npos);
+
+    // Evaluate concrete values and verify exact parity
+    float xin[2] = {4.0f, 0.73f};
+    float yout[4] = {};
+    const float* ins[1] = {xin};
+    float* outs[1] = {yout};
+    tape.evaluate(ins, outs);
+    CHECK_NEAR(yout[0], 0.5f, 1e-6);
+    CHECK_NEAR(yout[1], 1.0f, 1e-6);
+    CHECK_NEAR(yout[2], 9.5f * 4.0f, 1e-5);
+    CHECK_NEAR(yout[3], std::sin(0.73f) + 2.0f * std::cos(0.73f), 1e-6);
+
+    // 2. Verify arbitrary unit-axis single-joint revolute FK has ZERO sqrt AND ZERO rsqrt
+    //    (sin^2+cos^2=1 folds (0.6*s)^2 + (0.8*s)^2 + c^2 -> 1.0), and 4-DOF chain FK has ZERO
+    //    sqrt and only 3 rsqrts (all 5 redundant identity/idempotent normalizations eliminated!).
+    {
+        ModelData single;
+        single.world_count = 1; single.articulation_count = 1; single.body_count = 1;
+        single.joint_count = 1; single.coord_count = 1; single.dof_count = 1;
+        single.world_art_start = {0, 1}; single.world_body_start = {0, 1};
+        single.world_joint_start = {0, 1}; single.world_coord_start = {0, 1}; single.world_dof_start = {0, 1};
+        single.art_joint_start = {0, 1}; single.art_dof_start = {0, 1};
+        single.art_world = {0}; single.art_dof_count = {1}; single.art_root_is_free = {0};
+        single.joint_q_start = {0, 1}; single.joint_qd_start = {0, 1};
+        single.joint_type = {static_cast<int32_t>(JointType::Revolute)};
+        single.joint_parent = {-1}; single.joint_child = {0}; single.joint_ancestor = {-1}; single.joint_art = {0};
+        single.joint_xp = {Transformf(Vec3f(0.0f, 0.0f, 1.0f), Quatf::identity())};
+        single.joint_xc = {Transformf::identity()};
+        single.joint_axis = {Vec3f(0.6f, 0.8f, 0.0f)};
+        single.joint_dof_axis = single.joint_axis;
+        single.body_mass = {1.0f}; single.body_inertia = {Vec3f(0.05f, 0.05f, 0.05f)};
+        single.body_com = {Vec3f(0.0f, 0.0f, -0.1f)};
+        single.body_shape = {ShapeDesc{ShapeType::None, Vec3f::zero()}};
+        single.body_world = {0};
+        single.initial_q = {0.3f}; single.initial_qd = {0.0f};
+        single.initial_target_pos = {0.0f}; single.initial_target_vel = {0.0f};
+        single.finalize_integrated();
+        const TraceTape fk1 = trace_articulation_fk(single, 0);
+        size_t s1 = 0, r1 = 0;
+        for (const auto& n : fk1.nodes()) {
+            if (n.op == TraceOp::Sqrt) ++s1;
+            if (n.op == TraceOp::Rsqrt) ++r1;
+        }
+        CHECK(s1 == 0u);
+        CHECK(r1 == 0u);
+    }
+    const ModelData chain = build_constrained_4dof_chain();
+    const TraceTape fk = trace_articulation_fk(chain, 0);
+    size_t sqrt_count = 0, rsqrt_count = 0;
+    for (const auto& n : fk.nodes()) {
+        if (n.op == TraceOp::Sqrt) ++sqrt_count;
+        if (n.op == TraceOp::Rsqrt) ++rsqrt_count;
+    }
+    CHECK(sqrt_count == 0u);
+    CHECK(rsqrt_count <= 3u);
+}
+
+void test_tier1_dynamic_parameter_masks() {
+    std::printf("Running test_tier1_dynamic_parameter_masks...\n");
+    const ModelData base_m = build_constrained_4dof_chain();
+    Options opt;
+    opt.iterations = 8;
+
+    BakeConfig cfg;
+    cfg.use_reverse_cholesky = true;
+    cfg.loop_rolled_pgs = true;
+    cfg.dynamic_mask = BAKE_DYNAMIC_MASS_INERTIA | BAKE_DYNAMIC_DRIVES | BAKE_DYNAMIC_DAMPING;
+
+    const TraceTape dyn_tape = trace_world_full_step(base_m, opt, 0, cfg);
+    CHECK(dyn_tape.input_slots().size() == 13u);  // 7 standard + mass, inertia, ke, kd, effort, damping
+
+    // Test two distinct domain-randomized parameter sets against concrete RefSolver instances!
+    const float mass_scales[2] = {0.6f, 2.3f};
+    const float gain_scales[2] = {0.5f, 1.8f};
+    const float damp_scales[2] = {0.4f, 2.5f};
+    const float dt = 0.004f;
+    const float grav[3] = {0.0f, 0.0f, -9.81f};
+
+    for (int trial = 0; trial < 2; ++trial) {
+        ModelData mod = base_m;
+        for (int i = 0; i < 4; ++i) {
+            mod.body_mass[static_cast<size_t>(i)] *= mass_scales[trial];
+            mod.body_inertia[static_cast<size_t>(i)] = mod.body_inertia[static_cast<size_t>(i)] * mass_scales[trial];
+            mod.target_ke[static_cast<size_t>(i)] *= gain_scales[trial];
+            mod.target_kd[static_cast<size_t>(i)] *= gain_scales[trial];
+            mod.effort_limit[static_cast<size_t>(i)] *= gain_scales[trial];
+            mod.passive_damping[static_cast<size_t>(i)] *= damp_scales[trial];
+        }
+        mod.finalize_integrated();
+
+        RefSolver ref(mod, opt);
+        OwnedState st(ref.model());
+        StateView sv = st.view();
+        CHECK(ref.step(sv, dt) == Status::Ok);
+
+        std::vector<float> flat_inertia(12);
+        for (int i = 0; i < 4; ++i) {
+            flat_inertia[static_cast<size_t>(3 * i + 0)] = mod.body_inertia[static_cast<size_t>(i)].x;
+            flat_inertia[static_cast<size_t>(3 * i + 1)] = mod.body_inertia[static_cast<size_t>(i)].y;
+            flat_inertia[static_cast<size_t>(3 * i + 2)] = mod.body_inertia[static_cast<size_t>(i)].z;
+        }
+        float dt_arr[1] = {dt};
+        std::vector<float> zero_tau(4, 0.0f);
+        const float* ins[13] = {
+            mod.initial_q.data(),
+            mod.initial_qd.data(),
+            mod.initial_target_pos.data(),
+            mod.initial_target_vel.data(),
+            zero_tau.data(),
+            grav,
+            dt_arr,
+            mod.body_mass.data(),
+            flat_inertia.data(),
+            mod.target_ke.data(),
+            mod.target_kd.data(),
+            mod.effort_limit.data(),
+            mod.passive_damping.data(),
+        };
+        float q_out[4] = {};
+        float qd_out[4] = {};
+        float* outs[2] = {q_out, qd_out};
+        dyn_tape.evaluate(ins, outs);
+
+        for (int i = 0; i < 4; ++i) {
+            CHECK_NEAR(q_out[i], st.q[static_cast<size_t>(i)], 2e-5);
+            CHECK_NEAR(qd_out[i], st.qd[static_cast<size_t>(i)], 1e-4);
+        }
+    }
+}
+
+void test_tier2_structured_loop_rolled_pgs_and_opaque_calls() {
+    std::printf("Running test_tier2_structured_loop_rolled_pgs_and_opaque_calls...\n");
+
+    // 1. Rolled PGS vs Unrolled PGS vs Concrete RefSolver
+    const ModelData m = build_constrained_4dof_chain();
+    Options opt;
+    opt.iterations = 16;
+
+    BakeConfig cfg_unrolled;
+    cfg_unrolled.loop_rolled_pgs = false;
+    BakeConfig cfg_rolled;
+    cfg_rolled.loop_rolled_pgs = true;
+
+    const TraceTape unrolled = trace_world_full_step(m, opt, 0, cfg_unrolled);
+    const TraceTape rolled = trace_world_full_step(m, opt, 0, cfg_rolled);
+    const TraceTapeStats su = compute_tape_stats(unrolled);
+    const TraceTapeStats sr = compute_tape_stats(rolled);
+
+    CHECK(su.loop_count == 0u);
+    CHECK(sr.loop_count == 1u);
+    CHECK(sr.total_nodes + sr.loop_body_nodes < su.total_nodes / 2u);
+
+    // Verify rolled emits a real `for (` loop in MetalSL and C++20
+    const std::string msl = emit_metal_batched_world_step(rolled, "chain4_rolled", 4, 4, true);
+    CHECK(msl.find("for (uint lp0_it = 0u; lp0_it < 16u; ++lp0_it)") != std::string::npos);
+    CHECK(std::count(msl.begin(), msl.end(), '{') == std::count(msl.begin(), msl.end(), '}'));
+
+    // Multi-step rollout parity (20 steps)
+    RefSolver ref(m, opt);
+    OwnedState st_ref(ref.model());
+    std::vector<float> q_roll = m.initial_q, qd_roll = m.initial_qd;
+    std::vector<float> q_unr = m.initial_q, qd_unr = m.initial_qd;
+    std::vector<float> q_tmp(4), qd_tmp(4), atau(4, 0.0f);
+    const float grav[3] = {0.0f, 0.0f, -9.81f};
+    const float dt = 0.004f;
+    float dt_arr[1] = {dt};
+
+    for (int step = 0; step < 20; ++step) {
+        StateView sv = st_ref.view();
+        CHECK(ref.step(sv, dt) == Status::Ok);
+
+        const float* in_r[7] = {q_roll.data(), qd_roll.data(), m.initial_target_pos.data(),
+                                m.initial_target_vel.data(), atau.data(), grav, dt_arr};
+        float* out_r[2] = {q_tmp.data(), qd_tmp.data()};
+        rolled.evaluate(in_r, out_r);
+        q_roll = q_tmp;
+        qd_roll = qd_tmp;
+
+        const float* in_u[7] = {q_unr.data(), qd_unr.data(), m.initial_target_pos.data(),
+                                m.initial_target_vel.data(), atau.data(), grav, dt_arr};
+        float* out_u[2] = {q_tmp.data(), qd_tmp.data()};
+        unrolled.evaluate(in_u, out_u);
+        q_unr = q_tmp;
+        qd_unr = qd_tmp;
+    }
+    for (int i = 0; i < 4; ++i) {
+        CHECK_NEAR(q_roll[static_cast<size_t>(i)], q_unr[static_cast<size_t>(i)], 1e-6);
+        CHECK_NEAR(qd_roll[static_cast<size_t>(i)], qd_unr[static_cast<size_t>(i)], 1e-6);
+        CHECK_NEAR(q_roll[static_cast<size_t>(i)], st_ref.q[static_cast<size_t>(i)], 5e-5);
+        CHECK_NEAR(qd_roll[static_cast<size_t>(i)], st_ref.qd[static_cast<size_t>(i)], 2e-4);
+    }
+
+    // 2. Opaque multi-output primitive call (`TraceOp::Call`) + DCE + evaluation + codegen
+    TraceTape ctape;
+    {
+        TraceTape::Scope scope(ctape);
+        const uint32_t s_in = ctape.add_input_slot("a", 2u);
+        const uint32_t s_out = ctape.add_output_slot("r", 2u);
+        const TraceScalar a0 = TraceScalar::input(s_in, 0u);
+        const TraceScalar a1 = TraceScalar::input(s_in, 1u);
+
+        // Dead call should be stripped by compact_dce()
+        (void)ctape.make_call("dead_op", {a0.id}, 1u);
+        // Live call: 2 inputs -> 3 outputs
+        const auto live_res = ctape.make_call("mock_svd_proj", {a0.id, a1.id}, 3u);
+        const TraceScalar r0 = TraceScalar::from_node(live_res[0]) + TraceScalar::from_node(live_res[1]);
+        const TraceScalar r1 = TraceScalar::from_node(live_res[2]) * a1;
+        ctape.record_output(s_out, 0u, r0.id);
+        ctape.record_output(s_out, 1u, r1.id);
+        ctape.compact_dce();
+    }
+    CHECK(ctape.calls().size() == 1u);
+    CHECK(ctape.calls()[0].callee == "mock_svd_proj");
+
+    float cin[2] = {3.0f, 5.0f};
+    float cout[2] = {};
+    const float* cins[1] = {cin};
+    float* couts[1] = {cout};
+    ctape.evaluate(cins, couts, [](const std::string& callee, const double* args, size_t na, double* outs, size_t no) {
+        if (callee == "mock_svd_proj" && na == 2 && no == 3) {
+            outs[0] = args[0] + args[1];  // 8
+            outs[1] = args[0] * args[1];  // 15
+            outs[2] = args[1] - args[0];  // 2
+        }
+    });
+    CHECK_NEAR(cout[0], 23.0f, 1e-6);
+    CHECK_NEAR(cout[1], 10.0f, 1e-6);
+
+    CodegenOptions cg;
+    cg.function_name = "call_test";
+    cg.target = CodegenTarget::MetalSL;
+    const std::string call_msl = emit_kernel(ctape, cg);
+    CHECK(call_msl.find("mock_svd_proj(") != std::string::npos);
+    CHECK(call_msl.find("dead_op(") == std::string::npos);
+}
+
+void test_tier3_live_range_scheduler_fission_and_cost_model() {
+    std::printf("Running test_tier3_live_range_scheduler_fission_and_cost_model...\n");
+    const ModelData tree30 = build_30dof_branched_tree();
+    Options opt;
+    BakeConfig cfg;
+    cfg.use_reverse_cholesky = true;
+    cfg.schedule_live_range = true;
+    cfg.fission_dof_threshold = 28;
+
+    // 1. Live-range scheduler never increases peak live values on monolithic tape,
+    //    and dramatically slashes peak live values on 2-stage fissioned Stage 0 (limb clustering).
+    const TraceTape mono = trace_world_dynamics(tree30, opt, 0, cfg);
+    const TraceTapeStats mono_st = compute_tape_stats(mono);
+    CHECK(mono_st.scheduled_peak_live_values <= mono_st.peak_live_values);
+
+    // 2. 2-stage DAG fission exact parity vs monolithic trace_world_dynamics
+    const StagedDynamicsPlan staged = trace_world_staged_dynamics(tree30, opt, 0, cfg);
+    const TraceTapeStats s0 = compute_tape_stats(staged.stage0_fk_rnea_crba);
+    const TraceTapeStats s1 = compute_tape_stats(staged.stage1_factor_predict);
+    CHECK(s0.total_nodes > 0u);
+    CHECK(s1.total_nodes > 0u);
+    CHECK(staged.hnz_count > 0);
+    CHECK(staged.hnz_count == staged.lnz_count);
+    CHECK(s0.scheduled_peak_live_values < s0.peak_live_values);
+    CHECK(std::max(s0.scheduled_peak_live_values, s1.scheduled_peak_live_values) < mono_st.peak_live_values);
+
+    const float grav[3] = {0.0f, 0.0f, -9.81f};
+    const float dt = 0.004f;
+    float dt_arr[1] = {dt};
+    std::vector<float> zero_tau(30, 0.0f);
+    std::vector<float> pos_m(75), rot_m(100), lnz_m(static_cast<size_t>(staged.lnz_count)), vhat_m(30);
+    std::vector<float> pos_s(75), rot_s(100), lnz_s(static_cast<size_t>(staged.lnz_count)), vhat_s(30);
+
+    const float* ins[7] = {
+        tree30.initial_q.data(), tree30.initial_qd.data(),
+        tree30.initial_target_pos.data(), tree30.initial_target_vel.data(),
+        zero_tau.data(), grav, dt_arr,
+    };
+    float* outs_m[4] = {pos_m.data(), rot_m.data(), lnz_m.data(), vhat_m.data()};
+    mono.evaluate(ins, outs_m);
+    staged.evaluate(
+        tree30.initial_q.data(), tree30.initial_qd.data(),
+        tree30.initial_target_pos.data(), tree30.initial_target_vel.data(),
+        zero_tau.data(), grav, dt,
+        pos_s.data(), rot_s.data(), lnz_s.data(), vhat_s.data());
+
+    for (size_t i = 0; i < pos_m.size(); ++i) CHECK_NEAR(pos_s[i], pos_m[i], 1e-6);
+    for (size_t i = 0; i < rot_m.size(); ++i) CHECK_NEAR(rot_s[i], rot_m[i], 1e-6);
+    for (size_t i = 0; i < lnz_m.size(); ++i) CHECK_NEAR(lnz_s[i], lnz_m[i], 1e-5);
+    for (size_t i = 0; i < vhat_m.size(); ++i) CHECK_NEAR(vhat_s[i], vhat_m[i], 1e-5);
+
+    const std::string staged_msl = emit_metal_staged_dynamics(staged, "tree30", true);
+    CHECK(staged_msl.find("kernel void tree30_stage0(") != std::string::npos);
+    CHECK(staged_msl.find("kernel void tree30_stage1(") != std::string::npos);
+
+    // 3. Profitability cost model checks
+    const ModelData small4 = build_constrained_4dof_chain();
+    const CompilationDecision d_full = choose_compilation_plan(small4, opt, 256, false, cfg);
+    CHECK(d_full.strategy == CompilationStrategy::FullStep1TPerWorld);
+
+    const CompilationDecision d_dyn = choose_compilation_plan(small4, opt, 256, true, cfg);
+    CHECK(d_dyn.strategy == CompilationStrategy::DynamicsStage1TPerWorld);
+
+    const CompilationDecision d_staged = choose_compilation_plan(tree30, opt, 256, true, cfg);
+    CHECK(d_staged.strategy == CompilationStrategy::StagedDynamics);
+
+    const ModelData hetero = build_heterogeneous_3world_scene();
+    const CompilationDecision d_fallback = choose_compilation_plan(hetero, opt, 3, true, cfg);
+    CHECK(d_fallback.strategy == CompilationStrategy::FallbackGeneral);
+}
+
 }  // namespace
 
 int main() {
@@ -1583,6 +2107,10 @@ int main() {
     test_p1_baked_kernels_invalidated_on_live_edits();
     test_p2_verifier_catches_discarded_contact_compliance_and_material_props();
     test_metal_world_codegen_and_c_abi();
+    test_tier1_algebraic_rewrites_and_intrinsics();
+    test_tier1_dynamic_parameter_masks();
+    test_tier2_structured_loop_rolled_pgs_and_opaque_calls();
+    test_tier3_live_range_scheduler_fission_and_cost_model();
 
     std::printf("test_tracing_and_specialization: %d checks passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

@@ -32,9 +32,19 @@ static_assert(STEEL_REF_CODEGEN_METAL_SL == static_cast<int32_t>(CodegenTarget::
               "steel_ref_codegen_target METAL_SL mismatch");
 static_assert(STEEL_REF_CODEGEN_CUDA == static_cast<int32_t>(CodegenTarget::Cuda),
               "steel_ref_codegen_target CUDA mismatch");
+static_assert(STEEL_REF_CODEGEN_CPP20_SIMD == static_cast<int32_t>(CodegenTarget::Cpp20Simd),
+              "steel_ref_codegen_target CPP20_SIMD mismatch");
 
 struct steel_ref_tape {
     TraceTape tape;
+};
+
+struct steel_ref_solver_dynamics_trace {
+    SolverDynamicsTraceResult result;
+};
+
+struct steel_ref_staged_dynamics {
+    StagedDynamicsPlan plan;
 };
 
 namespace {
@@ -72,9 +82,59 @@ Status c_stage_hook_trampoline(StepContext& ctx, void* user_ctx) {
     return static_cast<Status>(rc);
 }
 
+BakeConfig from_c_bake_config(const steel_ref_bake_config* cfg) {
+    BakeConfig out;
+    if (cfg == nullptr) return out;
+    out.use_reverse_cholesky = cfg->use_reverse_cholesky;
+    out.loop_rolled_pgs = cfg->loop_rolled_pgs;
+    out.schedule_live_range = cfg->schedule_live_range;
+    out.dynamic_mask = cfg->dynamic_mask;
+    if (cfg->fission_dof_threshold > 0) out.fission_dof_threshold = cfg->fission_dof_threshold;
+    if (cfg->fission_live_threshold > 0) out.fission_live_threshold = cfg->fission_live_threshold;
+    return out;
+}
+
+steel_ref_tape_stats to_c_tape_stats(const TraceTapeStats& st) {
+    steel_ref_tape_stats out{};
+    out.total_nodes = st.total_nodes;
+    out.arith_nodes = st.arith_nodes;
+    out.trans_nodes = st.trans_nodes;
+    out.select_nodes = st.select_nodes;
+    out.input_nodes = st.input_nodes;
+    out.const_nodes = st.const_nodes;
+    out.output_count = st.output_count;
+    out.loop_count = st.loop_count;
+    out.call_count = st.call_count;
+    out.loop_body_nodes = st.loop_body_nodes;
+    out.peak_live_values = st.peak_live_values;
+    out.scheduled_peak_live_values = st.scheduled_peak_live_values;
+    return out;
+}
+
+size_t copy_string_out(const std::string& str, char* out_buf, size_t out_buf_cap) {
+    if (out_buf != nullptr && out_buf_cap > 0) {
+        const size_t n = std::min(str.size(), out_buf_cap - 1u);
+        if (n > 0) std::memcpy(out_buf, str.data(), n);
+        out_buf[n] = '\0';
+    }
+    return str.size();
+}
+
 }  // namespace
 
 extern "C" {
+
+steel_ref_bake_config steel_ref_bake_config_default(void) {
+    BakeConfig def;
+    steel_ref_bake_config out{};
+    out.use_reverse_cholesky = def.use_reverse_cholesky;
+    out.loop_rolled_pgs = def.loop_rolled_pgs;
+    out.schedule_live_range = def.schedule_live_range;
+    out.dynamic_mask = def.dynamic_mask;
+    out.fission_dof_threshold = def.fission_dof_threshold;
+    out.fission_live_threshold = def.fission_live_threshold;
+    return out;
+}
 
 // ── Symbolic Tracing & Codegen C API ───────────────────────────────────────
 
@@ -157,12 +217,160 @@ steel_ref_tape* steel_ref_trace_solver_world_metal_full_step(
     return handle;
 }
 
+steel_ref_tape* steel_ref_trace_solver_world_full_step(
+    const steel_ref_solver* solver,
+    int32_t world,
+    const steel_ref_bake_config* config
+) {
+    if (solver == nullptr || !solver->impl) return nullptr;
+    const ModelData& m = solver->impl->model();
+    if (world < 0 || world >= m.world_count) return nullptr;
+    auto* handle = new steel_ref_tape();
+    handle->tape = trace_world_full_step(m, solver->impl->options(), world, from_c_bake_config(config));
+    return handle;
+}
+
+steel_ref_tape* steel_ref_trace_solver_world_dynamics(
+    const steel_ref_solver* solver,
+    int32_t world,
+    const steel_ref_bake_config* config
+) {
+    if (solver == nullptr || !solver->impl) return nullptr;
+    const ModelData& m = solver->impl->model();
+    if (world < 0 || world >= m.world_count) return nullptr;
+    auto* handle = new steel_ref_tape();
+    handle->tape = trace_world_dynamics(m, solver->impl->options(), world, from_c_bake_config(config));
+    return handle;
+}
+
+steel_ref_solver_dynamics_trace* steel_ref_trace_solver_world_dynamics_layout(
+    const steel_ref_solver* solver,
+    int32_t world,
+    const steel_ref_bake_config* config
+) {
+    if (solver == nullptr || !solver->impl) return nullptr;
+    const ModelData& m = solver->impl->model();
+    if (world < 0 || world >= m.world_count) return nullptr;
+    auto* handle = new steel_ref_solver_dynamics_trace();
+    handle->result = trace_world_solver_dynamics(m, solver->impl->options(), world, from_c_bake_config(config));
+    return handle;
+}
+
+size_t steel_ref_solver_dynamics_trace_emit_metal(
+    const steel_ref_solver_dynamics_trace* trace,
+    const char* prefix,
+    char* out_buf,
+    size_t out_buf_cap
+) {
+    if (trace == nullptr) return 0u;
+    const std::string pfx = (prefix != nullptr && prefix[0] != '\0') ? std::string(prefix) : std::string("compiled");
+    const std::string code = emit_metal_solver_dynamics_hook(trace->result.tape, pfx, trace->result.layout);
+    return copy_string_out(code, out_buf, out_buf_cap);
+}
+
+void steel_ref_solver_dynamics_trace_stats(
+    const steel_ref_solver_dynamics_trace* trace,
+    steel_ref_tape_stats* out_stats
+) {
+    if (out_stats == nullptr) return;
+    if (trace == nullptr) {
+        *out_stats = steel_ref_tape_stats{};
+        return;
+    }
+    *out_stats = to_c_tape_stats(compute_tape_stats(trace->result.tape));
+}
+
+void steel_ref_solver_dynamics_trace_destroy(steel_ref_solver_dynamics_trace* trace) {
+    delete trace;
+}
+
+steel_ref_staged_dynamics* steel_ref_trace_solver_world_staged_dynamics(
+    const steel_ref_solver* solver,
+    int32_t world,
+    const steel_ref_bake_config* config
+) {
+    if (solver == nullptr || !solver->impl) return nullptr;
+    const ModelData& m = solver->impl->model();
+    if (world < 0 || world >= m.world_count) return nullptr;
+    auto* handle = new steel_ref_staged_dynamics();
+    handle->plan = trace_world_staged_dynamics(m, solver->impl->options(), world, from_c_bake_config(config));
+    return handle;
+}
+
+size_t steel_ref_staged_dynamics_emit_metal(
+    const steel_ref_staged_dynamics* plan,
+    const char* prefix,
+    bool schedule_live_range,
+    char* out_buf,
+    size_t out_buf_cap
+) {
+    if (plan == nullptr) return 0u;
+    const std::string pfx = (prefix != nullptr && prefix[0] != '\0') ? std::string(prefix) : std::string("staged");
+    const std::string code = emit_metal_staged_dynamics(plan->plan, pfx, schedule_live_range);
+    return copy_string_out(code, out_buf, out_buf_cap);
+}
+
+void steel_ref_staged_dynamics_stats(
+    const steel_ref_staged_dynamics* plan,
+    steel_ref_tape_stats* out_stage0_stats,
+    steel_ref_tape_stats* out_stage1_stats,
+    int32_t* out_hnz_count,
+    int32_t* out_lnz_count
+) {
+    if (plan == nullptr) return;
+    if (out_stage0_stats != nullptr) *out_stage0_stats = to_c_tape_stats(compute_tape_stats(plan->plan.stage0_fk_rnea_crba));
+    if (out_stage1_stats != nullptr) *out_stage1_stats = to_c_tape_stats(compute_tape_stats(plan->plan.stage1_factor_predict));
+    if (out_hnz_count != nullptr) *out_hnz_count = plan->plan.hnz_count;
+    if (out_lnz_count != nullptr) *out_lnz_count = plan->plan.lnz_count;
+}
+
+void steel_ref_staged_dynamics_destroy(steel_ref_staged_dynamics* plan) {
+    delete plan;
+}
+
+uint64_t steel_ref_solver_world_compilation_hash(
+    const steel_ref_solver* solver,
+    int32_t world,
+    const steel_ref_bake_config* config
+) {
+    if (solver == nullptr || !solver->impl) return 0ULL;
+    return compute_world_compilation_hash(
+        solver->impl->model(), solver->impl->options(), world, from_c_bake_config(config));
+}
+
+steel_ref_compilation_decision steel_ref_solver_choose_compilation_plan(
+    const steel_ref_solver* solver,
+    int32_t world_count,
+    bool has_dynamic_contacts,
+    const steel_ref_bake_config* config
+) {
+    steel_ref_compilation_decision out{};
+    if (solver == nullptr || !solver->impl) return out;
+    const CompilationDecision dec = choose_compilation_plan(
+        solver->impl->model(), solver->impl->options(), world_count, has_dynamic_contacts,
+        from_c_bake_config(config));
+    out.strategy = static_cast<int32_t>(dec.strategy);
+    out.dofs_per_world = dec.dofs_per_world;
+    out.world_count = dec.world_count;
+    out.estimated_nodes = dec.estimated_nodes;
+    out.estimated_peak_live = dec.estimated_peak_live;
+    return out;
+}
 size_t steel_ref_tape_node_count(const steel_ref_tape* tape) {
     return tape != nullptr ? tape->tape.nodes().size() : 0u;
 }
 
 size_t steel_ref_tape_output_count(const steel_ref_tape* tape) {
     return tape != nullptr ? tape->tape.outputs().size() : 0u;
+}
+
+void steel_ref_tape_get_stats(const steel_ref_tape* tape, steel_ref_tape_stats* out_stats) {
+    if (out_stats == nullptr) return;
+    if (tape == nullptr) {
+        *out_stats = steel_ref_tape_stats{};
+        return;
+    }
+    *out_stats = to_c_tape_stats(compute_tape_stats(tape->tape));
 }
 
 size_t steel_ref_tape_emit_code(
@@ -174,7 +382,7 @@ size_t steel_ref_tape_emit_code(
     size_t out_buf_cap
 ) {
     if (tape == nullptr) return 0u;
-    if (target < STEEL_REF_CODEGEN_CPP20 || target > STEEL_REF_CODEGEN_CUDA) {
+    if (target < STEEL_REF_CODEGEN_CPP20 || target > STEEL_REF_CODEGEN_CPP20_SIMD) {
         if (out_buf != nullptr && out_buf_cap > 0) out_buf[0] = '\0';
         return 0u;
     }
@@ -184,12 +392,39 @@ size_t steel_ref_tape_emit_code(
     cg.target = static_cast<CodegenTarget>(target);
     cg.single_precision = single_precision;
     const std::string code = emit_kernel(tape->tape, cg);
-    if (out_buf != nullptr && out_buf_cap > 0) {
-        const size_t n = std::min(code.size(), out_buf_cap - 1u);
-        if (n > 0) std::memcpy(out_buf, code.data(), n);
-        out_buf[n] = '\0';
-    }
-    return code.size();
+    return copy_string_out(code, out_buf, out_buf_cap);
+}
+
+size_t steel_ref_tape_emit_metal_world_step(
+    const steel_ref_tape* tape,
+    const char* prefix,
+    int32_t nq,
+    int32_t nd,
+    bool schedule_live_range,
+    char* out_buf,
+    size_t out_buf_cap
+) {
+    if (tape == nullptr) return 0u;
+    const std::string pfx = (prefix != nullptr && prefix[0] != '\0') ? std::string(prefix) : std::string("baked_world");
+    const std::string code = emit_metal_batched_world_step(tape->tape, pfx, nq, nd, schedule_live_range);
+    return copy_string_out(code, out_buf, out_buf_cap);
+}
+
+size_t steel_ref_tape_emit_metal_world_dynamics(
+    const steel_ref_tape* tape,
+    const char* prefix,
+    int32_t nq,
+    int32_t nd,
+    int32_t nb,
+    int32_t lnz_count,
+    bool schedule_live_range,
+    char* out_buf,
+    size_t out_buf_cap
+) {
+    if (tape == nullptr) return 0u;
+    const std::string pfx = (prefix != nullptr && prefix[0] != '\0') ? std::string(prefix) : std::string("baked_dyn");
+    const std::string code = emit_metal_batched_world_dynamics(tape->tape, pfx, nq, nd, nb, lnz_count, schedule_live_range);
+    return copy_string_out(code, out_buf, out_buf_cap);
 }
 
 size_t steel_ref_tape_emit_metal_dynamics_kernel(

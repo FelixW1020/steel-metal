@@ -14,17 +14,134 @@ private func codegenTargetToCRef(_ target: SteelCodegenTarget) -> Int32 {
     case .cpp20: return Int32(STEEL_REF_CODEGEN_CPP20.rawValue)
     case .metalSL: return Int32(STEEL_REF_CODEGEN_METAL_SL.rawValue)
     case .cuda: return Int32(STEEL_REF_CODEGEN_CUDA.rawValue)
+    case .cpp20Simd: return Int32(STEEL_REF_CODEGEN_CPP20_SIMD.rawValue)
     }
 }
 
-/// Target language for emitting baked straight-line articulation kernels from `SteelTraceTape`.
+private func readCString(_ query: (UnsafeMutablePointer<CChar>?, Int) -> Int) -> String {
+    let needed = query(nil, 0)
+    guard needed > 0 else { return "" }
+    var buf = [CChar](repeating: 0, count: needed + 1)
+    _ = buf.withUnsafeMutableBufferPointer { pBuf in
+        query(pBuf.baseAddress, needed + 1)
+    }
+    return String(cString: buf)
+}
+
+/// Target language for emitting baked articulation kernels from `SteelTraceTape`.
 public enum SteelCodegenTarget: Int32, Sendable, Hashable {
     case cpp20 = 0
     case metalSL = 1
     case cuda = 2
+    case cpp20Simd = 3
 }
 
-/// Recorded straight-line symbolic DAG of an articulation's kinematics or dynamics.
+/// Bitmask selecting physical parameters kept as runtime symbolic inputs instead of baked literals.
+public struct SteelBakeDynamicMask: OptionSet, Sendable, Hashable {
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
+
+    public static let none        = SteelBakeDynamicMask([])
+    public static let massInertia = SteelBakeDynamicMask(rawValue: UInt32(STEEL_REF_BAKE_DYNAMIC_MASS_INERTIA.rawValue))
+    public static let drives      = SteelBakeDynamicMask(rawValue: UInt32(STEEL_REF_BAKE_DYNAMIC_DRIVES.rawValue))
+    public static let limits      = SteelBakeDynamicMask(rawValue: UInt32(STEEL_REF_BAKE_DYNAMIC_LIMITS.rawValue))
+    public static let damping     = SteelBakeDynamicMask(rawValue: UInt32(STEEL_REF_BAKE_DYNAMIC_DAMPING.rawValue))
+}
+
+/// Configuration controlling symbolic tracing, loop rolling, scheduling, fission, and domain randomization.
+public struct SteelBakeConfig: Sendable, Hashable {
+    public var useReverseCholesky: Bool
+    public var loopRolledPGS: Bool
+    public var scheduleLiveRange: Bool
+    public var dynamicMask: SteelBakeDynamicMask
+    public var fissionDofThreshold: Int
+    public var fissionLiveThreshold: Int
+
+    public init(
+        useReverseCholesky: Bool = true,
+        loopRolledPGS: Bool = true,
+        scheduleLiveRange: Bool = true,
+        dynamicMask: SteelBakeDynamicMask = .none,
+        fissionDofThreshold: Int = 28,
+        fissionLiveThreshold: Int = 420
+    ) {
+        self.useReverseCholesky = useReverseCholesky
+        self.loopRolledPGS = loopRolledPGS
+        self.scheduleLiveRange = scheduleLiveRange
+        self.dynamicMask = dynamicMask
+        self.fissionDofThreshold = fissionDofThreshold
+        self.fissionLiveThreshold = fissionLiveThreshold
+    }
+
+    func toC() -> steel_ref_bake_config {
+        steel_ref_bake_config(
+            use_reverse_cholesky: useReverseCholesky,
+            loop_rolled_pgs: loopRolledPGS,
+            schedule_live_range: scheduleLiveRange,
+            dynamic_mask: dynamicMask.rawValue,
+            fission_dof_threshold: Int32(fissionDofThreshold),
+            fission_live_threshold: Int32(fissionLiveThreshold)
+        )
+    }
+}
+
+/// Summary statistics and live-range register pressure metrics for a `SteelTraceTape`.
+public struct SteelTraceTapeStats: Sendable, Equatable {
+    public let totalNodes: Int
+    public let arithNodes: Int
+    public let transNodes: Int
+    public let selectNodes: Int
+    public let inputNodes: Int
+    public let constNodes: Int
+    public let outputCount: Int
+    public let loopCount: Int
+    public let callCount: Int
+    public let loopBodyNodes: Int
+    public let peakLiveValues: Int
+    public let scheduledPeakLiveValues: Int
+
+    init(_ c: steel_ref_tape_stats) {
+        totalNodes = Int(c.total_nodes)
+        arithNodes = Int(c.arith_nodes)
+        transNodes = Int(c.trans_nodes)
+        selectNodes = Int(c.select_nodes)
+        inputNodes = Int(c.input_nodes)
+        constNodes = Int(c.const_nodes)
+        outputCount = Int(c.output_count)
+        loopCount = Int(c.loop_count)
+        callCount = Int(c.call_count)
+        loopBodyNodes = Int(c.loop_body_nodes)
+        peakLiveValues = Int(c.peak_live_values)
+        scheduledPeakLiveValues = Int(c.scheduled_peak_live_values)
+    }
+}
+
+/// Strategy chosen by the deterministic compilation profitability model.
+public enum SteelCompilationStrategy: Int32, Sendable, Hashable {
+    case fallbackGeneral = 0
+    case fullStep1TPerWorld = 1
+    case dynamicsStage1TPerWorld = 2
+    case stagedDynamics = 3
+}
+
+/// Output of `chooseCompilationPlan`.
+public struct SteelCompilationDecision: Sendable, Equatable {
+    public let strategy: SteelCompilationStrategy
+    public let dofsPerWorld: Int
+    public let worldCount: Int
+    public let estimatedNodes: Int
+    public let estimatedPeakLive: Int
+
+    init(_ c: steel_ref_compilation_decision) {
+        strategy = SteelCompilationStrategy(rawValue: c.strategy) ?? .fallbackGeneral
+        dofsPerWorld = Int(c.dofs_per_world)
+        worldCount = Int(c.world_count)
+        estimatedNodes = Int(c.estimated_nodes)
+        estimatedPeakLive = Int(c.estimated_peak_live)
+    }
+}
+
+/// Recorded structured SSA DAG of an articulation or world's kinematics, dynamics, or full step.
 public final class SteelTraceTape {
     let ptr: OpaquePointer
 
@@ -44,24 +161,114 @@ public final class SteelTraceTape {
         Int(steel_ref_tape_output_count(ptr))
     }
 
+    public var stats: SteelTraceTapeStats {
+        var st = steel_ref_tape_stats()
+        steel_ref_tape_get_stats(ptr, &st)
+        return SteelTraceTapeStats(st)
+    }
+
     public func emitCode(
         functionName: String = "baked_kernel",
         target: SteelCodegenTarget = .cpp20,
         singlePrecision: Bool = true
     ) -> String {
         let cTarget = codegenTargetToCRef(target)
-        let needed = functionName.withCString { namePtr in
-            steel_ref_tape_emit_code(ptr, namePtr, cTarget, singlePrecision, nil, 0)
-        }
-        guard needed > 0 else { return "" }
-        var buf = [CChar](repeating: 0, count: needed + 1)
-        _ = functionName.withCString { namePtr in
-            buf.withUnsafeMutableBufferPointer { pBuf in
-                steel_ref_tape_emit_code(
-                    ptr, namePtr, cTarget, singlePrecision, pBuf.baseAddress, needed + 1)
+        return functionName.withCString { namePtr in
+            readCString { buf, cap in
+                steel_ref_tape_emit_code(ptr, namePtr, cTarget, singlePrecision, buf, cap)
             }
         }
-        return String(cString: buf)
+    }
+
+    /// Emit batched Metal full-step kernels (`<prefix>_substep_aos`, `<prefix>_frame_aos`,
+    /// `<prefix>_substep_soa`, `<prefix>_frame_soa`, and `<prefix>_solver_full_step`).
+    public func emitMetalWorldStep(
+        prefix: String = "baked_world",
+        coordCount: Int,
+        dofCount: Int,
+        scheduleLiveRange: Bool = true
+    ) -> String {
+        prefix.withCString { pfxPtr in
+            readCString { buf, cap in
+                steel_ref_tape_emit_metal_world_step(
+                    ptr, pfxPtr, Int32(coordCount), Int32(dofCount), scheduleLiveRange, buf, cap)
+            }
+        }
+    }
+
+    /// Emit batched Metal dynamics kernels (`<prefix>_dynamics_aos`, `<prefix>_dynamics_soa`).
+    public func emitMetalWorldDynamics(
+        prefix: String = "baked_dyn",
+        coordCount: Int,
+        dofCount: Int,
+        bodyCount: Int,
+        lnzCount: Int,
+        scheduleLiveRange: Bool = true
+    ) -> String {
+        prefix.withCString { pfxPtr in
+            readCString { buf, cap in
+                steel_ref_tape_emit_metal_world_dynamics(
+                    ptr, pfxPtr, Int32(coordCount), Int32(dofCount),
+                    Int32(bodyCount), Int32(lnzCount), scheduleLiveRange, buf, cap)
+            }
+        }
+    }
+}
+
+/// Traced drop-in Metal dynamics stage compatible with `SteelMetalSolver`'s device buffers.
+public final class SteelSolverDynamicsTrace {
+    let ptr: OpaquePointer
+
+    init(_ ptr: OpaquePointer) {
+        self.ptr = ptr
+    }
+
+    deinit {
+        steel_ref_solver_dynamics_trace_destroy(ptr)
+    }
+
+    public var stats: SteelTraceTapeStats {
+        var st = steel_ref_tape_stats()
+        steel_ref_solver_dynamics_trace_stats(ptr, &st)
+        return SteelTraceTapeStats(st)
+    }
+
+    public func emitMetal(prefix: String = "compiled") -> String {
+        prefix.withCString { pfxPtr in
+            readCString { buf, cap in
+                steel_ref_solver_dynamics_trace_emit_metal(ptr, pfxPtr, buf, cap)
+            }
+        }
+    }
+}
+
+/// 2-stage fissioned world dynamics plan (`Stage 0: FK+ID+Tau+CRBA` -> `Stage 1: ReverseChol+Predictor`).
+public final class SteelStagedDynamicsPlan {
+    let ptr: OpaquePointer
+
+    init(_ ptr: OpaquePointer) {
+        self.ptr = ptr
+    }
+
+    deinit {
+        steel_ref_staged_dynamics_destroy(ptr)
+    }
+
+    public var summary: (stage0: SteelTraceTapeStats, stage1: SteelTraceTapeStats, hnzCount: Int, lnzCount: Int) {
+        var s0 = steel_ref_tape_stats()
+        var s1 = steel_ref_tape_stats()
+        var hnz: Int32 = 0
+        var lnz: Int32 = 0
+        steel_ref_staged_dynamics_stats(ptr, &s0, &s1, &hnz, &lnz)
+        return (SteelTraceTapeStats(s0), SteelTraceTapeStats(s1), Int(hnz), Int(lnz))
+    }
+
+    public func emitMetal(prefix: String = "staged", scheduleLiveRange: Bool = true) -> String {
+        prefix.withCString { pfxPtr in
+            readCString { buf, cap in
+                steel_ref_staged_dynamics_emit_metal(ptr, pfxPtr, scheduleLiveRange, buf, cap)
+            }
+        }
     }
 }
 
@@ -76,14 +283,72 @@ extension SteelCPUSolver {
 
     /// Trace fused FK -> ID -> Tau -> CRBA -> Cholesky -> Predictor dynamics of articulation `art`
     /// directly from the solver's live authoritative model and options.
-    /// Time step `dt` is evaluated dynamically as a runtime symbolic input at step time; the optional
-    /// `dt` parameter is retained for source compatibility and ignored.
     public func traceArticulationDynamics(art: Int, dt: Float = 0) -> SteelTraceTape? {
         _ = dt
         return steel_ref_trace_solver_articulation_dynamics(refSolver, Int32(art)).map(SteelTraceTape.init)
     }
 
-    /// Emit a standalone C++20, MetalSL, or CUDA kernel from a traced articulation tape.
+    /// Trace one complete contact-free substep of `world` (prescale -> FK -> ID -> Tau -> CRBA ->
+    /// Cholesky -> Predictor -> Joint Limits/Drives/VelLimits PGS -> Integrate).
+    public func traceWorldFullStep(
+        world: Int = 0,
+        config: SteelBakeConfig = SteelBakeConfig()
+    ) -> SteelTraceTape? {
+        var c = config.toC()
+        return steel_ref_trace_solver_world_full_step(refSolver, Int32(world), &c).map(SteelTraceTape.init)
+    }
+
+    /// Trace standalone dynamics outputs (`body_pos`, `body_rot`, `L_nz`, `v_hat`) for `world`.
+    public func traceWorldDynamics(
+        world: Int = 0,
+        config: SteelBakeConfig = SteelBakeConfig()
+    ) -> SteelTraceTape? {
+        var c = config.toC()
+        return steel_ref_trace_solver_world_dynamics(refSolver, Int32(world), &c).map(SteelTraceTape.init)
+    }
+
+    /// Trace the complete `SteelMetalSolver`-compatible dynamics stage with explicit scatter layout for `world`.
+    public func traceWorldDynamicsLayout(
+        world: Int = 0,
+        config: SteelBakeConfig = SteelBakeConfig()
+    ) -> SteelSolverDynamicsTrace? {
+        var c = config.toC()
+        return steel_ref_trace_solver_world_dynamics_layout(refSolver, Int32(world), &c)
+            .map(SteelSolverDynamicsTrace.init)
+    }
+
+    /// Trace a 2-stage register-fissioned dynamics plan for high-DOF worlds.
+    public func traceWorldStagedDynamics(
+        world: Int = 0,
+        config: SteelBakeConfig = SteelBakeConfig()
+    ) -> SteelStagedDynamicsPlan? {
+        var c = config.toC()
+        return steel_ref_trace_solver_world_staged_dynamics(refSolver, Int32(world), &c)
+            .map(SteelStagedDynamicsPlan.init)
+    }
+
+    /// Deterministic 64-bit cache key for compiled kernels of `world`.
+    public func worldCompilationHash(
+        world: Int = 0,
+        config: SteelBakeConfig = SteelBakeConfig()
+    ) -> UInt64 {
+        var c = config.toC()
+        return steel_ref_solver_world_compilation_hash(refSolver, Int32(world), &c)
+    }
+
+    /// Evaluate the deterministic compilation profitability model for this solver.
+    public func chooseCompilationPlan(
+        worldCount: Int? = nil,
+        hasDynamicContacts: Bool = false,
+        config: SteelBakeConfig = SteelBakeConfig()
+    ) -> SteelCompilationDecision {
+        var c = config.toC()
+        let dec = steel_ref_solver_choose_compilation_plan(
+            refSolver, Int32(worldCount ?? model.worldCount), hasDynamicContacts, &c)
+        return SteelCompilationDecision(dec)
+    }
+
+    /// Emit a standalone C++20, C++20 SIMD, MetalSL, or CUDA kernel from a traced articulation tape.
     public func emitBakedKernel(
         tape: SteelTraceTape,
         functionName: String = "baked_kernel",
@@ -95,8 +360,7 @@ extension SteelCPUSolver {
 
     /// Bake articulation `art`'s dynamics from the solver's live authoritative model and options
     /// into a `TraceTape`-backed specialization kernel and inject it into this solver's
-    /// `SpecializationRegistry`. Subsequent live model/option edits automatically invalidate stale
-    /// baked kernels and fall back to the general reference until re-baked.
+    /// `SpecializationRegistry`.
     public func injectBakedArticulation(
         art: Int,
         dt: Float = 0,

@@ -168,3 +168,18 @@ public struct SteelMetalSpecializationHooks {
         return fullStepEncoder
     }
 }
+
+/// Zero-copy Metal buffer context passed to an optional compiled full-step kernel hook
+/// installed directly on `SteelMetalSolver` for contact-free batched rollouts.
+public struct SteelMetalCompiledFullStepContext {
+    public let encoder: MTLComputeCommandEncoder
+    public let steps: Int
+    public let dt: Float
+    public let worldCount: Int
+    public let modelRevision: Int
+    public let gravity: F3
+    public let iterations: Int
+    public let bQ: MTLBuffer
+    public let bQd: MTLBuffer
+    public let bControls: MTLBuffer
+}
