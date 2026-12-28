@@ -15,6 +15,7 @@ public struct SteelMetalDynamicsOptionsStamp: Equatable, Sendable {
     public let fuseJointVelocityLimits: Bool
     public let velocityLimitActivationFraction: Float
     public let sleepEnabled: Bool
+    public let massMatrixInterval: Int
 
     public init(options: SteelOptions) {
         angularDamping = options.angularDamping
@@ -23,6 +24,50 @@ public struct SteelMetalDynamicsOptionsStamp: Equatable, Sendable {
         fuseJointVelocityLimits = options.fuseJointVelocityLimits
         velocityLimitActivationFraction = options.velocityLimitActivationFraction
         sleepEnabled = options.sleepEnabled
+        massMatrixInterval = options.massMatrixInterval
+    }
+}
+
+/// Snapshot of every `SteelOptions` field baked into a compiled full-step Metal kernel.
+/// Used by `compiledFullStepHook` to invalidate stale kernels automatically when runtime
+/// options change.
+public struct SteelMetalFullStepOptionsStamp: Equatable, Sendable {
+    public let iterations: Int
+    public let velocityIterations: Int
+    public let beta: Float
+    public let cfm: Float
+    public let omega: Float
+    public let angularDamping: Float
+    public let scaleSaturatedDrives: Bool
+    public let massMatrixRelativeLoad: Float
+    public let fuseJointVelocityLimits: Bool
+    public let velocityLimitActivationFraction: Float
+    public let jointLimitActivationGap: Float
+    public let jointLimitActivationSpeedScale: Float
+    public let impactModel: SteelImpactModel
+    public let nesterovMomentum: Bool
+    public let convergenceEpsilon: Float
+    public let sleepEnabled: Bool
+    public let massMatrixInterval: Int
+
+    public init(options: SteelOptions) {
+        iterations = options.iterations
+        velocityIterations = options.velocityIterations
+        beta = options.beta
+        cfm = options.cfm
+        omega = options.omega
+        angularDamping = options.angularDamping
+        scaleSaturatedDrives = options.scaleSaturatedDrives
+        massMatrixRelativeLoad = options.massMatrixRelativeLoad
+        fuseJointVelocityLimits = options.fuseJointVelocityLimits
+        velocityLimitActivationFraction = options.velocityLimitActivationFraction
+        jointLimitActivationGap = options.jointLimitActivationGap
+        jointLimitActivationSpeedScale = options.jointLimitActivationSpeedScale
+        impactModel = options.impactModel
+        nesterovMomentum = options.nesterovMomentum
+        convergenceEpsilon = options.convergenceEpsilon
+        sleepEnabled = options.sleepEnabled
+        massMatrixInterval = options.massMatrixInterval
     }
 }
 
@@ -179,7 +224,36 @@ public struct SteelMetalCompiledFullStepContext {
     public let modelRevision: Int
     public let gravity: F3
     public let iterations: Int
+    public let options: SteelOptions
+    public let optionsStamp: SteelMetalFullStepOptionsStamp
     public let bQ: MTLBuffer
     public let bQd: MTLBuffer
     public let bControls: MTLBuffer
+
+    public init(
+        encoder: MTLComputeCommandEncoder,
+        steps: Int,
+        dt: Float,
+        worldCount: Int,
+        modelRevision: Int,
+        gravity: F3,
+        iterations: Int,
+        options: SteelOptions = SteelOptions(),
+        bQ: MTLBuffer,
+        bQd: MTLBuffer,
+        bControls: MTLBuffer
+    ) {
+        self.encoder = encoder
+        self.steps = steps
+        self.dt = dt
+        self.worldCount = worldCount
+        self.modelRevision = modelRevision
+        self.gravity = gravity
+        self.iterations = iterations
+        self.options = options
+        self.optionsStamp = SteelMetalFullStepOptionsStamp(options: options)
+        self.bQ = bQ
+        self.bQd = bQd
+        self.bControls = bControls
+    }
 }

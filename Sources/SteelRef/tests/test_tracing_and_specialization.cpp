@@ -1918,6 +1918,304 @@ void test_tier1_dynamic_parameter_masks() {
             CHECK_NEAR(qd_out[i], st.qd[static_cast<size_t>(i)], 1e-4);
         }
     }
+
+    // 2. BAKE_DYNAMIC_DRIVES | BAKE_DYNAMIC_LIMITS: hit joint & velocity limits, plus zeroed
+    //    runtime gains (target_ke=target_kd=0) and zeroed runtime velocity_limit (must NOT freeze!).
+    {
+        BakeConfig lim_cfg;
+        lim_cfg.use_reverse_cholesky = true;
+        lim_cfg.loop_rolled_pgs = true;
+        lim_cfg.dynamic_mask = BAKE_DYNAMIC_DRIVES | BAKE_DYNAMIC_LIMITS;
+
+        const TraceTape lim_tape = trace_world_full_step(base_m, opt, 0, lim_cfg);
+        CHECK(lim_tape.input_slots().size() == 13u);  // 7 standard + ke, kd, effort, lo, hi, vlim
+
+        for (int case_id = 0; case_id < 3; ++case_id) {
+            ModelData mod = base_m;
+            if (case_id == 0) {
+                // Tighten limits so q[0] hits upper limit and qd[1] hits velocity limit.
+                mod.limit_lower = {-0.25f, -0.35f, -0.5f, -0.5f};
+                mod.limit_upper = {0.25f, 0.35f, 0.5f, 0.5f};
+                mod.velocity_limit = {1.2f, 0.8f, 2.0f, 2.0f};
+                mod.initial_q = {0.32f, -0.38f, 0.25f, -0.2f};
+                mod.initial_qd = {2.5f, -2.5f, 1.5f, -1.0f};
+            } else if (case_id == 1) {
+                // Zero runtime drive gains on DOF 0 -> drive row inactive, VelocityLimit + prescale active.
+                mod.target_ke[0] = 0.0f;
+                mod.target_kd[0] = 0.0f;
+                mod.velocity_limit = {1.5f, 3.0f, 4.0f, 4.0f};
+                mod.initial_qd = {4.5f, -1.2f, 0.6f, -0.5f};
+            } else {
+                // Zero runtime velocity_limit on DOF 0 -> disables velocity clamp (must NOT freeze to 0!).
+                mod.velocity_limit[0] = 0.0f;
+                mod.initial_qd = {4.5f, -1.2f, 0.6f, -0.5f};
+            }
+            mod.finalize_integrated();
+
+            RefSolver ref(mod, opt);
+            OwnedState st(ref.model());
+            StateView sv = st.view();
+            CHECK(ref.step(sv, dt) == Status::Ok);
+
+            float dt_arr[1] = {dt};
+            std::vector<float> zero_tau(4, 0.0f);
+            const float* ins[13] = {
+                mod.initial_q.data(),
+                mod.initial_qd.data(),
+                mod.initial_target_pos.data(),
+                mod.initial_target_vel.data(),
+                zero_tau.data(),
+                grav,
+                dt_arr,
+                mod.target_ke.data(),
+                mod.target_kd.data(),
+                mod.effort_limit.data(),
+                mod.limit_lower.data(),
+                mod.limit_upper.data(),
+                mod.velocity_limit.data(),
+            };
+            float q_out[4] = {};
+            float qd_out[4] = {};
+            float* outs[2] = {q_out, qd_out};
+            lim_tape.evaluate(ins, outs);
+
+            for (int i = 0; i < 4; ++i) {
+                CHECK_NEAR(q_out[i], st.q[static_cast<size_t>(i)], 2e-5);
+                CHECK_NEAR(qd_out[i], st.qd[static_cast<size_t>(i)], 1e-4);
+            }
+            if (case_id == 2) {
+                // Ensure DOF 0 was not frozen to 0 when runtime velocity_limit == 0!
+                CHECK(std::fabs(qd_out[0]) > 1.0f);
+            }
+        }
+    }
+
+    // 3. Explicit passive stiffness > 0 with BAKE_DYNAMIC_DAMPING (P0-2 bug 1 regression).
+    {
+        ModelData spring_m = base_m;
+        spring_m.passive_stiffness = {35.0f, 25.0f, 18.0f, 12.0f};
+        spring_m.spring_reference = {0.1f, -0.15f, 0.2f, -0.05f};
+        spring_m.finalize_integrated();
+
+        BakeConfig damp_cfg;
+        damp_cfg.dynamic_mask = BAKE_DYNAMIC_DAMPING;
+        const TraceTape damp_tape = trace_world_full_step(spring_m, opt, 0, damp_cfg);
+
+        ModelData mod = spring_m;
+        mod.passive_damping = {0.4f, 0.25f, 0.3f, 0.15f};
+        mod.finalize_integrated();
+
+        RefSolver ref(mod, opt);
+        OwnedState st(ref.model());
+        StateView sv = st.view();
+        CHECK(ref.step(sv, dt) == Status::Ok);
+
+        float dt_arr[1] = {dt};
+        std::vector<float> zero_tau(4, 0.0f);
+        const float* ins[8] = {
+            mod.initial_q.data(), mod.initial_qd.data(),
+            mod.initial_target_pos.data(), mod.initial_target_vel.data(),
+            zero_tau.data(), grav, dt_arr, mod.passive_damping.data(),
+        };
+        float q_out[4] = {}, qd_out[4] = {};
+        float* outs[2] = {q_out, qd_out};
+        damp_tape.evaluate(ins, outs);
+        for (int i = 0; i < 4; ++i) {
+            CHECK_NEAR(q_out[i], st.q[static_cast<size_t>(i)], 2e-5);
+            CHECK_NEAR(qd_out[i], st.qd[static_cast<size_t>(i)], 1e-4);
+        }
+    }
+
+    // 4. Clamped explicit drives (`clamps_explicit_drive_effort = 1`) with and without
+    //    `scale_saturated_drives` + dynamic `effort_limit` (P0-2 bug 3 regression).
+    for (bool scale_sat : {false, true}) {
+        ModelData clamp_m = base_m;
+        clamp_m.clamps_explicit_drive_effort = {1, 1, 1, 1};
+        clamp_m.target_ke = {400.0f, 350.0f, 300.0f, 250.0f};
+        clamp_m.target_kd = {20.0f, 15.0f, 12.0f, 10.0f};
+        clamp_m.effort_limit = {4.0f, 3.0f, 2.5f, 2.0f};
+        clamp_m.initial_target_pos = {-0.8f, 0.9f, -0.7f, 0.8f};
+        clamp_m.finalize_integrated();
+
+        Options clamp_opt = opt;
+        clamp_opt.scale_saturated_drives = scale_sat;
+
+        BakeConfig drv_cfg;
+        drv_cfg.dynamic_mask = BAKE_DYNAMIC_DRIVES;
+        const TraceTape drv_tape = trace_world_full_step(clamp_m, clamp_opt, 0, drv_cfg);
+
+        ModelData mod = clamp_m;
+        mod.target_ke = {500.0f, 420.0f, 340.0f, 280.0f};
+        mod.effort_limit = {2.5f, 2.0f, 1.8f, 1.5f};  // Strongly saturating!
+        mod.finalize_integrated();
+
+        RefSolver ref(mod, clamp_opt);
+        OwnedState st(ref.model());
+        StateView sv = st.view();
+        CHECK(ref.step(sv, dt) == Status::Ok);
+
+        float dt_arr[1] = {dt};
+        std::vector<float> zero_tau(4, 0.0f);
+        const float* ins[10] = {
+            mod.initial_q.data(), mod.initial_qd.data(),
+            mod.initial_target_pos.data(), mod.initial_target_vel.data(),
+            zero_tau.data(), grav, dt_arr,
+            mod.target_ke.data(), mod.target_kd.data(), mod.effort_limit.data(),
+        };
+        float q_out[4] = {}, qd_out[4] = {};
+        float* outs[2] = {q_out, qd_out};
+        drv_tape.evaluate(ins, outs);
+        for (int i = 0; i < 4; ++i) {
+            CHECK_NEAR(q_out[i], st.q[static_cast<size_t>(i)], 2e-5);
+            CHECK_NEAR(qd_out[i], st.qd[static_cast<size_t>(i)], 1e-4);
+        }
+    }
+
+    // 5. Unbounded revolute drive 2*pi angle wrapping (`|target_pos - q| > pi`) with
+    //    BAKE_DYNAMIC_DRIVES (P0-2 bug 2 regression).
+    {
+        ModelData wrap_m = base_m;
+        wrap_m.effort_limit.assign(4, std::numeric_limits<float>::infinity());
+        wrap_m.clamps_explicit_drive_effort.assign(4, 0);
+        wrap_m.limit_lower.assign(4, -std::numeric_limits<float>::infinity());
+        wrap_m.limit_upper.assign(4, std::numeric_limits<float>::infinity());
+        wrap_m.velocity_limit.assign(4, std::numeric_limits<float>::infinity());
+        wrap_m.initial_q = {2.8f, -2.9f, 3.0f, -2.7f};
+        wrap_m.initial_target_pos = {-2.9f, 2.8f, -2.8f, 2.9f};
+        wrap_m.finalize_integrated();
+
+        BakeConfig wrap_cfg;
+        wrap_cfg.dynamic_mask = BAKE_DYNAMIC_DRIVES;
+        const TraceTape wrap_tape = trace_world_full_step(wrap_m, opt, 0, wrap_cfg);
+
+        ModelData mod = wrap_m;
+        mod.target_ke = {90.0f, 70.0f, 50.0f, 40.0f};
+        mod.target_kd = {6.0f, 5.0f, 4.0f, 3.0f};
+        mod.finalize_integrated();
+
+        RefSolver ref(mod, opt);
+        OwnedState st(ref.model());
+        StateView sv = st.view();
+        CHECK(ref.step(sv, dt) == Status::Ok);
+
+        float dt_arr[1] = {dt};
+        std::vector<float> zero_tau(4, 0.0f);
+        const float* ins[10] = {
+            mod.initial_q.data(), mod.initial_qd.data(),
+            mod.initial_target_pos.data(), mod.initial_target_vel.data(),
+            zero_tau.data(), grav, dt_arr,
+            mod.target_ke.data(), mod.target_kd.data(), mod.effort_limit.data(),
+        };
+        float q_out[4] = {}, qd_out[4] = {};
+        float* outs[2] = {q_out, qd_out};
+        wrap_tape.evaluate(ins, outs);
+        for (int i = 0; i < 4; ++i) {
+            CHECK_NEAR(q_out[i], st.q[static_cast<size_t>(i)], 2e-5);
+            CHECK_NEAR(qd_out[i], st.qd[static_cast<size_t>(i)], 1e-4);
+        }
+    }
+
+    // 6. Dynamic mass/inertia on an anisotropic free body with mass_matrix_relative_load > 0
+    //    (verifies both trace_world_full_step AND trace_world_dynamics gyroscopic parity!).
+    {
+        ModelData free_m = build_single_free_box_model(/*ground_enabled=*/false, /*init_z=*/2.0f);
+        const Quatf q0 = Quatf::from_axis_angle(normalized(Vec3f(1.0f, -0.5f, 0.7f)), 0.85f);
+        free_m.initial_q = {0.2f, -0.1f, 2.0f, q0.x, q0.y, q0.z, q0.w};
+        free_m.initial_qd = {0.4f, -0.3f, 0.2f, 3.2f, -2.4f, 2.8f};
+        free_m.body_mass = {2.0f};
+        free_m.body_inertia = {Vec3f(0.10f, 0.25f, 0.45f)};
+        free_m.finalize_integrated();
+
+        Options gyro_opt = opt;
+        gyro_opt.mass_matrix_relative_load = 0.04f;
+
+        BakeConfig mi_cfg;
+        mi_cfg.use_reverse_cholesky = true;
+        mi_cfg.dynamic_mask = BAKE_DYNAMIC_MASS_INERTIA;
+        const TraceTape full_tape = trace_world_full_step(free_m, gyro_opt, 0, mi_cfg);
+        const TraceTape dyn_free_tape = trace_world_dynamics(free_m, gyro_opt, 0, mi_cfg);
+
+        ModelData mod = free_m;
+        mod.body_mass = {3.5f};
+        mod.body_inertia = {Vec3f(0.06f, 0.22f, 0.52f)};  // Strong anisotropy!
+        mod.finalize_integrated();
+
+        RefSolver ref(mod, gyro_opt);
+        OwnedState st(ref.model());
+        StateView sv = st.view();
+        CHECK(ref.step(sv, dt) == Status::Ok);
+
+        float dt_arr[1] = {dt};
+        std::vector<float> zero_tau(6, 0.0f);
+        const float flat_I[3] = {mod.body_inertia[0].x, mod.body_inertia[0].y, mod.body_inertia[0].z};
+        const float* ins[9] = {
+            mod.initial_q.data(), mod.initial_qd.data(),
+            mod.initial_target_pos.data(), mod.initial_target_vel.data(),
+            zero_tau.data(), grav, dt_arr,
+            mod.body_mass.data(), flat_I,
+        };
+        float q_out[7] = {}, qd_out[6] = {};
+        float* full_outs[2] = {q_out, qd_out};
+        full_tape.evaluate(ins, full_outs);
+        for (int i = 0; i < 7; ++i) CHECK_NEAR(q_out[i], st.q[static_cast<size_t>(i)], 5e-5);
+        for (int i = 0; i < 6; ++i) CHECK_NEAR(qd_out[i], st.qd[static_cast<size_t>(i)], 2e-4);
+
+        float bpos[3] = {}, brot[4] = {}, lnz[21] = {}, vhat[6] = {};
+        float* dyn_outs[4] = {bpos, brot, lnz, vhat};
+        dyn_free_tape.evaluate(ins, dyn_outs);
+        for (int i = 0; i < 6; ++i) {
+            CHECK_NEAR(vhat[i], ref.workspace().v_hat[static_cast<size_t>(i)], 2e-4);
+        }
+    }
+
+    // 7. Cable joint (`JointType::Cable`) material linearization with BAKE_DYNAMIC_DAMPING
+    //    (P0-2 bug 4 regression).
+    {
+        ModelData cable_scene = build_heterogeneous_3world_scene();
+        cable_scene.finalize_integrated();
+        BakeConfig cab_cfg;
+        cab_cfg.use_reverse_cholesky = false;
+        cab_cfg.dynamic_mask = BAKE_DYNAMIC_DAMPING;
+
+        const TraceTape cab_tape = trace_articulation_free_dynamics(cable_scene, opt, 2, cab_cfg);
+        ModelData mod = cable_scene;
+        const int32_t d0 = mod.art_dof_start[2];
+        const int32_t nd_cab = mod.art_dof_count[2];
+        for (int32_t i = 0; i < nd_cab; ++i) {
+            mod.passive_damping[static_cast<size_t>(d0 + i)] *= 1.7f;
+        }
+        mod.finalize_integrated();
+
+        RefSolver ref(mod, opt);
+        OwnedState st(ref.model());
+        StateView sv = st.view();
+        CHECK(ref.prepare_step(sv, dt) == Status::Ok);
+
+        const int32_t j0 = mod.art_joint_start[2];
+        const int32_t q0 = mod.joint_q_start[static_cast<size_t>(j0)];
+        float dt_arr[1] = {dt};
+        std::vector<float> zero_tau(static_cast<size_t>(nd_cab), 0.0f);
+        const float* ins[8] = {
+            mod.initial_q.data() + q0,
+            mod.initial_qd.data() + d0,
+            mod.initial_target_pos.data() + d0,
+            mod.initial_target_vel.data() + d0,
+            zero_tau.data(),
+            grav,
+            dt_arr,
+            mod.passive_damping.data() + d0,
+        };
+        std::vector<float> pos(9), rot(12), com(9), H(static_cast<size_t>(nd_cab * nd_cab)),
+            L(static_cast<size_t>(nd_cab * nd_cab)), tau(static_cast<size_t>(nd_cab)),
+            vhat(static_cast<size_t>(nd_cab));
+        float* outs[7] = {pos.data(), rot.data(), com.data(), H.data(), L.data(), tau.data(), vhat.data()};
+        cab_tape.evaluate(ins, outs);
+
+        const auto& ws = ref.workspace();
+        for (int32_t i = 0; i < nd_cab; ++i) {
+            CHECK_NEAR(vhat[static_cast<size_t>(i)], ws.v_hat[static_cast<size_t>(d0 + i)], 2e-4);
+        }
+    }
 }
 
 void test_tier2_structured_loop_rolled_pgs_and_opaque_calls() {
@@ -1980,6 +2278,66 @@ void test_tier2_structured_loop_rolled_pgs_and_opaque_calls() {
         CHECK_NEAR(qd_roll[static_cast<size_t>(i)], qd_unr[static_cast<size_t>(i)], 1e-6);
         CHECK_NEAR(q_roll[static_cast<size_t>(i)], st_ref.q[static_cast<size_t>(i)], 5e-5);
         CHECK_NEAR(qd_roll[static_cast<size_t>(i)], st_ref.qd[static_cast<size_t>(i)], 2e-4);
+    }
+
+    // 1b. State that actively hits BOTH joint position limits AND mixed finite/infinite velocity
+    //     limits (verifies P1-1 uniform prescaling across infinite-vlim DOFs + rolled/unrolled PGS!).
+    {
+        ModelData lim_m = build_constrained_4dof_chain();
+        // DOF 0: non-row-driven (effort_limit = +inf) with finite velocity_limit = 1.5 -> triggers prescale!
+        // DOF 1: non-row-driven with INFINITE velocity_limit -> must STILL be scaled uniformly by scale!
+        // DOF 2: violates upper position limit (q=0.35 > upper=0.25) -> hits JointLimit row!
+        // DOF 3: finite-effort drive with velocity_limit = 1.8 and qd=5.0 -> hits fused drive speed clamp!
+        lim_m.effort_limit[0] = std::numeric_limits<float>::infinity();
+        lim_m.effort_limit[1] = std::numeric_limits<float>::infinity();
+        lim_m.target_ke[0] = 0.0f;
+        lim_m.target_kd[0] = 0.0f;
+        lim_m.target_ke[1] = 0.0f;
+        lim_m.target_kd[1] = 0.0f;
+        lim_m.velocity_limit = {1.5f, std::numeric_limits<float>::infinity(), 4.0f, 1.8f};
+        lim_m.limit_lower = {-1.1f, -1.0f, -0.25f, -1.2f};
+        lim_m.limit_upper = {1.1f, 1.0f, 0.25f, 1.2f};
+        lim_m.initial_q = {0.2f, -0.2f, 0.26f, 0.1f};
+        lim_m.initial_qd = {6.0f, 4.0f, 2.0f, 5.0f};
+        lim_m.finalize_integrated();
+
+        const TraceTape lim_rolled = trace_world_full_step(lim_m, opt, 0, cfg_rolled);
+        const TraceTape lim_unrolled = trace_world_full_step(lim_m, opt, 0, cfg_unrolled);
+
+        RefSolver ref_lim(lim_m, opt);
+        OwnedState st_lim(ref_lim.model());
+        StateView sv_lim = st_lim.view();
+        CHECK(ref_lim.step(sv_lim, dt) == Status::Ok);
+
+        // Control model without DOF 0 prescaling: DOF 1 should stay ~4.0 instead of ~1.0.
+        ModelData no_pre_m = lim_m;
+        no_pre_m.velocity_limit[0] = std::numeric_limits<float>::infinity();
+        no_pre_m.finalize_integrated();
+        RefSolver ref_no_pre(no_pre_m, opt);
+        OwnedState st_no_pre(ref_no_pre.model());
+        StateView sv_no_pre = st_no_pre.view();
+        CHECK(ref_no_pre.step(sv_no_pre, dt) == Status::Ok);
+
+        float q_rl[4] = {}, qd_rl[4] = {}, q_un[4] = {}, qd_un[4] = {};
+        const float* in_lim[7] = {
+            lim_m.initial_q.data(), lim_m.initial_qd.data(),
+            lim_m.initial_target_pos.data(), lim_m.initial_target_vel.data(),
+            atau.data(), grav, dt_arr,
+        };
+        float* out_rl[2] = {q_rl, qd_rl};
+        float* out_un[2] = {q_un, qd_un};
+        lim_rolled.evaluate(in_lim, out_rl);
+        lim_unrolled.evaluate(in_lim, out_un);
+
+        // Confirm DOF 1 (with infinite velocity_limit) was uniformly prescaled relative to the
+        // un-prescaled control, while matching RefSolver on all 4 DOFs!
+        CHECK(std::fabs(st_no_pre.qd[1] - qd_rl[1]) > 1.5f);
+        for (int i = 0; i < 4; ++i) {
+            CHECK_NEAR(q_rl[i], q_un[i], 1e-6);
+            CHECK_NEAR(qd_rl[i], qd_un[i], 1e-6);
+            CHECK_NEAR(q_rl[i], st_lim.q[static_cast<size_t>(i)], 5e-5);
+            CHECK_NEAR(qd_rl[i], st_lim.qd[static_cast<size_t>(i)], 2e-4);
+        }
     }
 
     // 2. Opaque multi-output primitive call (`TraceOp::Call`) + DCE + evaluation + codegen
@@ -2095,6 +2453,431 @@ void test_tier3_live_range_scheduler_fission_and_cost_model() {
     const ModelData hetero = build_heterogeneous_3world_scene();
     const CompilationDecision d_fallback = choose_compilation_plan(hetero, opt, 3, true, cfg);
     CHECK(d_fallback.strategy == CompilationStrategy::FallbackGeneral);
+
+    // 4. StagedDynamicsPlan parity against RefSolver & trace_world_dynamics on an isolated
+    //    anisotropic free body (verifies P0-4 single-joint L_nz layout AND gyroscopic v_hat!).
+    {
+        ModelData free_m = build_single_free_box_model(/*ground_enabled=*/false, /*init_z=*/2.0f);
+        const Quatf q0 = Quatf::from_axis_angle(normalized(Vec3f(0.4f, 0.8f, -0.5f)), 1.05f);
+        free_m.initial_q = {0.1f, -0.2f, 2.0f, q0.x, q0.y, q0.z, q0.w};
+        free_m.initial_qd = {0.3f, -0.4f, 0.5f, 3.5f, -2.5f, 4.0f};
+        free_m.body_mass = {2.2f};
+        free_m.body_inertia = {Vec3f(0.05f, 0.18f, 0.42f)};
+        free_m.authored_angular_damping = 0.08f;
+        free_m.armature = {0.0f, 0.0f, 0.0f, 0.01f, 0.015f, 0.02f};
+        free_m.finalize_integrated();
+
+        Options gyro_opt = opt;
+        gyro_opt.mass_matrix_relative_load = 0.03f;
+
+        const TraceTape mono_free = trace_world_dynamics(free_m, gyro_opt, 0, cfg);
+        const StagedDynamicsPlan staged_free = trace_world_staged_dynamics(free_m, gyro_opt, 0, cfg);
+        CHECK(staged_free.lnz_count == 21);
+
+        RefSolver ref_free(free_m, gyro_opt);
+        OwnedState st_free(ref_free.model());
+        StateView sv_free = st_free.view();
+        CHECK(ref_free.prepare_step(sv_free, dt) == Status::Ok);
+
+        std::vector<float> ztau(6, 0.0f);
+        std::vector<float> pm(3), rm(4), lm(21), vm(6);
+        std::vector<float> ps(3), rs(4), ls(21), vs(6);
+        const float* fins[7] = {
+            free_m.initial_q.data(), free_m.initial_qd.data(),
+            free_m.initial_target_pos.data(), free_m.initial_target_vel.data(),
+            ztau.data(), grav, dt_arr,
+        };
+        float* fouts[4] = {pm.data(), rm.data(), lm.data(), vm.data()};
+        mono_free.evaluate(fins, fouts);
+        staged_free.evaluate(
+            free_m.initial_q.data(), free_m.initial_qd.data(),
+            free_m.initial_target_pos.data(), free_m.initial_target_vel.data(),
+            ztau.data(), grav, dt,
+            ps.data(), rs.data(), ls.data(), vs.data());
+
+        for (size_t i = 0; i < 21; ++i) CHECK_NEAR(ls[i], lm[i], 1e-5);
+        for (size_t i = 0; i < 6; ++i) {
+            CHECK_NEAR(vs[i], vm[i], 1e-4);
+            CHECK_NEAR(vs[i], ref_free.workspace().v_hat[i], 2e-4);
+        }
+
+        // Staged & solver-dynamics reject dynamic_mask != 0 cleanly (empty tapes, no silent ignore).
+        BakeConfig dyn_cfg = cfg;
+        dyn_cfg.dynamic_mask = BAKE_DYNAMIC_MASS_INERTIA;
+        const StagedDynamicsPlan empty_staged = trace_world_staged_dynamics(free_m, gyro_opt, 0, dyn_cfg);
+        CHECK(empty_staged.stage0_fk_rnea_crba.outputs().empty());
+        CHECK(empty_staged.stage1_factor_predict.outputs().empty());
+        const SolverDynamicsTraceResult empty_sdyn = trace_world_solver_dynamics(free_m, gyro_opt, 0, dyn_cfg);
+        CHECK(empty_sdyn.tape.outputs().empty());
+    }
+
+    // 5. Eligibility guards in choose_compilation_plan (P0-3 / P1-5 regressions).
+    {
+        ModelData fric_m = small4;
+        fric_m.joint_friction[0] = 0.5f;
+        fric_m.finalize_integrated();
+        const CompilationDecision d_fric = choose_compilation_plan(fric_m, opt, 256, false, cfg);
+        CHECK(d_fric.strategy != CompilationStrategy::FullStep1TPerWorld);
+        CHECK(d_fric.strategy == CompilationStrategy::DynamicsStage1TPerWorld);
+
+        Options vel_opt = opt;
+        vel_opt.velocity_iterations = 4;
+        CHECK(choose_compilation_plan(small4, vel_opt, 256, false, cfg).strategy !=
+              CompilationStrategy::FullStep1TPerWorld);
+
+        Options nest_opt = opt;
+        nest_opt.nesterov_momentum = true;
+        CHECK(choose_compilation_plan(small4, nest_opt, 256, false, cfg).strategy !=
+              CompilationStrategy::FullStep1TPerWorld);
+
+        Options imp_opt = opt;
+        imp_opt.impact_model = ImpactModel::AnalyticTargets;
+        CHECK(choose_compilation_plan(small4, imp_opt, 256, false, cfg).strategy !=
+              CompilationStrategy::FullStep1TPerWorld);
+
+        Options conv_opt = opt;
+        conv_opt.convergence_epsilon = 1.0e-4f;
+        CHECK(choose_compilation_plan(small4, conv_opt, 256, false, cfg).strategy !=
+              CompilationStrategy::FullStep1TPerWorld);
+
+        Options sleep_opt = opt;
+        sleep_opt.sleep_enabled = true;
+        CHECK(choose_compilation_plan(small4, sleep_opt, 256, false, cfg).strategy ==
+              CompilationStrategy::FallbackGeneral);
+
+        ModelData kin_m = small4;
+        kin_m.body_kinematic[0] = 1;
+        kin_m.finalize_integrated();
+        CHECK(choose_compilation_plan(kin_m, opt, 256, false, cfg).strategy ==
+              CompilationStrategy::FallbackGeneral);
+
+        Options mm_opt = opt;
+        mm_opt.mass_matrix_interval = 2;
+        CHECK(choose_compilation_plan(small4, mm_opt, 256, false, cfg).strategy ==
+              CompilationStrategy::FallbackGeneral);
+
+        ModelData fload_m = small4;
+        fload_m.joint_friction_load_coeff[0] = 0.1f;
+        fload_m.finalize_integrated();
+        CHECK(choose_compilation_plan(fload_m, opt, 256, false, cfg).strategy ==
+              CompilationStrategy::FallbackGeneral);
+
+        ModelData dahl_m = small4;
+        dahl_m.has_dahl_hysteresis = true;
+        CHECK(choose_compilation_plan(dahl_m, opt, 256, false, cfg).strategy ==
+              CompilationStrategy::FallbackGeneral);
+
+        // Guard against malformed world_dof_start (size < 2).
+        ModelData bad_m;
+        bad_m.world_count = 1;
+        bad_m.articulation_count = 1;
+        bad_m.world_dof_start = {0};
+        CHECK(choose_compilation_plan(bad_m, opt, 64, false, cfg).strategy ==
+              CompilationStrategy::FallbackGeneral);
+    }
+}
+
+void test_compiler_hardening_regressions() {
+    std::printf("Running test_compiler_hardening_regressions...\n");
+
+    // 1. compute_world_compilation_hash: sharing under dynamic_mask + structural finiteness bits + OOB guard.
+    {
+        ModelData m = build_constrained_4dof_chain();
+        Options opt;
+        BakeConfig cfg_mi;
+        cfg_mi.dynamic_mask = BAKE_DYNAMIC_MASS_INERTIA;
+
+        const uint64_t h_base = compute_world_compilation_hash(m, opt, 0, cfg_mi);
+        CHECK(h_base != 0ULL);
+        CHECK(compute_world_compilation_hash(m, opt, -1, cfg_mi) == 0ULL);
+        CHECK(compute_world_compilation_hash(m, opt, 99, cfg_mi) == 0ULL);
+
+        // Mutating masked mass/inertia must preserve the exact same hash!
+        ModelData m_mass = m;
+        m_mass.body_mass[0] *= 2.5f;
+        m_mass.body_inertia[1] = m_mass.body_inertia[1] * 1.7f;
+        m_mass.finalize_integrated();
+        CHECK(compute_world_compilation_hash(m_mass, opt, 0, cfg_mi) == h_base);
+
+        // Mutating an unmasked field (target_ke) must change the hash!
+        ModelData m_ke = m;
+        m_ke.target_ke[0] += 15.0f;
+        m_ke.finalize_integrated();
+        CHECK(compute_world_compilation_hash(m_ke, opt, 0, cfg_mi) != h_base);
+
+        // Under BAKE_DYNAMIC_LIMITS: finite->finite shares hash, finite->infinite changes hash!
+        BakeConfig cfg_lim;
+        cfg_lim.dynamic_mask = BAKE_DYNAMIC_LIMITS;
+        const uint64_t h_lim_base = compute_world_compilation_hash(m, opt, 0, cfg_lim);
+        ModelData m_lim_fin = m;
+        m_lim_fin.limit_lower[0] = -0.45f;
+        m_lim_fin.finalize_integrated();
+        CHECK(compute_world_compilation_hash(m_lim_fin, opt, 0, cfg_lim) == h_lim_base);
+
+        ModelData m_lim_inf = m;
+        m_lim_inf.limit_lower[0] = -std::numeric_limits<float>::infinity();
+        m_lim_inf.finalize_integrated();
+        CHECK(compute_world_compilation_hash(m_lim_inf, opt, 0, cfg_lim) != h_lim_base);
+    }
+
+    // 2. compact_dce() preserves valid zero_id() and one_id() even when 0.0 and 1.0 are dead.
+    {
+        TraceTape t;
+        {
+            TraceTape::Scope sc(t);
+            const uint32_t sx = t.add_input_slot("x", 1u);
+            const uint32_t sy = t.add_output_slot("y", 1u);
+            const TraceScalar x = TraceScalar::input(sx, 0u);
+            const TraceScalar y = x + x;
+            t.record_output(sy, 0u, y.id);
+            t.compact_dce();
+            CHECK(t.zero_id() < t.nodes().size());
+            CHECK(t.one_id() < t.nodes().size());
+            CHECK(t.nodes()[t.zero_id()].op == TraceOp::Const);
+            CHECK_NEAR(t.nodes()[t.zero_id()].imm, 0.0, 1e-12);
+            CHECK(t.nodes()[t.one_id()].op == TraceOp::Const);
+            CHECK_NEAR(t.nodes()[t.one_id()].imm, 1.0, 1e-12);
+        }
+    }
+
+    // 3. Pythagorean rewrite must NOT collapse small distinct inertias or opposite signs.
+    {
+        TraceTape t;
+        {
+            TraceTape::Scope sc(t);
+            const uint32_t sa = t.add_input_slot("a", 1u);
+            const uint32_t sy = t.add_output_slot("y", 2u);
+            const TraceScalar a = TraceScalar::input(sa, 0u);
+            const TraceScalar s = ops::sin(a);
+            const TraceScalar c = ops::cos(a);
+            const TraceScalar y0 = TraceScalar(1.0e-7) * (c * c) + TraceScalar(5.0e-7) * (s * s);
+            const TraceScalar y1 = TraceScalar(2.0e-7) * (s * s) + TraceScalar(-2.0e-7) * (c * c);
+            t.record_output(sy, 0u, y0.id);
+            t.record_output(sy, 1u, y1.id);
+            t.compact_dce();
+        }
+        const double half_pi = 1.5707963267948966;
+        double a0[1] = {0.0}, a1[1] = {half_pi};
+        double y0_out[2] = {}, y1_out[2] = {};
+        const double* in0[1] = {a0};
+        const double* in1[1] = {a1};
+        double* out0[1] = {y0_out};
+        double* out1[1] = {y1_out};
+        t.evaluate(in0, out0);
+        t.evaluate(in1, out1);
+        CHECK_NEAR(y0_out[0], 1.0e-7, 1e-12);
+        CHECK_NEAR(y1_out[0], 5.0e-7, 1e-12);
+        CHECK_NEAR(y0_out[1], -2.0e-7, 1e-12);
+        CHECK_NEAR(y1_out[1], 2.0e-7, 1e-12);
+    }
+
+    // 4. format_literal on 1e40 float32 overflow must NOT emit malformed `inf.0f` / `inff`.
+    {
+        TraceTape t;
+        {
+            TraceTape::Scope sc(t);
+            const uint32_t sy = t.add_output_slot("y", 2u);
+            const TraceScalar big = TraceScalar(1.0e40);
+            const TraceScalar nbig = TraceScalar(-1.0e40);
+            t.record_output(sy, 0u, big.id);
+            t.record_output(sy, 1u, nbig.id);
+            t.compact_dce();
+        }
+        for (CodegenTarget tgt : {CodegenTarget::Cpp20, CodegenTarget::MetalSL}) {
+            CodegenOptions cg;
+            cg.function_name = "big_lit_test";
+            cg.target = tgt;
+            cg.single_precision = true;
+            const std::string code = emit_kernel(t, cg);
+            CHECK(code.find("inf.0f") == std::string::npos);
+            CHECK(code.find("inff") == std::string::npos);
+            CHECK(code.find("INFINITY") != std::string::npos);
+        }
+    }
+
+    // 5. CmpEq(x,x) / CmpNe(x,x) NaN preservation, Min/Max NaN order, and Rsqrt on negative s.
+    {
+        TraceTape t;
+        {
+            TraceTape::Scope sc(t);
+            const uint32_t sx = t.add_input_slot("x", 3u);
+            const uint32_t sy = t.add_output_slot("y", 8u);
+            const TraceScalar x0 = TraceScalar::input(sx, 0u);
+            const TraceScalar x1 = TraceScalar::input(sx, 1u);
+            const TraceScalar x2 = TraceScalar::input(sx, 2u);
+
+            const TraceScalar eq_self = ops::select(ops::eq(x0, x0), TraceScalar(1.0), TraceScalar(0.0));
+            const TraceScalar ne_self = ops::select(ops::ne(x0, x0), TraceScalar(1.0), TraceScalar(0.0));
+            const TraceScalar min_ab = ops::min(x0, x1);
+            const TraceScalar min_ba = ops::min(x1, x0);
+            const TraceScalar max_ab = ops::max(x0, x1);
+            const TraceScalar max_ba = ops::max(x1, x0);
+            const TraceScalar rs = TraceScalar(1.0) / ops::sqrt(x2);
+            const TraceScalar rs_sq = (x1 * rs) * (x1 * rs);
+
+            t.record_output(sy, 0u, eq_self.id);
+            t.record_output(sy, 1u, ne_self.id);
+            t.record_output(sy, 2u, min_ab.id);
+            t.record_output(sy, 3u, min_ba.id);
+            t.record_output(sy, 4u, max_ab.id);
+            t.record_output(sy, 5u, max_ba.id);
+            t.record_output(sy, 6u, rs.id);
+            t.record_output(sy, 7u, rs_sq.id);
+            t.compact_dce();
+        }
+        float xin[3] = {std::numeric_limits<float>::quiet_NaN(), 2.0f, -4.0f};
+        float yout[8] = {};
+        const float* ins[1] = {xin};
+        float* outs[1] = {yout};
+        t.evaluate(ins, outs);
+
+        CHECK_NEAR(yout[0], 0.0f, 1e-6);  // NaN == NaN is false
+        CHECK_NEAR(yout[1], 1.0f, 1e-6);  // NaN != NaN is true
+        CHECK_NEAR(yout[2], 2.0f, 1e-6);  // min(NaN, 2) -> 2
+        CHECK(std::isnan(yout[3]));       // min(2, NaN) -> NaN
+        CHECK_NEAR(yout[4], 2.0f, 1e-6);  // max(NaN, 2) -> 2
+        CHECK(std::isnan(yout[5]));       // max(2, NaN) -> NaN
+        CHECK(std::isnan(yout[6]));       // rsqrt(-4) -> NaN
+        CHECK(std::isnan(yout[7]));       // (2 * rsqrt(-4))^2 -> NaN (NOT -1.0!)
+
+        // Sanity check with normal finite values too.
+        xin[0] = 3.0f;
+        xin[2] = 4.0f;
+        t.evaluate(ins, outs);
+        CHECK_NEAR(yout[0], 1.0f, 1e-6);
+        CHECK_NEAR(yout[1], 0.0f, 1e-6);
+        CHECK_NEAR(yout[6], 0.5f, 1e-6);
+        CHECK_NEAR(yout[7], 1.0f, 1e-6);
+    }
+
+    // 6. emit_metal_batched_world_step must return "" cleanly on dynamic_mask != 0 (no OOB crash!).
+    {
+        const ModelData m = build_constrained_4dof_chain();
+        Options opt;
+        BakeConfig dyn_cfg;
+        dyn_cfg.dynamic_mask = BAKE_DYNAMIC_MASS_INERTIA;
+        const TraceTape dyn_step = trace_world_full_step(m, opt, 0, dyn_cfg);
+        CHECK(emit_metal_batched_world_step(dyn_step, "dyn_step", 4, 4, true).empty());
+    }
+
+    // 7. CodegenTarget::Cuda must NOT emit unguarded bare rsqrtf()/sincosf() outside #ifdef __CUDA_ARCH__.
+    {
+        TraceTape t;
+        {
+            TraceTape::Scope sc(t);
+            const uint32_t sx = t.add_input_slot("x", 2u);
+            const uint32_t sy = t.add_output_slot("y", 2u);
+            const TraceScalar x = TraceScalar::input(sx, 0u);
+            const TraceScalar a = TraceScalar::input(sx, 1u);
+            const TraceScalar y0 = TraceScalar(1.0) / ops::sqrt(x);
+            const TraceScalar y1 = ops::sin(a) + ops::cos(a);
+            t.record_output(sy, 0u, y0.id);
+            t.record_output(sy, 1u, y1.id);
+            t.compact_dce();
+        }
+        CodegenOptions cg_cuda;
+        cg_cuda.function_name = "cuda_guard_test";
+        cg_cuda.target = CodegenTarget::Cuda;
+        cg_cuda.single_precision = true;
+        const std::string cuda = emit_kernel(t, cg_cuda);
+        CHECK(!cuda.empty());
+        CHECK(std::count(cuda.begin(), cuda.end(), '{') == std::count(cuda.begin(), cuda.end(), '}'));
+
+        // Scan lines tracking `#ifdef __CUDA_ARCH__` / `#else` / `#endif` state.
+        std::vector<bool> arch_stack;
+        size_t pos = 0;
+        bool unguarded_device_intrinsic = false;
+        while (pos < cuda.size()) {
+            const size_t eol = cuda.find('\n', pos);
+            const std::string line = (eol == std::string::npos) ? cuda.substr(pos) : cuda.substr(pos, eol - pos);
+            pos = (eol == std::string::npos) ? cuda.size() : (eol + 1u);
+            if (line.find("#ifdef __CUDA_ARCH__") != std::string::npos ||
+                line.find("#if defined(__CUDA_ARCH__)") != std::string::npos) {
+                arch_stack.push_back(true);
+            } else if (line.find("#else") != std::string::npos && !arch_stack.empty()) {
+                arch_stack.back() = !arch_stack.back();
+            } else if (line.find("#endif") != std::string::npos && !arch_stack.empty()) {
+                arch_stack.pop_back();
+            } else {
+                const bool in_cuda_arch = !arch_stack.empty() && arch_stack.back();
+                const size_t first_nb = line.find_first_not_of(" \t");
+                const bool is_comment =
+                    (first_nb != std::string::npos) && (line.compare(first_nb, 2u, "//") == 0);
+                if (!in_cuda_arch && !is_comment) {
+                    if (line.find("rsqrtf(") != std::string::npos ||
+                        line.find("sincosf(") != std::string::npos) {
+                        unguarded_device_intrinsic = true;
+                    }
+                }
+            }
+        }
+        CHECK(!unguarded_device_intrinsic);
+    }
+
+    // 8. CodegenTarget::Cpp20Simd emits valid self-contained C++20 code that compiles & executes!
+    {
+        TraceTape t;
+        {
+            TraceTape::Scope sc(t);
+            const uint32_t sx = t.add_input_slot("x", 2u);
+            const uint32_t sy = t.add_output_slot("y", 3u);
+            const TraceScalar x = TraceScalar::input(sx, 0u);
+            const TraceScalar a = TraceScalar::input(sx, 1u);
+            const TraceScalar y0 = TraceScalar(1.0) / ops::sqrt(x);
+            const TraceScalar y1 = ops::sin(a) + TraceScalar(2.0) * ops::cos(a);
+            const TraceScalar y2 = ops::select(ops::gt(x, TraceScalar(2.0)), ops::max(x, a), ops::min(x, a));
+            t.record_output(sy, 0u, y0.id);
+            t.record_output(sy, 1u, y1.id);
+            t.record_output(sy, 2u, y2.id);
+            t.compact_dce();
+        }
+        CodegenOptions cg_simd;
+        cg_simd.function_name = "simd_eval_kernel";
+        cg_simd.target = CodegenTarget::Cpp20Simd;
+        cg_simd.single_precision = true;
+        cg_simd.include_header = true;
+        const std::string simd_src = emit_kernel(t, cg_simd);
+        CHECK(!simd_src.empty());
+        CHECK(simd_src.find("simd_eval_kernel(") != std::string::npos);
+        CHECK(std::count(simd_src.begin(), simd_src.end(), '{') == std::count(simd_src.begin(), simd_src.end(), '}'));
+
+        const std::string pid_suffix = std::to_string(static_cast<long long>(getpid()));
+        const std::string cpp_path = "/tmp/steel_ref_simd_kernel_" + pid_suffix + ".cpp";
+        const std::string dylib_path = "/tmp/steel_ref_simd_kernel_" + pid_suffix + ".dylib";
+        {
+            std::ofstream ofs(cpp_path, std::ios::binary | std::ios::trunc);
+            CHECK(ofs.good());
+            ofs << simd_src << "\n"
+                << "extern \"C\" void run_simd_scalar(const float* in_x, float* out_y) {\n"
+                << "    simd_eval_kernel<float>(in_x, out_y);\n"
+                << "}\n";
+        }
+        const std::string cmd =
+            "DEVELOPER_DIR=/Library/Developer/CommandLineTools clang++ -std=c++20 "
+            "-isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk "
+            "-O2 -shared -fPIC -Wall -Wextra -Wpedantic " +
+            cpp_path + " -o " + dylib_path;
+        CHECK(std::system(cmd.c_str()) == 0);
+        void* dl = dlopen(dylib_path.c_str(), RTLD_NOW);
+        CHECK(dl != nullptr);
+        if (dl != nullptr) {
+            using SimdFn = void (*)(const float*, float*);
+            void* sym = dlsym(dl, "run_simd_scalar");
+            CHECK(sym != nullptr);
+            SimdFn fn = nullptr;
+            std::memcpy(&fn, &sym, sizeof(fn));
+            float xin[2] = {4.0f, 0.7f};
+            float y_jit[3] = {}, y_ref[3] = {};
+            const float* ins[1] = {xin};
+            float* outs[1] = {y_ref};
+            t.evaluate(ins, outs);
+            if (fn != nullptr) fn(xin, y_jit);
+            for (int i = 0; i < 3; ++i) CHECK_NEAR(y_jit[i], y_ref[i], 1e-6);
+            dlclose(dl);
+        }
+        std::remove(cpp_path.c_str());
+        std::remove(dylib_path.c_str());
+    }
 }
 
 }  // namespace
@@ -2111,6 +2894,7 @@ int main() {
     test_tier1_dynamic_parameter_masks();
     test_tier2_structured_loop_rolled_pgs_and_opaque_calls();
     test_tier3_live_range_scheduler_fission_and_cost_model();
+    test_compiler_hardening_regressions();
 
     std::printf("test_tracing_and_specialization: %d checks passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

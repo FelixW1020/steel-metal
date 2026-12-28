@@ -7,6 +7,7 @@
 #include "steel_ref/dynamics/free_rotation.hpp"
 #include "steel_ref/dynamics/integrate.hpp"
 #include "steel_ref/dynamics/kinematics.hpp"
+#include "steel_ref/dynamics/rod_material.hpp"
 #include "steel_ref/math/algebra.hpp"
 #include "steel_ref/math/spatial.hpp"
 
@@ -29,11 +30,33 @@ inline void fnv1a_mix_u64(uint64_t& h, uint64_t v) noexcept {
     h *= 1099511628211ULL;
 }
 
+inline void fnv1a_mix_i32(uint64_t& h, int32_t v) noexcept {
+    fnv1a_mix_u64(h, static_cast<uint64_t>(static_cast<uint32_t>(v)));
+}
+
 inline void fnv1a_mix_f32(uint64_t& h, float v) noexcept {
     if (v == 0.0f) v = 0.0f;
     uint32_t bits = 0;
     std::memcpy(&bits, &v, sizeof(bits));
     fnv1a_mix_u64(h, static_cast<uint64_t>(bits));
+}
+
+inline void fnv1a_mix_vec3(uint64_t& h, const Vec3f& v) noexcept {
+    fnv1a_mix_f32(h, v.x);
+    fnv1a_mix_f32(h, v.y);
+    fnv1a_mix_f32(h, v.z);
+}
+
+inline void fnv1a_mix_quat(uint64_t& h, const Quatf& q) noexcept {
+    fnv1a_mix_f32(h, q.x);
+    fnv1a_mix_f32(h, q.y);
+    fnv1a_mix_f32(h, q.z);
+    fnv1a_mix_f32(h, q.w);
+}
+
+inline void fnv1a_mix_transform(uint64_t& h, const Transformf& t) noexcept {
+    fnv1a_mix_vec3(h, t.pos);
+    fnv1a_mix_quat(h, t.rot);
 }
 
 inline bool joint_has_scalar_coords_local(JointType t) noexcept {
@@ -337,52 +360,154 @@ void compute_tau_art_traced(
 
     for (int32_t j = j_start; j < j_end; ++j) {
         const auto type = static_cast<JointType>(m.joint_type[static_cast<size_t>(j)]);
-        if (!joint_has_scalar_coords_local(type)) continue;
         const int32_t ds = m.joint_qd_start[static_cast<size_t>(j)];
         const int32_t de = m.joint_qd_start[static_cast<size_t>(j + 1)];
         const int32_t cs = m.joint_q_start[static_cast<size_t>(j)];
+
+        if (type == JointType::Cable) {
+            for (int32_t d = ds; d < de; ++d) {
+                const TraceScalar c = (dyn.passive_damping != nullptr)
+                    ? ops::max(dyn.passive_damping[d - dyn.dof_base], zero)
+                    : ops::constant<TraceScalar>(std::max(m.passive_damping[static_cast<size_t>(d)], 0.0f));
+                drive_k[d - dof_offset] = zero;
+                tau[d - dof_offset] += c * qd_work[d - dof_offset];
+            }
+            const Quat<TraceScalar> q_rest = Quat<TraceScalar>::from_concrete(m.joint_rest_q[static_cast<size_t>(j)]);
+            const int32_t jj = j - joint_offset;
+            const int32_t block_base = jj * 36;
+            const Vec3<TraceScalar> zero_v = Vec3<TraceScalar>::zero();
+
+            auto damp_at = [&](int32_t d_idx) -> TraceScalar {
+                return (dyn.passive_damping != nullptr)
+                    ? ops::max(dyn.passive_damping[d_idx - dyn.dof_base], zero)
+                    : ops::constant<TraceScalar>(m.passive_damping[static_cast<size_t>(d_idx)]);
+            };
+
+            if (de - ds == 3) {
+                const Quat<TraceScalar> qj(
+                    q[cs - q_offset], q[cs + 1 - q_offset],
+                    q[cs + 2 - q_offset], q[cs + 3 - q_offset]);
+                const Vec3<TraceScalar> w(
+                    qd_work[ds - dof_offset], qd_work[ds + 1 - dof_offset], qd_work[ds + 2 - dof_offset]);
+                const Vec3<TraceScalar> ke(
+                    ops::constant<TraceScalar>(m.passive_stiffness[static_cast<size_t>(ds)]),
+                    ops::constant<TraceScalar>(m.passive_stiffness[static_cast<size_t>(ds + 1)]),
+                    ops::constant<TraceScalar>(m.passive_stiffness[static_cast<size_t>(ds + 2)]));
+                const Vec3<TraceScalar> kd(damp_at(ds), damp_at(ds + 1), damp_at(ds + 2));
+                const auto res = rod_linearize3<TraceScalar>(
+                    qj, q_rest, w, ke, kd, dt, zero, zero, false, zero_v, zero_v);
+                tau[ds + 0 - dof_offset] += res.tau.x;
+                tau[ds + 1 - dof_offset] += res.tau.y;
+                tau[ds + 2 - dof_offset] += res.tau.z;
+                if (cable_blocks != nullptr) {
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 3; ++c) {
+                            cable_blocks[block_base + r * 6 + c] = res.block.m[r][c];
+                        }
+                    }
+                }
+            } else {
+                const Vec3<TraceScalar> pj(
+                    q[cs - q_offset], q[cs + 1 - q_offset], q[cs + 2 - q_offset]);
+                const Quat<TraceScalar> qj(
+                    q[cs + 3 - q_offset], q[cs + 4 - q_offset],
+                    q[cs + 5 - q_offset], q[cs + 6 - q_offset]);
+                const int32_t child = m.joint_child[static_cast<size_t>(j)];
+                const Vec3<TraceScalar> lever = qj.act(
+                    Transform<TraceScalar>::from_concrete(m.joint_xc[static_cast<size_t>(j)]).inverse().point(
+                        Vec3<TraceScalar>::from_concrete(m.body_com[static_cast<size_t>(child)])));
+                const Vec3<TraceScalar> v_com(
+                    qd_work[ds - dof_offset], qd_work[ds + 1 - dof_offset], qd_work[ds + 2 - dof_offset]);
+                const Vec3<TraceScalar> w(
+                    qd_work[ds + 3 - dof_offset], qd_work[ds + 4 - dof_offset], qd_work[ds + 5 - dof_offset]);
+                const Vec3<TraceScalar> ke_lin(
+                    ops::constant<TraceScalar>(m.passive_stiffness[static_cast<size_t>(ds)]),
+                    ops::constant<TraceScalar>(m.passive_stiffness[static_cast<size_t>(ds + 1)]),
+                    ops::constant<TraceScalar>(m.passive_stiffness[static_cast<size_t>(ds + 2)]));
+                const Vec3<TraceScalar> kd_lin(damp_at(ds), damp_at(ds + 1), damp_at(ds + 2));
+                const Vec3<TraceScalar> ke_ang(
+                    ops::constant<TraceScalar>(m.passive_stiffness[static_cast<size_t>(ds + 3)]),
+                    ops::constant<TraceScalar>(m.passive_stiffness[static_cast<size_t>(ds + 4)]),
+                    ops::constant<TraceScalar>(m.passive_stiffness[static_cast<size_t>(ds + 5)]));
+                const Vec3<TraceScalar> kd_ang(damp_at(ds + 3), damp_at(ds + 4), damp_at(ds + 5));
+                const auto res = rod_linearize6<TraceScalar>(
+                    pj, qj, q_rest, v_com, w, lever,
+                    ke_lin, kd_lin, ke_ang, kd_ang, dt,
+                    zero, zero, false, zero_v, zero_v);
+                tau[ds + 0 - dof_offset] += res.tau_lin.x;
+                tau[ds + 1 - dof_offset] += res.tau_lin.y;
+                tau[ds + 2 - dof_offset] += res.tau_lin.z;
+                tau[ds + 3 - dof_offset] += res.tau_ang.x;
+                tau[ds + 4 - dof_offset] += res.tau_ang.y;
+                tau[ds + 5 - dof_offset] += res.tau_ang.z;
+                if (cable_blocks != nullptr) {
+                    for (int k = 0; k < 36; ++k) {
+                        cable_blocks[block_base + k] = res.block[static_cast<size_t>(k)];
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (!joint_has_scalar_coords_local(type)) continue;
+
         for (int32_t d = ds; d < de; ++d) {
             const size_t du = static_cast<size_t>(d);
             const int32_t ld = d - dof_offset;
             const int32_t ddi = d - dyn.dof_base;
-            const TraceScalar qv = q[cs + (d - ds) - q_offset];
-            const TraceScalar k_pass = ops::constant<TraceScalar>(std::max(m.passive_stiffness[du], 0.0f));
-            const TraceScalar q_ref = ops::constant<TraceScalar>(m.spring_reference[du]);
-            tau[ld] += k_pass * (q_ref - qv - dt * qd_work[ld]);
-            drive_k[ld] += dt * dt * k_pass;
+            const TraceScalar coord = q[cs + (d - ds) - q_offset];
+            // Explicit passive stiffness (matches `compute_tau_art` in dynamics_kernels.hpp).
+            tau[ld] -= ops::constant<TraceScalar>(m.passive_stiffness[du]) *
+                       (coord - ops::constant<TraceScalar>(m.spring_reference[du]));
+
+            const float ke_f = m.target_ke[du];
+            const float kd_f = m.target_kd[du];
+            const float cap_f = m.effort_limit[du];
+            const bool augmented = m.clamps_explicit_drive_effort[du] != 0;
+            if (!(augmented || !std::isfinite(cap_f))) continue;
+
+            const bool dyn_drv = (dyn.target_ke != nullptr || dyn.target_kd != nullptr);
+            if (!dyn_drv && ke_f <= 0.0f && kd_f <= 0.0f) continue;
 
             const TraceScalar ke = (dyn.target_ke != nullptr)
                 ? ops::max(dyn.target_ke[ddi], zero)
-                : ops::constant<TraceScalar>(m.target_ke[du]);
+                : ops::constant<TraceScalar>(ke_f);
             const TraceScalar kd = (dyn.target_kd != nullptr)
                 ? ops::max(dyn.target_kd[ddi], zero)
-                : ops::constant<TraceScalar>(m.target_kd[du]);
-            const float eff_f = m.effort_limit[du];
-            const bool is_row_drive =
-                (m.clamps_explicit_drive_effort[du] == 0) &&
-                std::isfinite(eff_f) && (eff_f > 0.0f) &&
-                ((dyn.target_ke != nullptr || dyn.target_kd != nullptr) || (m.target_ke[du] > 0.0f || m.target_kd[du] > 0.0f));
-            if (!is_row_drive) {
-                const TraceScalar err = target_pos[ld] - qv;
-                TraceScalar drv = ke * (err - dt * qd_work[ld]) + kd * (target_vel[ld] - qd_work[ld]);
-                if (m.clamps_explicit_drive_effort[du] != 0 && std::isfinite(eff_f) && eff_f > 0.0f) {
-                    const TraceScalar cap = (dyn.effort_limit != nullptr)
-                        ? ops::max(dyn.effort_limit[ddi], zero)
-                        : ops::constant<TraceScalar>(eff_f);
-                    drv = ops::min(ops::max(drv, -cap), cap);
-                    tau[ld] += drv;
-                } else {
-                    tau[ld] += drv;
-                    drive_k[ld] += dt * (dt * ke + kd);
-                }
+                : ops::constant<TraceScalar>(kd_f);
+            TraceScalar K = ke * dt * dt + kd * dt;
+
+            TraceScalar error = coord - target_pos[ld];
+            if (type == JointType::Revolute && !augmented) {
+                const TraceScalar pi = ops::constant<TraceScalar>(3.14159265358979323846);
+                const TraceScalar two_pi = ops::constant<TraceScalar>(6.28318530717958647692);
+                error -= two_pi * ops::floor((error + pi) / two_pi);
             }
+            TraceScalar effort = -(ke * (error + dt * qd_work[ld]) +
+                                   kd * (qd_work[ld] - target_vel[ld]));
+            if (augmented && std::isfinite(cap_f)) {
+                const TraceScalar cap = (dyn.effort_limit != nullptr)
+                    ? ops::max(dyn.effort_limit[ddi], zero)
+                    : ops::constant<TraceScalar>(cap_f);
+                if (opt.scale_saturated_drives) {
+                    const TraceScalar abs_eff = ops::abs(effort);
+                    const auto sat = ops::gt(abs_eff, cap);
+                    const TraceScalar safe_abs = ops::select(sat, abs_eff, ops::one<TraceScalar>());
+                    K = ops::select(sat, K * (cap / safe_abs), K);
+                }
+                effort = ops::clamp(effort, -cap, cap);
+            }
+            const auto k_pos = ops::gt(K, zero);
+            drive_k[ld] += ops::select(k_pos, K, zero);
+            tau[ld] += ops::select(k_pos, effort, zero);
         }
     }
 }
 
 void apply_free_gyro_traced(
     const ModelData& m, int32_t art,
-    const TraceScalar* H_art,
+    const TraceScalar* L_art,
+    bool is_reverse_cholesky,
     const Transform<TraceScalar>* body_q,
     const TraceScalar* qd_work,
     TraceScalar* v_hat,
@@ -407,12 +532,17 @@ void apply_free_gyro_traced(
     const Vec3<TraceScalar> omega(qd_work[d], qd_work[d + 1], qd_work[d + 2]);
     const Vec3<TraceScalar> predicted(v_hat[d], v_hat[d + 1], v_hat[d + 2]);
 
-    Mat3<TraceScalar> H_ang;
-    for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 3; ++c) {
-            H_ang.m[r][c] = H_art[(3 + r) * 6 + (3 + c)];
-        }
-    }
+    Mat3<TraceScalar> angular_l;
+    angular_l.m[0][0] = L_art[21];
+    angular_l.m[1][0] = L_art[27];
+    angular_l.m[1][1] = L_art[28];
+    angular_l.m[2][0] = L_art[33];
+    angular_l.m[2][1] = L_art[34];
+    angular_l.m[2][2] = L_art[35];
+    const Mat3<TraceScalar> H_ang = is_reverse_cholesky
+        ? (angular_l.transpose() * angular_l)
+        : (angular_l * angular_l.transpose());
+
     const Quat<TraceScalar> frame =
         Quat<TraceScalar>::from_concrete(m.joint_xp[static_cast<size_t>(j_start)].rot).inverse() *
         body_q[body - body_offset].rot;
@@ -430,6 +560,91 @@ void apply_free_gyro_traced(
     v_hat[d + 0] = result.x;
     v_hat[d + 1] = result.y;
     v_hat[d + 2] = result.z;
+}
+
+/// Exact gyroscopic predictor for Stage 1 of 2-stage fissioned dynamics (where `body_rot` is not
+/// passed across the stage boundary): recovers the physical inertia tensor in the joint frame
+/// directly from `H_ang` and applies `gyroscopic_velocity` in that frame (rotationally invariant).
+void apply_free_gyro_staged_traced(
+    const ModelData& m, int32_t art,
+    const TraceScalar* H_art,
+    const TraceScalar* L_art,
+    bool is_reverse_cholesky,
+    const TraceScalar* qd_work_art,
+    TraceScalar* v_hat_art,
+    const TraceScalar& dt
+) {
+    const int32_t j_start = m.art_joint_start[static_cast<size_t>(art)];
+    const int32_t j_end = m.art_joint_start[static_cast<size_t>(art + 1)];
+    const bool is_kin = static_cast<size_t>(art) < m.art_is_kinematic.size() &&
+                        m.art_is_kinematic[static_cast<size_t>(art)] != 0;
+    if (is_kin || m.art_root_is_free[static_cast<size_t>(art)] == 0 || j_end != j_start + 1) {
+        return;
+    }
+    const int32_t body = m.joint_child[static_cast<size_t>(j_start)];
+    const Vec3f& principal_f = m.body_inertia[static_cast<size_t>(body)];
+    if (principal_f.x == principal_f.y && principal_f.y == principal_f.z) {
+        return;
+    }
+
+    const Vec3<TraceScalar> omega(qd_work_art[3], qd_work_art[4], qd_work_art[5]);
+    const Vec3<TraceScalar> predicted(v_hat_art[3], v_hat_art[4], v_hat_art[5]);
+
+    Mat3<TraceScalar> angular_l;
+    angular_l.m[0][0] = L_art[21];
+    angular_l.m[1][0] = L_art[27];
+    angular_l.m[1][1] = L_art[28];
+    angular_l.m[2][0] = L_art[33];
+    angular_l.m[2][1] = L_art[34];
+    angular_l.m[2][2] = L_art[35];
+    const Mat3<TraceScalar> effective = is_reverse_cholesky
+        ? (angular_l.transpose() * angular_l)
+        : (angular_l * angular_l.transpose());
+
+    const TraceScalar zero = ops::zero<TraceScalar>();
+    const TraceScalar one = ops::one<TraceScalar>();
+    const TraceScalar step = ops::max(dt, zero);
+    const float lin_rate_f = std::max(m.authored_linear_damping, 0.0f);
+    const float ang_rate_f = std::max(m.authored_angular_damping, 0.0f);
+    const TraceScalar angular_rate = ops::constant<TraceScalar>(ang_rate_f);
+    const TraceScalar max_rate = ops::constant<TraceScalar>(std::max(lin_rate_f, m.authored_angular_damping));
+    const TraceScalar damping_time = ops::drag_integration_time<TraceScalar>(max_rate, step);
+    const TraceScalar inv_angular_scale = one / (one + damping_time * angular_rate);
+
+    const int32_t ds = m.joint_qd_start[static_cast<size_t>(j_start)] + 3;
+    Mat3<TraceScalar> physical;
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            TraceScalar v = H_art[(3 + r) * 6 + (3 + c)];
+            if (r == c) {
+                const size_t du = static_cast<size_t>(ds + r);
+                const TraceScalar arm = ops::constant<TraceScalar>(m.armature[du]);
+                const TraceScalar damp = ops::constant<TraceScalar>(std::max(m.passive_damping[du], 0.0f));
+                v = v - (arm + dt * damp);
+            }
+            physical.m[r][c] = v * inv_angular_scale;
+        }
+    }
+
+    const TraceScalar max_diag = ops::max(effective.m[0][0], ops::max(effective.m[1][1], effective.m[2][2]));
+    const TraceScalar scale = one / max_diag;
+    const Mat3<TraceScalar> a = effective * scale;
+    const Mat3<TraceScalar> phys = physical * scale;
+    const Mat3<TraceScalar> inv = a.inverse();
+
+    Vec3<TraceScalar> velocity = predicted + dt * (inv * cross(omega, phys * omega));
+    const TraceScalar h = dt * ops::constant<TraceScalar>(0.25);
+    for (int st = 0; st < 4; ++st) {
+        const Vec3<TraceScalar> start = velocity;
+        for (int iter = 0; iter < 4; ++iter) {
+            const Vec3<TraceScalar> rv = (h * ops::constant<TraceScalar>(0.25)) * (phys * (start + velocity));
+            const Mat3<TraceScalar> skew = Mat3<TraceScalar>::skew(rv);
+            velocity = (a - skew).inverse() * ((a + skew) * start);
+        }
+    }
+    v_hat_art[3] = velocity.x;
+    v_hat_art[4] = velocity.y;
+    v_hat_art[5] = velocity.z;
 }
 
 struct TracedJointRow {
@@ -545,6 +760,7 @@ void solve_art_joint_constraints_traced(
     // 1b. Finite-effort implicit PD drives
     const bool fused_vlim_opt = opt.fuse_joint_velocity_limits &&
                                 std::isfinite(opt.velocity_limit_activation_fraction);
+    const bool dyn_drv = (dyn.target_ke != nullptr || dyn.target_kd != nullptr || dyn.effort_limit != nullptr);
     for (int32_t j = j0; j < j1; ++j) {
         const auto type = static_cast<JointType>(m.joint_type[static_cast<size_t>(j)]);
         if (!joint_has_scalar_coords_local(type)) continue;
@@ -556,9 +772,9 @@ void solve_art_joint_constraints_traced(
             const float cap_eff = m.effort_limit[du];
             const float ke_f = m.target_ke[du];
             const float kd_f = m.target_kd[du];
-            const bool dyn_drv = (dyn.target_ke != nullptr || dyn.target_kd != nullptr);
             if (m.clamps_explicit_drive_effort[du] != 0 ||
-                !std::isfinite(cap_eff) || !(cap_eff > 0.0f) ||
+                !std::isfinite(cap_eff) ||
+                (dyn.effort_limit == nullptr && !(cap_eff > 0.0f)) ||
                 (!dyn_drv && !(ke_f > 0.0f || kd_f > 0.0f))) {
                 continue;
             }
@@ -610,18 +826,38 @@ void solve_art_joint_constraints_traced(
                 const size_t du = static_cast<size_t>(d);
                 const float limit = m.velocity_limit[du];
                 if (!(limit > 0.0f) || !std::isfinite(limit)) continue;
-                const bool bounded_drive =
-                    m.clamps_explicit_drive_effort[du] == 0 &&
-                    std::isfinite(m.effort_limit[du]) && m.effort_limit[du] > 0.0f &&
-                    (m.target_ke[du] > 0.0f || m.target_kd[du] > 0.0f);
-                if (bounded_drive && opt.fuse_joint_velocity_limits) continue;
                 const int32_t ld = d - d0;
                 const int32_t ddi = d - dyn.dof_base;
+                const bool can_be_row_drive =
+                    joint_has_scalar_coords_local(type) &&
+                    m.clamps_explicit_drive_effort[du] == 0 &&
+                    std::isfinite(m.effort_limit[du]) &&
+                    (dyn.effort_limit != nullptr || m.effort_limit[du] > 0.0f);
+                const bool static_bounded_drive =
+                    can_be_row_drive && (m.target_ke[du] > 0.0f || m.target_kd[du] > 0.0f);
+                if (!dyn_drv && static_bounded_drive && opt.fuse_joint_velocity_limits) continue;
+
                 const TraceScalar lim_s = (dyn.velocity_limit != nullptr)
                     ? ops::max(dyn.velocity_limit[ddi], zero) : ops::constant<TraceScalar>(limit);
-                const TraceBool act = (!bounded_drive && vlim_frac > 0.0f)
-                    ? ops::ge(ops::abs(v_hat[ld]), ops::constant<TraceScalar>(vlim_frac) * lim_s)
-                    : TraceBool(true);
+                TraceBool bounded_drv_traced(static_bounded_drive);
+                if (dyn_drv && can_be_row_drive) {
+                    const TraceScalar ke = (dyn.target_ke != nullptr)
+                        ? ops::max(dyn.target_ke[ddi], zero) : ops::constant<TraceScalar>(m.target_ke[du]);
+                    const TraceScalar kd = (dyn.target_kd != nullptr)
+                        ? ops::max(dyn.target_kd[ddi], zero) : ops::constant<TraceScalar>(m.target_kd[du]);
+                    const TraceScalar cap_s = (dyn.effort_limit != nullptr)
+                        ? ops::max(dyn.effort_limit[ddi], zero) : ops::constant<TraceScalar>(m.effort_limit[du]);
+                    bounded_drv_traced = ops::gt(ke * dt + kd, zero) && ops::gt(cap_s, zero);
+                }
+                TraceBool act = ops::gt(lim_s, zero);
+                if (opt.fuse_joint_velocity_limits && can_be_row_drive && dyn_drv) {
+                    act = act && !bounded_drv_traced;
+                }
+                if (vlim_frac > 0.0f) {
+                    const TraceBool speed_trig =
+                        ops::ge(ops::abs(v_hat[ld]), ops::constant<TraceScalar>(vlim_frac) * lim_s);
+                    act = act && (bounded_drv_traced || speed_trig);
+                }
                 const auto& col = get_inv_h_col(ld);
                 for (float sgn_f : {1.0f, -1.0f}) {
                     TracedJointRow row;
@@ -759,12 +995,14 @@ void solve_art_joint_constraints_traced(
                 for (size_t r = 0; r < n_rows; ++r) {
                     const auto& cr = crows[r];
                     if (cr.kind != TracedJointRow::Kind::Drive || !cr.has_fused_vlim) continue;
-                    const TraceScalar speed = bv[static_cast<size_t>(cr.local_dof)];
+                    const TraceBool r_run = ops::ne(load_c(cr.run), b_zero);
                     const TraceScalar r_vlim = load_c(cr.vlim);
+                    const TraceBool clamp_ok = r_run && ops::gt(r_vlim, b_zero);
+                    const TraceScalar speed = bv[static_cast<size_t>(cr.local_dof)];
                     const TraceScalar clamped = ops::min(ops::max(speed, -r_vlim), r_vlim);
                     const TraceScalar diag = load_c(cr.y[static_cast<size_t>(cr.local_dof)]) + b_cfm;
                     const TraceScalar dimp = ops::select(
-                        ops::gt(diag, b_zero), (clamped - speed) / diag, b_zero);
+                        clamp_ok && ops::gt(diag, b_zero), (clamped - speed) / diag, b_zero);
                     for (int32_t k = 0; k < nd; ++k) {
                         bv[static_cast<size_t>(k)] = bv[static_cast<size_t>(k)] + load_c(cr.y[static_cast<size_t>(k)]) * dimp;
                     }
@@ -822,11 +1060,13 @@ void solve_art_joint_constraints_traced(
             for (size_t r = 0; r < rows.size(); ++r) {
                 const auto& row = rows[r];
                 if (row.kind != TracedJointRow::Kind::Drive || !row.has_fused_vlim) continue;
+                const TraceBool r_run = row.active && ops::gt(row.diag, singular_diag);
+                const TraceBool clamp_ok = r_run && ops::gt(row.vlim, zero);
                 const TraceScalar speed = v_out[row.local_dof];
                 const TraceScalar clamped = ops::min(ops::max(speed, -row.vlim), row.vlim);
                 const TraceScalar diag = row.y[static_cast<size_t>(row.local_dof)] + cfm;
                 const TraceScalar dimp = ops::select(
-                    ops::gt(diag, zero), (clamped - speed) / diag, zero);
+                    clamp_ok && ops::gt(diag, zero), (clamped - speed) / diag, zero);
                 for (int32_t k = 0; k < nd; ++k) {
                     v_out[k] = v_out[k] + row.y[static_cast<size_t>(k)] * dimp;
                 }
@@ -837,57 +1077,97 @@ void solve_art_joint_constraints_traced(
 
 void prescale_art_velocities_traced(
     const ModelData& m, const Options& opt, int32_t art,
-    const DynamicParamInputs& dyn, TraceScalar* qd_work_art
+    const DynamicParamInputs& dyn, const TraceScalar& dt,
+    TraceScalar* qd_work_art
 ) {
     const int32_t j0 = m.art_joint_start[static_cast<size_t>(art)];
     const int32_t j1 = m.art_joint_start[static_cast<size_t>(art + 1)];
     const int32_t d0 = m.art_dof_start[static_cast<size_t>(art)];
     const bool fused = opt.fuse_joint_velocity_limits &&
                        std::isfinite(opt.velocity_limit_activation_fraction);
-    auto eligible = [&](int32_t d) -> bool {
+    const bool dyn_drv = (dyn.target_ke != nullptr || dyn.target_kd != nullptr || dyn.effort_limit != nullptr);
+
+    auto is_static_bounded_drive = [&](int32_t d) -> bool {
         const size_t du = static_cast<size_t>(d);
-        if (!(m.velocity_limit[du] > 0.0f) || !std::isfinite(m.velocity_limit[du])) return false;
-        const bool bounded_drive =
-            m.clamps_explicit_drive_effort[du] == 0 &&
-            std::isfinite(m.effort_limit[du]) && m.effort_limit[du] > 0.0f &&
-            (m.target_ke[du] > 0.0f || m.target_kd[du] > 0.0f);
-        return !(fused && bounded_drive);
+        return m.clamps_explicit_drive_effort[du] == 0 &&
+               std::isfinite(m.effort_limit[du]) && m.effort_limit[du] > 0.0f &&
+               (m.target_ke[du] > 0.0f || m.target_kd[du] > 0.0f);
     };
 
-    bool any_eligible = false;
+    auto has_speed_limit = [&](int32_t d) -> bool {
+        const size_t du = static_cast<size_t>(d);
+        return m.velocity_limit[du] > 0.0f && std::isfinite(m.velocity_limit[du]);
+    };
+
+    bool any_speed_limited = false;
     for (int32_t j = j0; j < j1; ++j) {
         const auto type = static_cast<JointType>(m.joint_type[static_cast<size_t>(j)]);
         if (!joint_has_scalar_coords_local(type) || m.joint_is_prescribed(j)) continue;
         for (int32_t d = m.joint_qd_start[static_cast<size_t>(j)];
              d < m.joint_qd_start[static_cast<size_t>(j + 1)]; ++d) {
-            if (eligible(d)) any_eligible = true;
+            if (!has_speed_limit(d)) continue;
+            if (!dyn_drv && fused && is_static_bounded_drive(d)) continue;
+            any_speed_limited = true;
         }
     }
-    if (!any_eligible) return;
+    if (!any_speed_limited) return;
 
+    const TraceScalar zero = ops::zero<TraceScalar>();
     const TraceScalar one = ops::one<TraceScalar>();
     const TraceScalar eps = ops::constant<TraceScalar>(1.0e-30);
+
+    auto is_eligible_traced = [&](int32_t d) -> TraceBool {
+        if (!fused) return TraceBool(true);
+        const size_t du = static_cast<size_t>(d);
+        if (m.clamps_explicit_drive_effort[du] != 0 || !std::isfinite(m.effort_limit[du])) {
+            return TraceBool(true);
+        }
+        if (!dyn_drv) {
+            return TraceBool(!is_static_bounded_drive(d));
+        }
+        const int32_t ddi = d - dyn.dof_base;
+        const TraceScalar ke = (dyn.target_ke != nullptr)
+            ? ops::max(dyn.target_ke[ddi], zero) : ops::constant<TraceScalar>(m.target_ke[du]);
+        const TraceScalar kd = (dyn.target_kd != nullptr)
+            ? ops::max(dyn.target_kd[ddi], zero) : ops::constant<TraceScalar>(m.target_kd[du]);
+        const TraceScalar cap_s = (dyn.effort_limit != nullptr)
+            ? ops::max(dyn.effort_limit[ddi], zero) : ops::constant<TraceScalar>(m.effort_limit[du]);
+        const TraceBool bounded = ops::gt(ke * dt + kd, zero) && ops::gt(cap_s, zero);
+        return !bounded;
+    };
+
+    // Pass 1: find minimum ratio over eligible scalar DOFs with finite positive velocity_limit.
     TraceScalar scale = one;
     for (int32_t j = j0; j < j1; ++j) {
         const auto type = static_cast<JointType>(m.joint_type[static_cast<size_t>(j)]);
         if (!joint_has_scalar_coords_local(type) || m.joint_is_prescribed(j)) continue;
         for (int32_t d = m.joint_qd_start[static_cast<size_t>(j)];
              d < m.joint_qd_start[static_cast<size_t>(j + 1)]; ++d) {
-            if (!eligible(d)) continue;
-            const TraceScalar lim = (dyn.velocity_limit != nullptr)
-                ? ops::max(dyn.velocity_limit[d - dyn.dof_base], eps)
+            if (!has_speed_limit(d)) continue;
+            if (!dyn_drv && fused && is_static_bounded_drive(d)) continue;
+            const TraceScalar lim_raw = (dyn.velocity_limit != nullptr)
+                ? dyn.velocity_limit[d - dyn.dof_base]
                 : ops::constant<TraceScalar>(m.velocity_limit[static_cast<size_t>(d)]);
             const TraceScalar spd = ops::abs(qd_work_art[d - d0]);
-            scale = ops::select(ops::gt(spd, lim), ops::min(scale, lim / ops::max(spd, eps)), scale);
+            const TraceBool trig = is_eligible_traced(d) && ops::gt(lim_raw, zero) && ops::gt(spd, lim_raw);
+            scale = ops::select(trig, ops::min(scale, lim_raw / ops::max(spd, eps)), scale);
         }
     }
+
+    // Pass 2: uniformly scale ALL eligible scalar DOFs in the articulation (matches solver_core.cpp).
     for (int32_t j = j0; j < j1; ++j) {
         const auto type = static_cast<JointType>(m.joint_type[static_cast<size_t>(j)]);
         if (!joint_has_scalar_coords_local(type) || m.joint_is_prescribed(j)) continue;
         for (int32_t d = m.joint_qd_start[static_cast<size_t>(j)];
              d < m.joint_qd_start[static_cast<size_t>(j + 1)]; ++d) {
-            if (!eligible(d)) continue;
-            qd_work_art[d - d0] = qd_work_art[d - d0] * scale;
+            if (!dyn_drv && fused && is_static_bounded_drive(d)) continue;
+            const int32_t ld = d - d0;
+            if (!dyn_drv) {
+                qd_work_art[ld] = qd_work_art[ld] * scale;
+            } else {
+                const TraceBool elig = is_eligible_traced(d);
+                qd_work_art[ld] = ops::select(elig, qd_work_art[ld] * scale, qd_work_art[ld]);
+            }
         }
     }
 }
@@ -1146,44 +1426,135 @@ uint64_t compute_world_compilation_hash(
     int32_t world,
     const BakeConfig& cfg
 ) {
+    if (world < 0 || world >= m.world_count ||
+        static_cast<size_t>(world + 1) >= m.world_art_start.size()) {
+        return 0ULL;
+    }
+
     uint64_t h = 14695981039346656037ULL;
     fnv1a_mix_u64(h, kCompilerVersionTag);
     fnv1a_mix_u64(h, cfg.use_reverse_cholesky ? 1ULL : 0ULL);
     fnv1a_mix_u64(h, cfg.loop_rolled_pgs ? 1ULL : 0ULL);
     fnv1a_mix_u64(h, cfg.schedule_live_range ? 1ULL : 0ULL);
     fnv1a_mix_u64(h, static_cast<uint64_t>(cfg.dynamic_mask));
+    fnv1a_mix_i32(h, cfg.fission_dof_threshold);
+    fnv1a_mix_i32(h, cfg.fission_live_threshold);
+
     fnv1a_mix_u64(h, opt.compute_dynamics_options_hash());
-    fnv1a_mix_u64(h, static_cast<uint64_t>(opt.iterations));
+    fnv1a_mix_i32(h, opt.iterations);
+    fnv1a_mix_i32(h, opt.velocity_iterations);
+    fnv1a_mix_u64(h, opt.nesterov_momentum ? 1ULL : 0ULL);
+    fnv1a_mix_i32(h, static_cast<int32_t>(opt.impact_model));
+    fnv1a_mix_i32(h, opt.mass_matrix_interval);
+    fnv1a_mix_u64(h, opt.sleep_enabled ? 1ULL : 0ULL);
     fnv1a_mix_f32(h, opt.cfm);
     fnv1a_mix_f32(h, opt.beta);
     fnv1a_mix_f32(h, opt.omega);
+    fnv1a_mix_f32(h, opt.convergence_epsilon);
     fnv1a_mix_f32(h, opt.joint_limit_activation_gap);
     fnv1a_mix_f32(h, opt.joint_limit_activation_speed_scale);
     fnv1a_mix_f32(h, opt.velocity_limit_activation_fraction);
     fnv1a_mix_u64(h, opt.fuse_joint_velocity_limits ? 1ULL : 0ULL);
 
-    if (world < 0 || world >= m.world_count) return h;
+    fnv1a_mix_f32(h, m.authored_linear_damping);
+    fnv1a_mix_f32(h, m.authored_angular_damping);
+    fnv1a_mix_u64(h, m.has_cable_joints ? 1ULL : 0ULL);
+    fnv1a_mix_u64(h, m.has_dahl_hysteresis ? 1ULL : 0ULL);
+
+    const bool bake_mass_inertia = (cfg.dynamic_mask & BAKE_DYNAMIC_MASS_INERTIA) == 0u;
+    const bool bake_drives       = (cfg.dynamic_mask & BAKE_DYNAMIC_DRIVES) == 0u;
+    const bool bake_limits       = (cfg.dynamic_mask & BAKE_DYNAMIC_LIMITS) == 0u;
+    const bool bake_damping      = (cfg.dynamic_mask & BAKE_DYNAMIC_DAMPING) == 0u;
+
     const int32_t a0 = m.world_art_start[static_cast<size_t>(world)];
     const int32_t a1 = m.world_art_start[static_cast<size_t>(world + 1)];
-    fnv1a_mix_u64(h, static_cast<uint64_t>(a1 - a0));
+    fnv1a_mix_i32(h, a1 - a0);
     for (int32_t art = a0; art < a1; ++art) {
-        fnv1a_mix_u64(h, m.compute_morphology_hash(art));
-        const int32_t d0 = m.art_dof_start[static_cast<size_t>(art)];
-        const int32_t d1 = d0 + m.art_dof_count[static_cast<size_t>(art)];
-        for (int32_t d = d0; d < d1; ++d) {
-            const size_t du = static_cast<size_t>(d);
-            if ((cfg.dynamic_mask & BAKE_DYNAMIC_LIMITS) == 0u) {
-                fnv1a_mix_f32(h, m.limit_lower[du]);
-                fnv1a_mix_f32(h, m.limit_upper[du]);
-                fnv1a_mix_f32(h, m.velocity_limit[du]);
+        const size_t a = static_cast<size_t>(art);
+        if (a + 1u >= m.art_joint_start.size() || a >= m.art_dof_count.size() ||
+            a >= m.art_root_is_free.size()) {
+            return 0ULL;
+        }
+        const int32_t j_start = m.art_joint_start[a];
+        const int32_t j_end = m.art_joint_start[a + 1u];
+        const int32_t nb = j_end - j_start;
+        const int32_t nd = m.art_dof_count[a];
+        const int32_t body_base = (nb > 0) ? m.joint_child[static_cast<size_t>(j_start)] : 0;
+
+        fnv1a_mix_i32(h, nb);
+        fnv1a_mix_i32(h, nd);
+        fnv1a_mix_i32(h, m.art_root_is_free[a]);
+
+        for (int32_t j = j_start; j < j_end; ++j) {
+            const size_t jj = static_cast<size_t>(j);
+            const int32_t parent = m.joint_parent[jj];
+            const int32_t child = m.joint_child[jj];
+            const int32_t anc = m.joint_ancestor[jj];
+            const int32_t nq_j = m.joint_q_start[jj + 1u] - m.joint_q_start[jj];
+            const int32_t nd_j = m.joint_qd_start[jj + 1u] - m.joint_qd_start[jj];
+
+            fnv1a_mix_i32(h, m.joint_type[jj]);
+            fnv1a_mix_i32(h, parent < 0 ? -1 : (parent - body_base));
+            fnv1a_mix_i32(h, child - body_base);
+            fnv1a_mix_i32(h, anc < 0 ? -1 : (anc - j_start));
+            fnv1a_mix_i32(h, nq_j);
+            fnv1a_mix_i32(h, nd_j);
+            if (jj < m.joint_d6_linear_count.size()) fnv1a_mix_i32(h, m.joint_d6_linear_count[jj]);
+            fnv1a_mix_transform(h, m.joint_xp[jj]);
+            fnv1a_mix_transform(h, m.joint_xc[jj]);
+            fnv1a_mix_vec3(h, m.joint_axis[jj]);
+            if (jj < m.joint_rest_q.size()) fnv1a_mix_quat(h, m.joint_rest_q[jj]);
+            if (jj < m.joint_dahl_eps_max.size()) fnv1a_mix_f32(h, m.joint_dahl_eps_max[jj]);
+            if (jj < m.joint_dahl_tau.size()) fnv1a_mix_f32(h, m.joint_dahl_tau[jj]);
+
+            const size_t cb = static_cast<size_t>(child);
+            if (cb < m.body_gravity_scale.size()) fnv1a_mix_f32(h, m.body_gravity_scale[cb]);
+            if (cb < m.body_kinematic.size()) fnv1a_mix_i32(h, static_cast<int32_t>(m.body_kinematic[cb]));
+            if (cb < m.body_linear_damping.size()) fnv1a_mix_f32(h, m.body_linear_damping[cb]);
+            if (cb < m.body_angular_damping.size()) fnv1a_mix_f32(h, m.body_angular_damping[cb]);
+            fnv1a_mix_f32(h, cb < m.body_shape.size() ? m.body_shape[cb].patch_radius() : 0.0f);
+            if (bake_mass_inertia) {
+                fnv1a_mix_f32(h, m.body_mass[cb]);
+                fnv1a_mix_vec3(h, m.body_inertia[cb]);
+                fnv1a_mix_vec3(h, m.body_com[cb]);
             }
-            if ((cfg.dynamic_mask & BAKE_DYNAMIC_DRIVES) == 0u) {
-                fnv1a_mix_f32(h, m.effort_limit[du]);
+
+            for (int32_t d = m.joint_qd_start[jj]; d < m.joint_qd_start[jj + 1u]; ++d) {
+                const size_t dd = static_cast<size_t>(d);
+                fnv1a_mix_vec3(h, m.solve_axis(d));
+                fnv1a_mix_f32(h, m.armature[dd]);
+                fnv1a_mix_f32(h, m.passive_stiffness[dd]);
+                fnv1a_mix_f32(h, m.spring_reference[dd]);
+                fnv1a_mix_f32(h, dd < m.joint_friction.size() ? m.joint_friction[dd] : 0.0f);
+                fnv1a_mix_f32(h, dd < m.joint_friction_load_coeff.size() ? m.joint_friction_load_coeff[dd] : 0.0f);
+                fnv1a_mix_u64(h, static_cast<uint64_t>(m.clamps_explicit_drive_effort[dd]));
+
+                // Structural finiteness/presence bits alter emitted DAG topology even when masked.
+                const uint64_t struct_bits =
+                    (std::isfinite(m.limit_lower[dd]) ? 1ULL : 0ULL) |
+                    (std::isfinite(m.limit_upper[dd]) ? 2ULL : 0ULL) |
+                    ((std::isfinite(m.velocity_limit[dd]) && m.velocity_limit[dd] > 0.0f) ? 4ULL : 0ULL) |
+                    (std::isfinite(m.effort_limit[dd]) ? 8ULL : 0ULL) |
+                    ((std::isfinite(m.effort_limit[dd]) && m.effort_limit[dd] > 0.0f) ? 16ULL : 0ULL);
+                fnv1a_mix_u64(h, struct_bits);
+
+                if (bake_drives) {
+                    fnv1a_mix_f32(h, m.target_ke[dd]);
+                    fnv1a_mix_f32(h, m.target_kd[dd]);
+                    fnv1a_mix_f32(h, m.effort_limit[dd]);
+                }
+                if (bake_limits) {
+                    fnv1a_mix_f32(h, m.limit_lower[dd]);
+                    fnv1a_mix_f32(h, m.limit_upper[dd]);
+                    fnv1a_mix_f32(h, m.velocity_limit[dd]);
+                }
+                if (bake_damping) {
+                    fnv1a_mix_f32(h, m.passive_damping[dd]);
+                }
             }
-            fnv1a_mix_u64(h, static_cast<uint64_t>(m.clamps_explicit_drive_effort[du]));
         }
     }
-    return h;
+    return h == 0ULL ? 1ULL : h;
 }
 
 CompilationDecision choose_compilation_plan(
@@ -1195,9 +1566,9 @@ CompilationDecision choose_compilation_plan(
 ) {
     CompilationDecision dec;
     dec.world_count = std::max(world_count, 1);
-    if (m.world_count <= 0 || m.articulation_count <= 0) {
+    if (m.world_count <= 0 || m.articulation_count <= 0 || m.world_dof_start.size() < 2u) {
         dec.strategy = CompilationStrategy::FallbackGeneral;
-        dec.rationale = "empty model";
+        dec.rationale = "empty or malformed model";
         return dec;
     }
     if (!m.is_uniform_world_layout && m.world_count > 1) {
@@ -1205,10 +1576,29 @@ CompilationDecision choose_compilation_plan(
         dec.rationale = "heterogeneous per-world topologies require general CSR solver";
         return dec;
     }
-    if (m.has_cable_joints || !m.closure_body_a.empty() || !m.mimics.empty()) {
+    if (m.has_cable_joints || m.has_dahl_hysteresis || !m.closure_body_a.empty() || !m.mimics.empty()) {
         dec.strategy = CompilationStrategy::FallbackGeneral;
-        dec.rationale = "cables, closures, or mimics use general solver pipeline";
+        dec.rationale = "cables, Dahl hysteresis, closures, or mimics use general solver pipeline";
         return dec;
+    }
+    if (opt.sleep_enabled || opt.mass_matrix_interval > 1) {
+        dec.strategy = CompilationStrategy::FallbackGeneral;
+        dec.rationale = "sleep or deferred mass-matrix cadence uses general solver pipeline";
+        return dec;
+    }
+    for (uint8_t kin : m.body_kinematic) {
+        if (kin != 0) {
+            dec.strategy = CompilationStrategy::FallbackGeneral;
+            dec.rationale = "kinematic/prescribed bodies use general solver pipeline";
+            return dec;
+        }
+    }
+    for (float coeff : m.joint_friction_load_coeff) {
+        if (coeff > 0.0f) {
+            dec.strategy = CompilationStrategy::FallbackGeneral;
+            dec.rationale = "load-dependent joint friction uses general solver pipeline";
+            return dec;
+        }
     }
 
     const int32_t d0 = m.world_dof_start[0];
@@ -1229,14 +1619,30 @@ CompilationDecision choose_compilation_plan(
         return dec;
     }
 
-    if (!has_dynamic_contacts) {
+    bool has_joint_friction = false;
+    for (float fric : m.joint_friction) {
+        if (fric > 0.0f) {
+            has_joint_friction = true;
+            break;
+        }
+    }
+    const bool full_step_eligible =
+        !has_dynamic_contacts &&
+        !has_joint_friction &&
+        opt.velocity_iterations == 0 &&
+        !opt.nesterov_momentum &&
+        opt.impact_model == ImpactModel::SteelBias &&
+        opt.convergence_epsilon <= 0.0f;
+
+    if (full_step_eligible) {
         // Check if contact-free full-step compilation fits cleanly in registers.
         if (nd <= cfg.fission_dof_threshold) {
             const TraceTape probe = trace_world_full_step(m, opt, 0, cfg);
             const TraceTapeStats st = compute_tape_stats(probe);
             dec.estimated_nodes = st.total_nodes + st.loop_body_nodes;
             dec.estimated_peak_live = st.scheduled_peak_live_values;
-            if (dec.estimated_nodes <= 12000u &&
+            if (!probe.outputs().empty() &&
+                dec.estimated_nodes <= 12000u &&
                 static_cast<int32_t>(dec.estimated_peak_live) <= cfg.fission_live_threshold) {
                 dec.strategy = CompilationStrategy::FullStep1TPerWorld;
                 dec.rationale = "contact-free uniform batch fits in 1T/W register full-step kernel";
@@ -1248,18 +1654,22 @@ CompilationDecision choose_compilation_plan(
 
     // Estimate dynamics stage complexity & register pressure.
     if (nd > cfg.fission_dof_threshold) {
-        const StagedDynamicsPlan plan = trace_world_staged_dynamics(m, opt, 0, cfg);
-        const TraceTapeStats s0 = compute_tape_stats(plan.stage0_fk_rnea_crba);
-        const TraceTapeStats s1 = compute_tape_stats(plan.stage1_factor_predict);
-        dec.estimated_nodes = s0.total_nodes + s1.total_nodes;
-        dec.estimated_peak_live = std::max(s0.scheduled_peak_live_values, s1.scheduled_peak_live_values);
-        if (dec.world_count >= 16 && dec.estimated_nodes <= 30000u) {
-            dec.strategy = CompilationStrategy::StagedDynamics;
-            dec.rationale = "dofs > fission threshold: 2-stage fissioned dynamics reduces peak registers";
-        } else {
-            dec.strategy = CompilationStrategy::FallbackGeneral;
-            dec.rationale = "staged dynamics exceeds node budget or world count too small";
+        if (cfg.dynamic_mask == BAKE_DYNAMIC_NONE) {
+            const StagedDynamicsPlan plan = trace_world_staged_dynamics(m, opt, 0, cfg);
+            const TraceTapeStats s0 = compute_tape_stats(plan.stage0_fk_rnea_crba);
+            const TraceTapeStats s1 = compute_tape_stats(plan.stage1_factor_predict);
+            dec.estimated_nodes = s0.total_nodes + s1.total_nodes;
+            dec.estimated_peak_live = std::max(s0.scheduled_peak_live_values, s1.scheduled_peak_live_values);
+            if (!plan.stage0_fk_rnea_crba.outputs().empty() &&
+                !plan.stage1_factor_predict.outputs().empty() &&
+                dec.world_count >= 16 && dec.estimated_nodes <= 30000u) {
+                dec.strategy = CompilationStrategy::StagedDynamics;
+                dec.rationale = "dofs > fission threshold: 2-stage fissioned dynamics reduces peak registers";
+                return dec;
+            }
         }
+        dec.strategy = CompilationStrategy::FallbackGeneral;
+        dec.rationale = "staged dynamics unavailable, exceeds node budget, or world count too small";
         return dec;
     }
 
@@ -1269,13 +1679,13 @@ CompilationDecision choose_compilation_plan(
     dec.estimated_peak_live = st.scheduled_peak_live_values;
 
     if (static_cast<int32_t>(st.scheduled_peak_live_values) > cfg.fission_live_threshold &&
-        dec.world_count >= 16) {
+        dec.world_count >= 16 && cfg.dynamic_mask == BAKE_DYNAMIC_NONE) {
         dec.strategy = CompilationStrategy::StagedDynamics;
         dec.rationale = "scheduled peak live values exceed single-kernel budget; using 2-stage fission";
         return dec;
     }
 
-    if (st.total_nodes <= 20000u && dec.world_count >= 8) {
+    if (!dyn_probe.outputs().empty() && st.total_nodes <= 20000u && dec.world_count >= 8) {
         dec.strategy = CompilationStrategy::DynamicsStage1TPerWorld;
         dec.rationale = "drop-in 1T/W compiled dynamics stage fits register budget";
         return dec;
@@ -1488,7 +1898,16 @@ TraceTape trace_articulation_free_dynamics(
                     for (int32_t d = 0; d < nd; ++d) {
                         v_hat[static_cast<size_t>(d)] = qd[static_cast<size_t>(d)] + tau[static_cast<size_t>(d)] * dt_s;
                     }
-                    apply_free_gyro_traced(m, art, H.data(), body_q.data(), qd.data(), v_hat.data(), dt_s, dyn, dof_start, body_offset);
+                    for (int32_t j = j_start; j < j_end; ++j) {
+                        if (!m.joint_is_prescribed(j)) continue;
+                        for (int32_t d = m.joint_qd_start[static_cast<size_t>(j)];
+                             d < m.joint_qd_start[static_cast<size_t>(j + 1)]; ++d) {
+                            v_hat[static_cast<size_t>(d - dof_start)] = qd[static_cast<size_t>(d - dof_start)];
+                        }
+                    }
+                    apply_free_gyro_traced(
+                        m, art, L.data(), /*is_reverse_cholesky=*/false,
+                        body_q.data(), qd.data(), v_hat.data(), dt_s, dyn, dof_start, body_offset);
                 } else {
                     predictor_art<TraceScalar>(
                         m, art, L.data(), body_q.data(), qd.data(), tau.data(), v_hat.data(), dt_s,
@@ -1610,7 +2029,7 @@ TraceTape trace_world_full_step(
         const TraceScalar* atau_art = atau.data() + (dof_start - d0_w);
 
         std::vector<TraceScalar> qd_work(qd_art, qd_art + art_nd);
-        prescale_art_velocities_traced(m, opt, art, dyn, qd_work.data());
+        prescale_art_velocities_traced(m, opt, art, dyn, dt_s, qd_work.data());
 
         std::vector<Transform<TraceScalar>> body_q(static_cast<size_t>(body_span));
         std::vector<Vec3<TraceScalar>> body_com(static_cast<size_t>(body_span));
@@ -1690,7 +2109,16 @@ TraceTape trace_world_full_step(
                     for (int32_t d = 0; d < art_nd; ++d) {
                         v_hat[static_cast<size_t>(d)] = qd_work[static_cast<size_t>(d)] + tau[static_cast<size_t>(d)] * dt_s;
                     }
-                    apply_free_gyro_traced(m, art, H.data(), body_q.data(), qd_work.data(), v_hat.data(), dt_s, dyn, dof_start, body_offset);
+                    for (int32_t j = j_start; j < j_end; ++j) {
+                        if (!m.joint_is_prescribed(j)) continue;
+                        for (int32_t d = m.joint_qd_start[static_cast<size_t>(j)];
+                             d < m.joint_qd_start[static_cast<size_t>(j + 1)]; ++d) {
+                            v_hat[static_cast<size_t>(d - dof_start)] = qd_work[static_cast<size_t>(d - dof_start)];
+                        }
+                    }
+                    apply_free_gyro_traced(
+                        m, art, L.data(), /*is_reverse_cholesky=*/false,
+                        body_q.data(), qd_work.data(), v_hat.data(), dt_s, dyn, dof_start, body_offset);
                 } else {
                     predictor_art<TraceScalar>(
                         m, art, L.data(), body_q.data(), qd_work.data(), tau.data(), v_hat.data(), dt_s,
@@ -1804,7 +2232,7 @@ TraceTape trace_world_dynamics(
         const TraceScalar* atau_art = atau.data() + (dof_start - d0_w);
 
         std::vector<TraceScalar> qd_work(qd_art, qd_art + art_nd);
-        prescale_art_velocities_traced(m, opt, art, dyn, qd_work.data());
+        prescale_art_velocities_traced(m, opt, art, dyn, dt_s, qd_work.data());
 
         std::vector<Transform<TraceScalar>> body_q(static_cast<size_t>(body_span));
         std::vector<Vec3<TraceScalar>> body_com(static_cast<size_t>(body_span));
@@ -1872,9 +2300,32 @@ TraceTape trace_world_dynamics(
                 }
             } else {
                 equilibrated_cholesky<TraceScalar>(H.data(), L.data(), scale.data(), art_nd, rel_load);
-                predictor_art<TraceScalar>(
-                    m, art, L.data(), body_q.data(), qd_work.data(), tau.data(), v_hat.data(), dt_s,
-                    dof_start, body_offset);
+                if (dyn.body_inertia != nullptr) {
+                    const bool is_kin = static_cast<size_t>(art) < m.art_is_kinematic.size() &&
+                                        m.art_is_kinematic[static_cast<size_t>(art)] != 0;
+                    if (is_kin) {
+                        for (int32_t d = 0; d < art_nd; ++d) tau[static_cast<size_t>(d)] = ops::zero<TraceScalar>();
+                    } else {
+                        cholesky_solve_in_place<TraceScalar>(L.data(), tau.data(), art_nd);
+                    }
+                    for (int32_t d = 0; d < art_nd; ++d) {
+                        v_hat[static_cast<size_t>(d)] = qd_work[static_cast<size_t>(d)] + tau[static_cast<size_t>(d)] * dt_s;
+                    }
+                    for (int32_t j = j_start; j < j_end; ++j) {
+                        if (!m.joint_is_prescribed(j)) continue;
+                        for (int32_t d = m.joint_qd_start[static_cast<size_t>(j)];
+                             d < m.joint_qd_start[static_cast<size_t>(j + 1)]; ++d) {
+                            v_hat[static_cast<size_t>(d - dof_start)] = qd_work[static_cast<size_t>(d - dof_start)];
+                        }
+                    }
+                    apply_free_gyro_traced(
+                        m, art, L.data(), /*is_reverse_cholesky=*/false,
+                        body_q.data(), qd_work.data(), v_hat.data(), dt_s, dyn, dof_start, body_offset);
+                } else {
+                    predictor_art<TraceScalar>(
+                        m, art, L.data(), body_q.data(), qd_work.data(), tau.data(), v_hat.data(), dt_s,
+                        dof_start, body_offset);
+                }
             }
         }
 
@@ -1917,7 +2368,11 @@ SolverDynamicsTraceResult trace_world_solver_dynamics(
     const ModelData& m, const Options& opt, int32_t world, const BakeConfig& cfg
 ) {
     SolverDynamicsTraceResult res;
-    if (world < 0 || world >= m.world_count) return res;
+    if (world < 0 || world >= m.world_count ||
+        cfg.dynamic_mask != BAKE_DYNAMIC_NONE ||
+        m.has_cable_joints) {
+        return res;
+    }
 
     const int32_t a0 = m.world_art_start[static_cast<size_t>(world)];
     const int32_t a1 = m.world_art_start[static_cast<size_t>(world + 1)];
@@ -2019,7 +2474,7 @@ SolverDynamicsTraceResult trace_world_solver_dynamics(
         const TraceScalar* atau_art = atau.data() + (dof_start - d0_w);
 
         std::vector<TraceScalar> qd_work(qd_art, qd_art + art_nd);
-        prescale_art_velocities_traced(m, opt, art, no_dyn, qd_work.data());
+        prescale_art_velocities_traced(m, opt, art, no_dyn, dt_s, qd_work.data());
 
         std::vector<Transform<TraceScalar>> body_q(static_cast<size_t>(body_span));
         std::vector<Vec3<TraceScalar>> body_com(static_cast<size_t>(body_span));
@@ -2083,7 +2538,8 @@ SolverDynamicsTraceResult trace_world_solver_dynamics(
                 }
             }
             apply_free_gyro_traced(
-                m, art, H.data(), body_q.data(), qd_work.data(), v_hat.data(), dt_s, no_dyn,
+                m, art, L.data(), /*is_reverse_cholesky=*/true,
+                body_q.data(), qd_work.data(), v_hat.data(), dt_s, no_dyn,
                 dof_start, body_offset);
         }
 
@@ -2149,7 +2605,11 @@ StagedDynamicsPlan trace_world_staged_dynamics(
     const ModelData& m, const Options& opt, int32_t world, const BakeConfig& cfg
 ) {
     StagedDynamicsPlan plan;
-    if (world < 0 || world >= m.world_count) return plan;
+    if (world < 0 || world >= m.world_count ||
+        cfg.dynamic_mask != BAKE_DYNAMIC_NONE ||
+        m.has_cable_joints) {
+        return plan;
+    }
 
     const int32_t a0 = m.world_art_start[static_cast<size_t>(world)];
     const int32_t a1 = m.world_art_start[static_cast<size_t>(world + 1)];
@@ -2169,14 +2629,18 @@ StagedDynamicsPlan trace_world_staged_dynamics(
     plan.bodies_per_world = nb_w;
     plan.used_reverse_cholesky = cfg.use_reverse_cholesky;
 
-    // Count ancestor nonzeros of H (and L, identical sparsity under reverse tree Cholesky!).
+    // Count nonzeros of H (and L, identical sparsity) matching `trace_world_dynamics`
+    // (`use_rev = cfg.use_reverse_cholesky && (j_end > j_start + 1)`).
     std::vector<std::vector<int32_t>> art_dp(static_cast<size_t>(na_w));
     int32_t total_nz = 0;
     for (int32_t art = a0; art < a1; ++art) {
         const int32_t la = art - a0;
+        const int32_t j_start = m.art_joint_start[static_cast<size_t>(art)];
+        const int32_t j_end = m.art_joint_start[static_cast<size_t>(art + 1)];
         const int32_t art_nd = m.art_dof_count[static_cast<size_t>(art)];
+        const bool use_rev = cfg.use_reverse_cholesky && (j_end > j_start + 1);
         art_dp[static_cast<size_t>(la)] = build_art_dof_parent(m, art);
-        if (cfg.use_reverse_cholesky) {
+        if (use_rev) {
             for (int32_t d = 0; d < art_nd; ++d) {
                 ++total_nz;
                 for (int32_t p = art_dp[static_cast<size_t>(la)][static_cast<size_t>(d)]; p >= 0;
@@ -2249,7 +2713,7 @@ StagedDynamicsPlan trace_world_staged_dynamics(
             const TraceScalar* atau_art = atau.data() + (dof_start - d0_w);
 
             std::vector<TraceScalar> qd_work(qd_art, qd_art + art_nd);
-            prescale_art_velocities_traced(m, opt, art, no_dyn, qd_work.data());
+            prescale_art_velocities_traced(m, opt, art, no_dyn, dt_s, qd_work.data());
 
             std::vector<Transform<TraceScalar>> body_q(static_cast<size_t>(body_span));
             std::vector<Vec3<TraceScalar>> body_com(static_cast<size_t>(body_span));
@@ -2294,7 +2758,8 @@ StagedDynamicsPlan trace_world_staged_dynamics(
                 t0.record_output(out_rot, static_cast<uint32_t>(4 * lb + 2), bq.rot.z.id);
                 t0.record_output(out_rot, static_cast<uint32_t>(4 * lb + 3), bq.rot.w.id);
             }
-            if (cfg.use_reverse_cholesky) {
+            const bool use_rev = cfg.use_reverse_cholesky && (j_end > j_start + 1);
+            if (use_rev) {
                 const auto& dp = art_dp[static_cast<size_t>(la)];
                 for (int32_t d = 0; d < art_nd; ++d) {
                     t0.record_output(out_hnz, h_cursor++, H[static_cast<size_t>(d * art_nd + d)].id);
@@ -2352,7 +2817,8 @@ StagedDynamicsPlan trace_world_staged_dynamics(
             std::vector<TraceScalar> v_hat(static_cast<size_t>(art_nd));
 
             const auto& dp = art_dp[static_cast<size_t>(la)];
-            if (cfg.use_reverse_cholesky) {
+            const bool use_rev = cfg.use_reverse_cholesky && (j_end > j_start + 1);
+            if (use_rev) {
                 for (int32_t d = 0; d < art_nd; ++d) {
                     H[static_cast<size_t>(d * art_nd + d)] = TraceScalar::input(slot_hnz, h_cursor++);
                     for (int32_t p = dp[static_cast<size_t>(d)]; p >= 0; p = dp[static_cast<size_t>(p)]) {
@@ -2378,7 +2844,7 @@ StagedDynamicsPlan trace_world_staged_dynamics(
 
             const bool is_kin = static_cast<size_t>(art) < m.art_is_kinematic.size() &&
                                 m.art_is_kinematic[static_cast<size_t>(art)] != 0;
-            if (cfg.use_reverse_cholesky) {
+            if (use_rev) {
                 equilibrated_reverse_cholesky<TraceScalar>(
                     H.data(), L.data(), scale.data(), dp, art_nd, rel_load);
                 if (is_kin) {
@@ -2405,8 +2871,10 @@ StagedDynamicsPlan trace_world_staged_dynamics(
                     v_hat[static_cast<size_t>(d - dof_start)] = qdw[static_cast<size_t>(d - dof_start)];
                 }
             }
+            apply_free_gyro_staged_traced(
+                m, art, H.data(), L.data(), use_rev, qdw.data(), v_hat.data(), dt_s);
 
-            if (cfg.use_reverse_cholesky) {
+            if (use_rev) {
                 for (int32_t d = 0; d < art_nd; ++d) {
                     t1.record_output(out_lnz, l_cursor++, L[static_cast<size_t>(d * art_nd + d)].id);
                     for (int32_t p = dp[static_cast<size_t>(d)]; p >= 0; p = dp[static_cast<size_t>(p)]) {

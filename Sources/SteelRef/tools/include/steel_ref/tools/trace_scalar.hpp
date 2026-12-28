@@ -264,6 +264,10 @@ private:
     bool split_const_mul(uint32_t id, double& coeff, uint32_t& inner) const noexcept;
     /// True if `id` is `trig_op(arg)^2` (allowing sign negation inside the square).
     bool is_trig_square(uint32_t id, TraceOp trig_op, uint32_t& arg_out) const noexcept;
+    /// True if `id` is provably strictly positive (> 0) for all non-NaN inputs.
+    bool is_provably_positive(uint32_t id, int depth = 0) const noexcept;
+    /// True if `id` is provably non-negative (>= 0) for all non-NaN inputs.
+    bool is_provably_nonneg(uint32_t id, int depth = 0) const noexcept;
 
     uint32_t emit_node(const TraceNode& node);
 

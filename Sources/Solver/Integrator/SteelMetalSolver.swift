@@ -94,6 +94,8 @@ public final class SteelMetalSolver {
     package var specializationHooks: SteelMetalSpecializationHooks?
     /// True when the most recent `encodeStep` executed an injected `SteelMetalDynamicsEncoder`.
     public internal(set) var lastStepUsedSpecializedDynamics = false
+    /// True when the most recent `run(...)` executed an installed `compiledFullStepHook`.
+    public internal(set) var lastRunUsedSpecializedFullStep = false
     /// Counts changes to `model`.
     public internal(set) var modelRevision = 0
     /// Read-only revision token for external compiled-kernel caches and invalidation hooks.
@@ -109,7 +111,7 @@ public final class SteelMetalSolver {
     public let contactStorage: SteelContactStorage
     var hasJointPositionLimits: Bool
     let hasCompiledVelocityPrescale: Bool
-    let hasJointFrictionLoad: Bool
+    package let hasJointFrictionLoad: Bool
     let hasCompiledPassiveMaterial, hasCompiledLimitedDrive: Bool
     var usesBodyCorrectionLimits: Bool
     var usesPassiveMaterial: Bool
@@ -180,7 +182,7 @@ public final class SteelMetalSolver {
         set { setRuntimeUniformGravity(newValue) }
     }
     var gravityState: SteelGravityState
-    var hasPrescribedMotion = false
+    package var hasPrescribedMotion = false
     let supportsPrescription: Bool
 
     /// Replace gravity between completed runs. A single vector broadcasts to all worlds.
@@ -632,7 +634,7 @@ public final class SteelMetalSolver {
 
     let maxRows: Int
     /// Where each articulation's factor starts in `bL`.
-    var artLStartHost: [Int] = []
+    package var artLStartHost: [Int] = []
     /// Whether rows are kept in factor coordinates (Z = J L^-1 in `bRowY`, the solve's velocity
     /// w = L qd): the immediate response, unless the linked flow or contact trees, which read the
     /// response M^-1 J^T, are compiled in.
@@ -736,9 +738,9 @@ public final class SteelMetalSolver {
     var bQ, bQd, bControls: MTLBuffer
     // Direct control views may be written again after any upload.
     var readsBodyWrenches = false
-    var bBodyQ, bBodyComWorld, bArtOrigin: MTLBuffer
-    var bJointS, bBodyIs, bQdWork, bVHat, bVOut, bVSnap, bL: MTLBuffer
-    var bBodySpeed: MTLBuffer
+    package var bBodyQ, bBodyComWorld, bArtOrigin: MTLBuffer
+    package var bJointS, bBodyIs, bQdWork, bVHat, bVOut, bVSnap, bL: MTLBuffer
+    package var bBodySpeed: MTLBuffer
     /// Initial world angular velocity and physical angular bias, only for
     /// models whose closure rotors couple distinct articulation metrics.
     var bClosureMotion: MTLBuffer?
@@ -752,6 +754,13 @@ public final class SteelMetalSolver {
     public internal(set) var bodyActive: [Bool]
     let updateSleep, updateSleepTG: MTLComputePipelineState
     private var hadSleepEnabled = false
+    package var hasRodTree: Bool { rodTree != nil }
+    package var hasClosureMotion: Bool { bClosureMotion != nil }
+    package var hadSleepEnabledDuringRun: Bool { hadSleepEnabled }
+    package var hasRecordingTape: Bool { recordingTape != nil }
+    package var hasConstraintSolutionTape: Bool { constraintSolutionTape != nil }
+    package var usesBodyWrenches: Bool { readsBodyWrenches }
+    package var hasNonUniformGravityState: Bool { gravityState.usesAuthored || !gravityState.worldOverrides.isEmpty }
     /// True when the solver's runtime state is eligible for a `SteelMetalFullStepEncoder`.
     var canUseSpecializedFullStep: Bool {
         recordingTape == nil
@@ -762,6 +771,9 @@ public final class SteelMetalSolver {
             && !hadSleepEnabled
             && !isHeterogeneousWorlds
             && bCableJoints == nil
+            && !model.hasCableJoints
+            && !model.hasDahlHysteresis
+            && !hasJointFrictionLoad
             && bClosureMotion == nil
             && model.kinematicRotations.isEmpty
             && articulationActive.allSatisfy({ $0 })
@@ -3546,6 +3558,7 @@ public final class SteelMetalSolver {
         guard model.kinematicRotations.isEmpty || contacts.stream != nil else {
             throw SteelInputError.kinematicContactsRequireExternalStream
         }
+        lastRunUsedSpecializedFullStep = false
         let timing = collectContactPreparationTimings
         let encodeStarted = timing ? Date.timeIntervalSinceReferenceDate : 0
         if steps > 0 {
@@ -3583,19 +3596,14 @@ public final class SteelMetalSolver {
             var ranCompiledFullStep = false
             if startStep == 0 && steps > 0 && contacts.stream == nil,
                let fullHook = compiledFullStepHook,
-               !readsBodyWrenches,
-               recordingTape == nil,
+               canUseSpecializedFullStep,
                constraintSolutionTape == nil,
-               observables.isEmpty,
-               !options.sleepEnabled,
                rodTree == nil,
                model.closureBodyA.isEmpty,
                model.mimicConstraints.isEmpty,
                !model.groundEnabled,
                model.staticShapes.isEmpty,
                pairCount == 0,
-               !hasPrescribedMotion,
-               articulationActive.allSatisfy({ $0 }),
                !gravityState.usesAuthored,
                gravityState.worldOverrides.isEmpty
             {
@@ -3607,12 +3615,15 @@ public final class SteelMetalSolver {
                     modelRevision: modelRevision,
                     gravity: gravityState.uniform,
                     iterations: options.iterations,
+                    options: options,
                     bQ: bQ,
                     bQd: bQd,
                     bControls: bControls)
                 if fullHook(ctx) {
                     ranCompiledFullStep = true
-                    massFactorTimeStep = dt
+                    lastStepUsedSpecializedDynamics = false
+                    lastRunUsedSpecializedFullStep = true
+                    massFactorTimeStep = nil
                     stepCounter += steps
                     simulationTime += Double(steps) * Double(dt)
                 }
@@ -3672,7 +3683,7 @@ public final class SteelMetalSolver {
             } else {
                 lastInvalidDeviceContactCount = 0
             }
-            try validateCompletedRun()
+            try validateCompletedRun(checkStateFiniteness: ranCompiledFullStep)
             return
         }
     }
@@ -3698,9 +3709,33 @@ public final class SteelMetalSolver {
         }
     }
 
-    func validateCompletedRun() throws {
+    func validateCompletedRun(checkStateFiniteness: Bool = false) throws {
         try checkTorsionStatus()
         let status = bRunDiagnostics.contents().assumingMemoryBound(to: UInt32.self)
+        if checkStateFiniteness {
+            let qPtr = bQ.contents().assumingMemoryBound(to: Float.self)
+            let qdPtr = bQd.contents().assumingMemoryBound(to: Float.self)
+            for world in 0..<model.worldCount {
+                let q0 = Int(model.worldCoordStart[world])
+                let q1 = Int(model.worldCoordStart[world + 1])
+                let d0 = Int(model.worldDofStart[world])
+                let d1 = Int(model.worldDofStart[world + 1])
+                var nonFinite = false
+                for c in q0..<q1 where !qPtr[c].isFinite {
+                    nonFinite = true
+                    break
+                }
+                if !nonFinite {
+                    for d in d0..<d1 where !qdPtr[d].isFinite {
+                        nonFinite = true
+                        break
+                    }
+                }
+                if nonFinite {
+                    status[world * 4 + 2] = 1
+                }
+            }
+        }
         let usage = (0..<model.worldCount).map { world in
             SteelRowCapacityUsage(
                 capacity: maxRows,
@@ -3764,6 +3799,7 @@ public final class SteelMetalSolver {
         guard model.kinematicRotations.isEmpty || contacts.stream != nil else {
             throw SteelInputError.kinematicContactsRequireExternalStream
         }
+        lastRunUsedSpecializedFullStep = false
         memset(bRunDiagnostics.contents(), 0, bRunDiagnostics.length)
         memset(bInvalidExternalContact.contents(), 0, bInvalidExternalContact.length)
         prepareContactSourceTransition(
@@ -4125,8 +4161,12 @@ public final class SteelMetalSolver {
             recordingTape == nil
             && bParentWrenchBodies == nil
             && bCableJoints == nil
+            && !model.hasCableJoints
+            && !model.hasDahlHysteresis
+            && model.kinematicRotations.isEmpty
             && bClosureMotion == nil
             && options.speculativeContactGapMax == nil
+            && options.massMatrixInterval <= 1
             && !hasJointFrictionLoad
             && !hasPrescribedMotion
             && !readsBodyWrenches

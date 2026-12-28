@@ -17,6 +17,9 @@ enum class CodegenTarget : uint8_t {
     Cpp20 = 0,
     MetalSL = 1,
     Cuda = 2,
+    /// Portable C++20 templated SIMD kernel. Emits default scalar (`float`/`double`) and
+    /// `SteelSimdPack<T, N>` helper overloads guarded by `#ifndef STEEL_REF_SIMD_OPS_DEFINED`
+    /// so callers may either compile out-of-the-box or supply custom NEON/AVX overloads.
     Cpp20Simd = 3,
 };
 

@@ -89,7 +89,13 @@ void evaluate_tape_impl(
                 val[i] = static_cast<F>(n.imm);
                 break;
             case TraceOp::Input:
-                val[i] = inputs[n.input_slot][n.input_index];
+                if (inputs != nullptr &&
+                    n.input_slot < tape.input_slots().size() &&
+                    inputs[n.input_slot] != nullptr) {
+                    val[i] = inputs[n.input_slot][n.input_index];
+                } else {
+                    val[i] = F(0);
+                }
                 break;
             case TraceOp::Add:
                 val[i] = val[n.a] + val[n.b];
@@ -224,16 +230,24 @@ void evaluate_tape_impl(
                             inv[k] = val[lp.invariant_inputs[k]];
                         }
                         uint32_t trips = lp.iter_count;
-                        if (lp.trip_count_input_slot != UINT32_MAX &&
-                            inputs != nullptr &&
-                            inputs[lp.trip_count_input_slot] != nullptr) {
-                            const double raw_t = static_cast<double>(
-                                inputs[lp.trip_count_input_slot][lp.trip_count_input_index]);
-                            trips = raw_t > 0.0 ? static_cast<uint32_t>(raw_t + 0.5) : 0u;
+                        if (lp.trip_count_input_slot != UINT32_MAX) {
+                            trips = 0u;
+                            if (lp.trip_count_input_slot < tape.input_slots().size() &&
+                                inputs != nullptr &&
+                                inputs[lp.trip_count_input_slot] != nullptr) {
+                                const double raw_t = static_cast<double>(
+                                    inputs[lp.trip_count_input_slot][lp.trip_count_input_index]);
+                                if (std::isfinite(raw_t) && raw_t > 0.0) {
+                                    trips = (raw_t < 1048576.0)
+                                        ? static_cast<uint32_t>(raw_t + 0.5)
+                                        : 1048576u;
+                                }
+                            }
                         }
                         const F dummy = F(0);
                         if (lp.body) {
                             for (uint32_t it = 0; it < trips; ++it) {
+                                next_st = st;
                                 const F* b_ins[2] = {
                                     k_state > 0 ? st.data() : &dummy,
                                     !inv.empty() ? inv.data() : &dummy,
@@ -257,34 +271,56 @@ void evaluate_tape_impl(
         }
     }
     for (const auto& out : tape.outputs()) {
-        if (outputs != nullptr && outputs[out.slot] != nullptr) {
+        if (outputs != nullptr &&
+            out.slot < tape.output_slots().size() &&
+            outputs[out.slot] != nullptr &&
+            out.node_id < val.size()) {
             outputs[out.slot][out.index] = val[out.node_id];
         }
     }
 }
 
 std::string format_literal(double v, bool single_precision) {
-    if (v == 0.0) {
-        return single_precision ? "0.0f" : "0.0";
+    if (single_precision) {
+        if (!std::isfinite(v)) {
+            if (std::isnan(v)) return "NAN";
+            return v > 0.0 ? "INFINITY" : "-INFINITY";
+        }
+        constexpr double kFloatMax = static_cast<double>(std::numeric_limits<float>::max());
+        if (v > kFloatMax) return "INFINITY";
+        if (v < -kFloatMax) return "-INFINITY";
+        const float fv = static_cast<float>(v);
+        if (!std::isfinite(fv)) {
+            return fv > 0.0f ? "INFINITY" : "-INFINITY";
+        }
+        if (fv == 0.0f) {
+            return "0.0f";
+        }
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.9g", static_cast<double>(fv));
+        std::string s(buf);
+        if (s.find('.') == std::string::npos &&
+            s.find('e') == std::string::npos &&
+            s.find('E') == std::string::npos) {
+            s += ".0";
+        }
+        s += 'f';
+        return s;
     }
     if (!std::isfinite(v)) {
-        if (std::isnan(v)) return single_precision ? "NAN" : "static_cast<double>(NAN)";
-        return v > 0.0 ? (single_precision ? "INFINITY" : "static_cast<double>(INFINITY)")
-                       : (single_precision ? "-INFINITY" : "static_cast<double>(-INFINITY)");
+        if (std::isnan(v)) return "static_cast<double>(NAN)";
+        return v > 0.0 ? "static_cast<double>(INFINITY)" : "static_cast<double>(-INFINITY)";
+    }
+    if (v == 0.0) {
+        return "0.0";
     }
     char buf[64];
-    if (single_precision) {
-        const float fv = static_cast<float>(v);
-        std::snprintf(buf, sizeof(buf), "%.9g", static_cast<double>(fv));
-    } else {
-        std::snprintf(buf, sizeof(buf), "%.17g", v);
-    }
+    std::snprintf(buf, sizeof(buf), "%.17g", v);
     std::string s(buf);
-    if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos) {
+    if (s.find('.') == std::string::npos &&
+        s.find('e') == std::string::npos &&
+        s.find('E') == std::string::npos) {
         s += ".0";
-    }
-    if (single_precision) {
-        s += 'f';
     }
     return s;
 }
@@ -344,7 +380,7 @@ std::string math_fn_name(TraceOp op, CodegenTarget target, bool single_precision
         case CodegenTarget::Cuda:
             switch (op) {
                 case TraceOp::Sqrt: return use_f ? "sqrtf" : "sqrt";
-                case TraceOp::Rsqrt: return use_f ? "rsqrtf" : "rsqrt";
+                case TraceOp::Rsqrt: return "steel_rsqrt";
                 case TraceOp::Abs: return use_f ? "fabsf" : "fabs";
                 case TraceOp::Sin: return use_f ? "sinf" : "sin";
                 case TraceOp::Cos: return use_f ? "cosf" : "cos";
@@ -491,11 +527,31 @@ void emit_ssa_body(
         }
     }
 
+    // Deduplicate outputs by (slot, index), keeping the last-recorded write for each target.
+    std::vector<size_t> final_outputs;
+    {
+        std::unordered_map<uint64_t, size_t> last_oi;
+        last_oi.reserve(outputs.size());
+        for (size_t oi = 0; oi < outputs.size(); ++oi) {
+            const uint64_t key = (static_cast<uint64_t>(outputs[oi].slot) << 32) |
+                                 static_cast<uint64_t>(outputs[oi].index);
+            last_oi[key] = oi;
+        }
+        final_outputs.reserve(last_oi.size());
+        for (size_t oi = 0; oi < outputs.size(); ++oi) {
+            const uint64_t key = (static_cast<uint64_t>(outputs[oi].slot) << 32) |
+                                 static_cast<uint64_t>(outputs[oi].index);
+            if (last_oi[key] == oi) {
+                final_outputs.push_back(oi);
+            }
+        }
+    }
+
     const bool do_eager_outputs = emit_outputs && ctx.eager_output_stores;
     std::vector<std::vector<size_t>> eager_outs_for_node;
     if (do_eager_outputs) {
         eager_outs_for_node.resize(nodes.size());
-        for (size_t oi = 0; oi < outputs.size(); ++oi) {
+        for (size_t oi : final_outputs) {
             const auto& out = outputs[oi];
             if (out.slot < out_expr_prefix.size() && !out_expr_prefix[out.slot].empty() &&
                 out.node_id < nodes.size() && nodes[out.node_id].op != TraceOp::Const) {
@@ -505,7 +561,7 @@ void emit_ssa_body(
     }
 
     const bool is_simd = (ctx.target == CodegenTarget::Cpp20Simd);
-    const bool single_prec = (ctx.target == CodegenTarget::MetalSL || is_simd) ? true : ctx.single_precision;
+    const bool single_prec = (ctx.target == CodegenTarget::MetalSL) ? true : ctx.single_precision;
     const std::string scalar_ty = is_simd ? "V" : (single_prec ? "float" : "double");
     const std::string zero_lit = single_prec ? "0.0f" : "0.0";
     const std::string one_lit = single_prec ? "1.0f" : "1.0";
@@ -516,11 +572,11 @@ void emit_ssa_body(
 
     auto ref_scalar = [&](uint32_t id) -> std::string {
         if (nodes[id].op == TraceOp::Const) {
-            if (is_simd) return "s_const<V>(" + format_literal(nodes[id].imm, true) + ")";
+            if (is_simd) return "s_const<V>(" + format_literal(nodes[id].imm, single_prec) + ")";
             return format_literal(nodes[id].imm, single_prec);
         }
         if (op_is_bool(nodes[id].op)) {
-            if (is_simd) return "s_select(" + vname(id) + ", s_const<V>(1.0f), s_const<V>(0.0f))";
+            if (is_simd) return "s_select(" + vname(id) + ", s_const<V>(" + one_lit + "), s_const<V>(" + zero_lit + "))";
             return "(" + vname(id) + " ? " + one_lit + " : " + zero_lit + ")";
         }
         return vname(id);
@@ -534,7 +590,7 @@ void emit_ssa_body(
         if (op_is_bool(nodes[id].op)) {
             return vname(id);
         }
-        if (is_simd) return "s_ne(" + vname(id) + ", s_const<V>(0.0f))";
+        if (is_simd) return "s_ne(" + vname(id) + ", s_const<V>(" + zero_lit + "))";
         return "(" + vname(id) + " != " + zero_lit + ")";
     };
 
@@ -593,6 +649,13 @@ void emit_ssa_body(
 
         if (n.op == TraceOp::CallResult) {
             const uint32_t cid = n.a;
+            if (cid >= calls.size()) {
+                os << indent << "const " << (is_simd ? "auto" : scalar_ty) << " " << vname(i)
+                   << " = " << (is_simd ? ("s_const<V>(" + zero_lit + ")") : zero_lit) << ";\n";
+                emitted_node[i] = 1;
+                emit_eager_for(i);
+                continue;
+            }
             if (!call_emitted[cid]) {
                 call_emitted[cid] = 1;
                 const TraceCall& call = calls[cid];
@@ -616,6 +679,13 @@ void emit_ssa_body(
 
         if (n.op == TraceOp::LoopResult) {
             const uint32_t lid = n.a;
+            if (lid >= loops.size()) {
+                os << indent << "const " << (is_simd ? "auto" : scalar_ty) << " " << vname(i)
+                   << " = " << (is_simd ? ("s_const<V>(" + zero_lit + ")") : zero_lit) << ";\n";
+                emitted_node[i] = 1;
+                emit_eager_for(i);
+                continue;
+            }
             const std::string lpre = var_prefix + "lp" + std::to_string(lid) + "_";
             if (!loop_emitted[lid]) {
                 loop_emitted[lid] = 1;
@@ -634,30 +704,85 @@ void emit_ssa_body(
                     }
                     os << indent << "};\n";
                 }
-                std::string trip_expr = std::to_string(lp.iter_count) + "u";
-                if (lp.trip_count_input_slot != UINT32_MAX &&
-                    lp.trip_count_input_slot < in_expr_prefix.size()) {
-                    const std::string raw_in =
-                        in_expr_prefix[lp.trip_count_input_slot] + "[" +
-                        std::to_string(lp.trip_count_input_index) + "]";
-                    trip_expr = "(" + raw_in + " > 0.0f ? static_cast<uint32_t>(" + raw_in + " + 0.5f) : 0u)";
-                    if (ctx.target == CodegenTarget::MetalSL) {
-                        trip_expr = "(" + raw_in + " > 0.0f ? uint(" + raw_in + " + 0.5f) : 0u)";
-                    }
-                }
                 const std::string uint_ty = (ctx.target == CodegenTarget::MetalSL) ? "uint" : "uint32_t";
-                os << indent << "for (" << uint_ty << " " << lpre << "it = 0u; "
-                   << lpre << "it < " << trip_expr << "; ++" << lpre << "it) {\n";
+                const bool has_runtime_trips = (lp.trip_count_input_slot != UINT32_MAX);
+                const bool valid_runtime_slot =
+                    has_runtime_trips &&
+                    lp.trip_count_input_slot < in_expr_prefix.size() &&
+                    !in_expr_prefix[lp.trip_count_input_slot].empty();
+                const std::string half_lit = single_prec ? "0.5f" : "0.5";
+                const std::string cap_lit = single_prec ? "1048576.0f" : "1048576.0";
+                const std::string inf_lit = single_prec ? "INFINITY" : "static_cast<double>(INFINITY)";
+                const std::string scalar_cast = single_prec ? "float" : "double";
+                bool simd_masked_trips = false;
+
+                if (has_runtime_trips) {
+                    if (valid_runtime_slot) {
+                        const std::string raw_in =
+                            in_expr_prefix[lp.trip_count_input_slot] + "[" +
+                            std::to_string(lp.trip_count_input_index) + "]";
+                        if (is_simd) {
+                            simd_masked_trips = true;
+                            os << indent << "const auto " << lpre << "raw_trips = " << raw_in << ";\n";
+                            os << indent << "const uint32_t " << lpre << "trips = s_max_trip_count("
+                               << lpre << "raw_trips);\n";
+                            os << indent << "const auto " << lpre << "trip_vec = s_select(\n"
+                               << indent << "    s_and(s_gt(" << lpre << "raw_trips, s_const<V>("
+                               << zero_lit << ")), s_lt(" << lpre << "raw_trips, s_const<V>(" << cap_lit << "))),\n"
+                               << indent << "    s_floor(" << lpre << "raw_trips + s_const<V>(" << half_lit << ")),\n"
+                               << indent << "    s_select(s_and(s_ge(" << lpre << "raw_trips, s_const<V>("
+                               << cap_lit << ")), s_lt(" << lpre << "raw_trips, s_const<V>(" << inf_lit << "))),\n"
+                               << indent << "             s_const<V>(" << cap_lit << "), s_const<V>(" << zero_lit << ")));\n";
+                            if (!lp.body || k_state == 0) {
+                                os << indent << "(void)" << lpre << "trip_vec;\n";
+                            }
+                        } else if (ctx.target == CodegenTarget::MetalSL) {
+                            os << indent << "const float " << lpre << "raw_trips = " << raw_in << ";\n";
+                            os << indent << "const uint " << lpre << "trips = (isfinite(" << lpre
+                               << "raw_trips) && " << lpre << "raw_trips > 0.0f) ? (" << lpre
+                               << "raw_trips < 1048576.0f ? uint(" << lpre
+                               << "raw_trips + 0.5f) : 1048576u) : 0u;\n";
+                        } else {
+                            const std::string fin_fn =
+                                (ctx.target == CodegenTarget::Cuda) ? "steel_isfinite" : "std::isfinite";
+                            os << indent << "const " << scalar_ty << " " << lpre << "raw_trips = " << raw_in << ";\n";
+                            os << indent << "const uint32_t " << lpre << "trips = (" << fin_fn << "(" << lpre
+                               << "raw_trips) && " << lpre << "raw_trips > " << zero_lit << ") ? (" << lpre
+                               << "raw_trips < " << cap_lit << " ? static_cast<uint32_t>(" << lpre
+                               << "raw_trips + " << half_lit << ") : 1048576u) : 0u;\n";
+                        }
+                        os << indent << "for (" << uint_ty << " " << lpre << "it = 0u; "
+                           << lpre << "it < " << lpre << "trips; ++" << lpre << "it) {\n";
+                    } else {
+                        os << indent << "for (" << uint_ty << " " << lpre << "it = 0u; "
+                           << lpre << "it < 0u; ++" << lpre << "it) {\n";
+                    }
+                } else {
+                    os << indent << "for (" << uint_ty << " " << lpre << "it = 0u; "
+                       << lpre << "it < " << lp.iter_count << "u; ++" << lpre << "it) {\n";
+                }
                 if (lp.body) {
                     os << indent << "    " << scalar_ty << " " << lpre << "next["
                        << std::max<size_t>(1u, k_state) << "];\n";
-                    std::vector<std::string> body_in = {lpre + "st", lpre + "inv"};
+                    for (size_t k = 0; k < k_state; ++k) {
+                        os << indent << "    " << lpre << "next[" << k << "] = " << lpre << "st[" << k << "];\n";
+                    }
+                    std::vector<std::string> body_in = {lpre + "st", k_inv > 0 ? (lpre + "inv") : ""};
                     std::vector<std::string> body_out = {lpre + "next"};
                     emit_ssa_body(
                         os, *lp.body, ctx, body_in, body_out,
                         indent + "    ", lpre, true);
-                    for (size_t k = 0; k < k_state; ++k) {
-                        os << indent << "    " << lpre << "st[" << k << "] = " << lpre << "next[" << k << "];\n";
+                    if (simd_masked_trips && k_state > 0) {
+                        os << indent << "    const auto " << lpre << "active = s_lt(s_const<V>(static_cast<"
+                           << scalar_cast << ">(" << lpre << "it)), " << lpre << "trip_vec);\n";
+                        for (size_t k = 0; k < k_state; ++k) {
+                            os << indent << "    " << lpre << "st[" << k << "] = s_select("
+                               << lpre << "active, " << lpre << "next[" << k << "], " << lpre << "st[" << k << "]);\n";
+                        }
+                    } else {
+                        for (size_t k = 0; k < k_state; ++k) {
+                            os << indent << "    " << lpre << "st[" << k << "] = " << lpre << "next[" << k << "];\n";
+                        }
                     }
                 }
                 os << indent << "}\n";
@@ -679,9 +804,8 @@ void emit_ssa_body(
                 os << indent << "const float " << vname(sid) << " = sincos("
                    << ref_scalar(n.a) << ", " << vname(cid) << ");\n";
             } else {
-                const std::string fn = single_prec ? "sincosf" : "sincos";
                 os << indent << scalar_ty << " " << vname(sid) << ", " << vname(cid) << ";\n";
-                os << indent << fn << "(" << ref_scalar(n.a) << ", &" << vname(sid)
+                os << indent << "steel_sincos(" << ref_scalar(n.a) << ", &" << vname(sid)
                    << ", &" << vname(cid) << ");\n";
             }
             emitted_node[sid] = 1;
@@ -700,7 +824,8 @@ void emit_ssa_body(
             os << indent << "const " << decl << " " << vname(sqid) << " = "
                << math_fn_name(TraceOp::Sqrt, ctx.target, single_prec) << "(" << ref_scalar(n.a) << ");\n";
             if (is_simd) {
-                os << indent << "const auto " << vname(rsqid) << " = s_const<V>(1.0f) / " << vname(sqid) << ";\n";
+                os << indent << "const auto " << vname(rsqid) << " = s_const<V>(" << one_lit << ") / "
+                   << vname(sqid) << ";\n";
             } else {
                 os << indent << "const " << scalar_ty << " " << vname(rsqid) << " = "
                    << one_lit << " / " << vname(sqid) << ";\n";
@@ -717,7 +842,11 @@ void emit_ssa_body(
         os << indent << "const " << decl_ty << " " << vname(i) << " = ";
         switch (n.op) {
             case TraceOp::Input:
-                os << in_expr_prefix[n.input_slot] << "[" << n.input_index << "]";
+                if (n.input_slot < in_expr_prefix.size() && !in_expr_prefix[n.input_slot].empty()) {
+                    os << in_expr_prefix[n.input_slot] << "[" << n.input_index << "]";
+                } else {
+                    os << (is_simd ? ("s_const<V>(" + zero_lit + ")") : zero_lit);
+                }
                 break;
             case TraceOp::Add: os << ref_scalar(n.a) << " + " << ref_scalar(n.b); break;
             case TraceOp::Sub: os << ref_scalar(n.a) << " - " << ref_scalar(n.b); break;
@@ -728,7 +857,7 @@ void emit_ssa_body(
                 if (ctx.target == CodegenTarget::MetalSL || ctx.target == CodegenTarget::Cuda) {
                     os << math_fn_name(TraceOp::Rsqrt, ctx.target, single_prec) << "(" << ref_scalar(n.a) << ")";
                 } else if (is_simd) {
-                    os << "s_const<V>(1.0f) / s_sqrt(" << ref_scalar(n.a) << ")";
+                    os << "s_const<V>(" << one_lit << ") / s_sqrt(" << ref_scalar(n.a) << ")";
                 } else {
                     os << one_lit << " / std::sqrt(" << ref_scalar(n.a) << ")";
                 }
@@ -819,8 +948,10 @@ void emit_ssa_body(
     }
 
     if (emit_outputs) {
-        for (const auto& out : outputs) {
-            if (out.slot < out_expr_prefix.size() && !out_expr_prefix[out.slot].empty()) {
+        for (size_t oi : final_outputs) {
+            const auto& out = outputs[oi];
+            if (out.slot < out_expr_prefix.size() && !out_expr_prefix[out.slot].empty() &&
+                out.node_id < nodes.size()) {
                 if (!do_eager_outputs || nodes[out.node_id].op == TraceOp::Const) {
                     os << indent << out_expr_prefix[out.slot] << "[" << out.index << "] = "
                        << ref_scalar(out.node_id) << ";\n";
@@ -830,18 +961,213 @@ void emit_ssa_body(
     }
 }
 
+bool tape_inputs_fit(const TraceTape& tape, size_t expected_slots) noexcept {
+    if (tape.input_slots().size() != expected_slots) return false;
+    for (const auto& n : tape.nodes()) {
+        if (n.op == TraceOp::Input && n.input_slot >= expected_slots) return false;
+    }
+    for (const auto& lp : tape.loops()) {
+        if (lp.trip_count_input_slot != UINT32_MAX && lp.trip_count_input_slot >= expected_slots) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void emit_metal_math_helpers(std::ostringstream& os, bool need_expm1, bool need_log1p) {
     if (need_expm1) {
         os << "static inline float steel_expm1(float x) {\n"
-           << "    return (fabs(x) < 1.0e-5f) ? (x + 0.5f * x * x) : (exp(x) - 1.0f);\n"
+           << "    return fabs(x) < 1.0e-3f ? (x * (1.0f + x * (0.5f + x * (1.0f / 6.0f)))) : (exp(x) - 1.0f);\n"
            << "}\n\n";
     }
     if (need_log1p) {
         os << "static inline float steel_log1p(float x) {\n"
-           << "    const float u = 1.0f + x;\n"
-           << "    return (u == 1.0f) ? x : (log(u) * (x / (u - 1.0f)));\n"
+           << "    if (!isfinite(x)) return x < 0.0f ? NAN : x;\n"
+           << "    return fabs(x) < 1.0e-3f ? (x * (1.0f + x * (-0.5f + x * (1.0f / 3.0f)))) : log(1.0f + x);\n"
            << "}\n\n";
     }
+}
+
+void emit_cuda_math_helpers(std::ostringstream& os) {
+    os << "#ifndef STEEL_REF_CUDA_HELPERS_DEFINED\n"
+       << "#define STEEL_REF_CUDA_HELPERS_DEFINED\n"
+       << "__host__ __device__ inline float steel_rsqrt(float x) {\n"
+       << "#ifdef __CUDA_ARCH__\n"
+       << "    return rsqrtf(x);\n"
+       << "#else\n"
+       << "    return 1.0f / std::sqrt(x);\n"
+       << "#endif\n"
+       << "}\n"
+       << "__host__ __device__ inline double steel_rsqrt(double x) {\n"
+       << "#ifdef __CUDA_ARCH__\n"
+       << "    return rsqrt(x);\n"
+       << "#else\n"
+       << "    return 1.0 / std::sqrt(x);\n"
+       << "#endif\n"
+       << "}\n"
+       << "__host__ __device__ inline void steel_sincos(float x, float* s, float* c) {\n"
+       << "#ifdef __CUDA_ARCH__\n"
+       << "    sincosf(x, s, c);\n"
+       << "#else\n"
+       << "    *s = std::sin(x);\n"
+       << "    *c = std::cos(x);\n"
+       << "#endif\n"
+       << "}\n"
+       << "__host__ __device__ inline void steel_sincos(double x, double* s, double* c) {\n"
+       << "#ifdef __CUDA_ARCH__\n"
+       << "    sincos(x, s, c);\n"
+       << "#else\n"
+       << "    *s = std::sin(x);\n"
+       << "    *c = std::cos(x);\n"
+       << "#endif\n"
+       << "}\n"
+       << "__host__ __device__ inline bool steel_isfinite(float x) {\n"
+       << "#ifdef __CUDA_ARCH__\n"
+       << "    return isfinite(x);\n"
+       << "#else\n"
+       << "    return std::isfinite(x);\n"
+       << "#endif\n"
+       << "}\n"
+       << "__host__ __device__ inline bool steel_isfinite(double x) {\n"
+       << "#ifdef __CUDA_ARCH__\n"
+       << "    return isfinite(x);\n"
+       << "#else\n"
+       << "    return std::isfinite(x);\n"
+       << "#endif\n"
+       << "}\n"
+       << "#endif  // STEEL_REF_CUDA_HELPERS_DEFINED\n\n";
+}
+
+void emit_simd_helpers(std::ostringstream& os) {
+    os << "#ifndef STEEL_REF_SIMD_OPS_DEFINED\n"
+       << "#define STEEL_REF_SIMD_OPS_DEFINED\n"
+       << "template <typename T, std::size_t N>\n"
+       << "struct SteelSimdMask {\n"
+       << "    bool lane[N]{};\n"
+       << "};\n\n"
+       << "template <typename T, std::size_t N>\n"
+       << "struct SteelSimdPack {\n"
+       << "    using value_type = T;\n"
+       << "    static constexpr std::size_t width = N;\n"
+       << "    T lane[N]{};\n"
+       << "    constexpr SteelSimdPack() = default;\n"
+       << "    constexpr explicit SteelSimdPack(T v) noexcept {\n"
+       << "        for (std::size_t i = 0; i < N; ++i) lane[i] = v;\n"
+       << "    }\n"
+       << "    constexpr SteelSimdPack operator-() const noexcept {\n"
+       << "        SteelSimdPack r{};\n"
+       << "        for (std::size_t i = 0; i < N; ++i) r.lane[i] = -lane[i];\n"
+       << "        return r;\n"
+       << "    }\n"
+       << "    friend constexpr SteelSimdPack operator+(const SteelSimdPack& a, const SteelSimdPack& b) noexcept {\n"
+       << "        SteelSimdPack r{};\n"
+       << "        for (std::size_t i = 0; i < N; ++i) r.lane[i] = a.lane[i] + b.lane[i];\n"
+       << "        return r;\n"
+       << "    }\n"
+       << "    friend constexpr SteelSimdPack operator-(const SteelSimdPack& a, const SteelSimdPack& b) noexcept {\n"
+       << "        SteelSimdPack r{};\n"
+       << "        for (std::size_t i = 0; i < N; ++i) r.lane[i] = a.lane[i] - b.lane[i];\n"
+       << "        return r;\n"
+       << "    }\n"
+       << "    friend constexpr SteelSimdPack operator*(const SteelSimdPack& a, const SteelSimdPack& b) noexcept {\n"
+       << "        SteelSimdPack r{};\n"
+       << "        for (std::size_t i = 0; i < N; ++i) r.lane[i] = a.lane[i] * b.lane[i];\n"
+       << "        return r;\n"
+       << "    }\n"
+       << "    friend constexpr SteelSimdPack operator/(const SteelSimdPack& a, const SteelSimdPack& b) noexcept {\n"
+       << "        SteelSimdPack r{};\n"
+       << "        for (std::size_t i = 0; i < N; ++i) r.lane[i] = a.lane[i] / b.lane[i];\n"
+       << "        return r;\n"
+       << "    }\n"
+       << "};\n\n"
+       << "template <typename V>\n"
+       << "struct SteelSimdTraits {\n"
+       << "    using mask_type = bool;\n"
+       << "    static inline V splat(double x) noexcept { return static_cast<V>(x); }\n"
+       << "    static constexpr bool mask_true() noexcept { return true; }\n"
+       << "    static constexpr bool mask_false() noexcept { return false; }\n"
+       << "};\n\n"
+       << "template <typename T, std::size_t N>\n"
+       << "struct SteelSimdTraits<SteelSimdPack<T, N>> {\n"
+       << "    using mask_type = SteelSimdMask<T, N>;\n"
+       << "    static inline SteelSimdPack<T, N> splat(double x) noexcept {\n"
+       << "        return SteelSimdPack<T, N>(static_cast<T>(x));\n"
+       << "    }\n"
+       << "    static constexpr mask_type mask_true() noexcept {\n"
+       << "        mask_type m{};\n"
+       << "        for (std::size_t i = 0; i < N; ++i) m.lane[i] = true;\n"
+       << "        return m;\n"
+       << "    }\n"
+       << "    static constexpr mask_type mask_false() noexcept { return mask_type{}; }\n"
+       << "};\n\n"
+       << "template <typename V, typename S>\n"
+       << "inline V s_const(S v) noexcept { return SteelSimdTraits<V>::splat(static_cast<double>(v)); }\n"
+       << "template <typename V>\n"
+       << "constexpr typename SteelSimdTraits<V>::mask_type s_true() noexcept { return SteelSimdTraits<V>::mask_true(); }\n"
+       << "template <typename V>\n"
+       << "constexpr typename SteelSimdTraits<V>::mask_type s_false() noexcept { return SteelSimdTraits<V>::mask_false(); }\n\n"
+       << "template <typename T> requires std::is_floating_point_v<T> inline T s_sqrt(T x) noexcept { return std::sqrt(x); }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> inline T s_abs(T x) noexcept { return std::fabs(x); }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> inline T s_sin(T x) noexcept { return std::sin(x); }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> inline T s_cos(T x) noexcept { return std::cos(x); }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> inline T s_exp(T x) noexcept { return std::exp(x); }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> inline T s_expm1(T x) noexcept { return std::expm1(x); }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> inline T s_log(T x) noexcept { return std::log(x); }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> inline T s_log1p(T x) noexcept { return std::log1p(x); }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> inline T s_floor(T x) noexcept { return std::floor(x); }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> inline T s_ceil(T x) noexcept { return std::ceil(x); }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> inline T s_atan2(T y, T x) noexcept { return std::atan2(y, x); }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> inline T s_pow(T a, T b) noexcept { return std::pow(a, b); }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> constexpr T s_min(T a, T b) noexcept { return a < b ? a : b; }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> constexpr T s_max(T a, T b) noexcept { return a > b ? a : b; }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> constexpr bool s_lt(T a, T b) noexcept { return a < b; }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> constexpr bool s_le(T a, T b) noexcept { return a <= b; }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> constexpr bool s_gt(T a, T b) noexcept { return a > b; }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> constexpr bool s_ge(T a, T b) noexcept { return a >= b; }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> constexpr bool s_eq(T a, T b) noexcept { return a == b; }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> constexpr bool s_ne(T a, T b) noexcept { return a != b; }\n"
+       << "constexpr bool s_and(bool a, bool b) noexcept { return a && b; }\n"
+       << "constexpr bool s_or(bool a, bool b) noexcept { return a || b; }\n"
+       << "constexpr bool s_not(bool a) noexcept { return !a; }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> constexpr T s_select(bool c, T a, T b) noexcept { return c ? a : b; }\n"
+       << "template <typename T> requires std::is_floating_point_v<T> inline uint32_t s_max_trip_count(T x) noexcept {\n"
+       << "    if (!std::isfinite(x) || x <= T(0)) return 0u;\n"
+       << "    const double d = static_cast<double>(x);\n"
+       << "    return d < 1048576.0 ? static_cast<uint32_t>(d + 0.5) : 1048576u;\n"
+       << "}\n\n"
+       << "template <typename T, std::size_t N> inline SteelSimdPack<T, N> s_sqrt(const SteelSimdPack<T, N>& x) noexcept { SteelSimdPack<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = std::sqrt(x.lane[i]); return r; }\n"
+       << "template <typename T, std::size_t N> inline SteelSimdPack<T, N> s_abs(const SteelSimdPack<T, N>& x) noexcept { SteelSimdPack<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = std::fabs(x.lane[i]); return r; }\n"
+       << "template <typename T, std::size_t N> inline SteelSimdPack<T, N> s_sin(const SteelSimdPack<T, N>& x) noexcept { SteelSimdPack<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = std::sin(x.lane[i]); return r; }\n"
+       << "template <typename T, std::size_t N> inline SteelSimdPack<T, N> s_cos(const SteelSimdPack<T, N>& x) noexcept { SteelSimdPack<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = std::cos(x.lane[i]); return r; }\n"
+       << "template <typename T, std::size_t N> inline SteelSimdPack<T, N> s_exp(const SteelSimdPack<T, N>& x) noexcept { SteelSimdPack<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = std::exp(x.lane[i]); return r; }\n"
+       << "template <typename T, std::size_t N> inline SteelSimdPack<T, N> s_expm1(const SteelSimdPack<T, N>& x) noexcept { SteelSimdPack<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = std::expm1(x.lane[i]); return r; }\n"
+       << "template <typename T, std::size_t N> inline SteelSimdPack<T, N> s_log(const SteelSimdPack<T, N>& x) noexcept { SteelSimdPack<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = std::log(x.lane[i]); return r; }\n"
+       << "template <typename T, std::size_t N> inline SteelSimdPack<T, N> s_log1p(const SteelSimdPack<T, N>& x) noexcept { SteelSimdPack<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = std::log1p(x.lane[i]); return r; }\n"
+       << "template <typename T, std::size_t N> inline SteelSimdPack<T, N> s_floor(const SteelSimdPack<T, N>& x) noexcept { SteelSimdPack<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = std::floor(x.lane[i]); return r; }\n"
+       << "template <typename T, std::size_t N> inline SteelSimdPack<T, N> s_ceil(const SteelSimdPack<T, N>& x) noexcept { SteelSimdPack<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = std::ceil(x.lane[i]); return r; }\n"
+       << "template <typename T, std::size_t N> inline SteelSimdPack<T, N> s_atan2(const SteelSimdPack<T, N>& y, const SteelSimdPack<T, N>& x) noexcept { SteelSimdPack<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = std::atan2(y.lane[i], x.lane[i]); return r; }\n"
+       << "template <typename T, std::size_t N> inline SteelSimdPack<T, N> s_pow(const SteelSimdPack<T, N>& a, const SteelSimdPack<T, N>& b) noexcept { SteelSimdPack<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = std::pow(a.lane[i], b.lane[i]); return r; }\n"
+       << "template <typename T, std::size_t N> constexpr SteelSimdPack<T, N> s_min(const SteelSimdPack<T, N>& a, const SteelSimdPack<T, N>& b) noexcept { SteelSimdPack<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = a.lane[i] < b.lane[i] ? a.lane[i] : b.lane[i]; return r; }\n"
+       << "template <typename T, std::size_t N> constexpr SteelSimdPack<T, N> s_max(const SteelSimdPack<T, N>& a, const SteelSimdPack<T, N>& b) noexcept { SteelSimdPack<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = a.lane[i] > b.lane[i] ? a.lane[i] : b.lane[i]; return r; }\n"
+       << "template <typename T, std::size_t N> constexpr SteelSimdMask<T, N> s_lt(const SteelSimdPack<T, N>& a, const SteelSimdPack<T, N>& b) noexcept { SteelSimdMask<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = a.lane[i] < b.lane[i]; return r; }\n"
+       << "template <typename T, std::size_t N> constexpr SteelSimdMask<T, N> s_le(const SteelSimdPack<T, N>& a, const SteelSimdPack<T, N>& b) noexcept { SteelSimdMask<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = a.lane[i] <= b.lane[i]; return r; }\n"
+       << "template <typename T, std::size_t N> constexpr SteelSimdMask<T, N> s_gt(const SteelSimdPack<T, N>& a, const SteelSimdPack<T, N>& b) noexcept { SteelSimdMask<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = a.lane[i] > b.lane[i]; return r; }\n"
+       << "template <typename T, std::size_t N> constexpr SteelSimdMask<T, N> s_ge(const SteelSimdPack<T, N>& a, const SteelSimdPack<T, N>& b) noexcept { SteelSimdMask<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = a.lane[i] >= b.lane[i]; return r; }\n"
+       << "template <typename T, std::size_t N> constexpr SteelSimdMask<T, N> s_eq(const SteelSimdPack<T, N>& a, const SteelSimdPack<T, N>& b) noexcept { SteelSimdMask<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = a.lane[i] == b.lane[i]; return r; }\n"
+       << "template <typename T, std::size_t N> constexpr SteelSimdMask<T, N> s_ne(const SteelSimdPack<T, N>& a, const SteelSimdPack<T, N>& b) noexcept { SteelSimdMask<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = a.lane[i] != b.lane[i]; return r; }\n"
+       << "template <typename T, std::size_t N> constexpr SteelSimdMask<T, N> s_and(const SteelSimdMask<T, N>& a, const SteelSimdMask<T, N>& b) noexcept { SteelSimdMask<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = a.lane[i] && b.lane[i]; return r; }\n"
+       << "template <typename T, std::size_t N> constexpr SteelSimdMask<T, N> s_or(const SteelSimdMask<T, N>& a, const SteelSimdMask<T, N>& b) noexcept { SteelSimdMask<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = a.lane[i] || b.lane[i]; return r; }\n"
+       << "template <typename T, std::size_t N> constexpr SteelSimdMask<T, N> s_not(const SteelSimdMask<T, N>& a) noexcept { SteelSimdMask<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = !a.lane[i]; return r; }\n"
+       << "template <typename T, std::size_t N> constexpr SteelSimdPack<T, N> s_select(const SteelSimdMask<T, N>& c, const SteelSimdPack<T, N>& a, const SteelSimdPack<T, N>& b) noexcept { SteelSimdPack<T, N> r{}; for (std::size_t i = 0; i < N; ++i) r.lane[i] = c.lane[i] ? a.lane[i] : b.lane[i]; return r; }\n"
+       << "template <typename T, std::size_t N> inline uint32_t s_max_trip_count(const SteelSimdPack<T, N>& x) noexcept {\n"
+       << "    uint32_t m = 0u;\n"
+       << "    for (std::size_t i = 0; i < N; ++i) {\n"
+       << "        const uint32_t t = s_max_trip_count(x.lane[i]);\n"
+       << "        if (t > m) m = t;\n"
+       << "    }\n"
+       << "    return m;\n"
+       << "}\n"
+       << "#endif  // STEEL_REF_SIMD_OPS_DEFINED\n\n";
 }
 
 }  // namespace
@@ -881,6 +1207,92 @@ bool TraceTape::is_trig_square(uint32_t id, TraceOp trig_op, uint32_t& arg_out) 
     if (nodes_[t].op != trig_op) return false;
     arg_out = nodes_[t].a;
     return true;
+}
+
+bool TraceTape::is_provably_positive(uint32_t id, int depth) const noexcept {
+    if (depth >= 6 || id >= nodes_.size()) return false;
+    const TraceNode& n = nodes_[id];
+    switch (n.op) {
+        case TraceOp::Const:
+            return std::isfinite(n.imm) && n.imm > 0.0;
+        case TraceOp::Sqrt:
+        case TraceOp::Rsqrt:
+            return is_provably_positive(n.a, depth + 1);
+        case TraceOp::Add:
+            return (is_provably_positive(n.a, depth + 1) && is_provably_nonneg(n.b, depth + 1)) ||
+                   (is_provably_nonneg(n.a, depth + 1) && is_provably_positive(n.b, depth + 1));
+        case TraceOp::Mul:
+        case TraceOp::Div:
+            return is_provably_positive(n.a, depth + 1) && is_provably_positive(n.b, depth + 1);
+        case TraceOp::Max:
+            return is_provably_positive(n.a, depth + 1) || is_provably_positive(n.b, depth + 1);
+        case TraceOp::Select: {
+            if (is_provably_positive(n.b, depth + 1) && is_provably_positive(n.c, depth + 1)) {
+                return true;
+            }
+            if (n.a < nodes_.size()) {
+                const TraceNode& cond = nodes_[n.a];
+                double eps = 0.0;
+                if (is_provably_positive(n.c, depth + 1)) {
+                    if (cond.op == TraceOp::CmpGt && cond.a == n.b && is_const(cond.b, &eps) && eps >= 0.0) {
+                        return true;
+                    }
+                    if (cond.op == TraceOp::CmpGe && cond.a == n.b && is_const(cond.b, &eps) && eps > 0.0) {
+                        return true;
+                    }
+                    if (cond.op == TraceOp::CmpLt && cond.b == n.b && is_const(cond.a, &eps) && eps >= 0.0) {
+                        return true;
+                    }
+                    if (cond.op == TraceOp::CmpLe && cond.b == n.b && is_const(cond.a, &eps) && eps > 0.0) {
+                        return true;
+                    }
+                }
+                if (is_provably_positive(n.b, depth + 1)) {
+                    if (cond.op == TraceOp::CmpLt && cond.a == n.c && is_const(cond.b, &eps) && eps > 0.0) {
+                        return true;
+                    }
+                    if (cond.op == TraceOp::CmpLe && cond.a == n.c && is_const(cond.b, &eps) && eps >= 0.0) {
+                        return true;
+                    }
+                    if (cond.op == TraceOp::CmpGt && cond.b == n.c && is_const(cond.a, &eps) && eps > 0.0) {
+                        return true;
+                    }
+                    if (cond.op == TraceOp::CmpGe && cond.b == n.c && is_const(cond.a, &eps) && eps >= 0.0) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
+bool TraceTape::is_provably_nonneg(uint32_t id, int depth) const noexcept {
+    if (depth >= 6 || id >= nodes_.size()) return false;
+    if (is_provably_positive(id, depth)) return true;
+    const TraceNode& n = nodes_[id];
+    switch (n.op) {
+        case TraceOp::Const:
+            return !std::isnan(n.imm) && n.imm >= 0.0;
+        case TraceOp::Abs:
+        case TraceOp::Sqrt:
+        case TraceOp::Rsqrt:
+        case TraceOp::Exp:
+            return true;
+        case TraceOp::Mul:
+            return (n.a == n.b) ||
+                   (is_provably_nonneg(n.a, depth + 1) && is_provably_nonneg(n.b, depth + 1));
+        case TraceOp::Add:
+            return is_provably_nonneg(n.a, depth + 1) && is_provably_nonneg(n.b, depth + 1);
+        case TraceOp::Max:
+            return is_provably_nonneg(n.a, depth + 1) || is_provably_nonneg(n.b, depth + 1);
+        case TraceOp::Select:
+            return is_provably_nonneg(n.b, depth + 1) && is_provably_nonneg(n.c, depth + 1);
+        default:
+            return false;
+    }
 }
 
 uint32_t TraceTape::emit_node(const TraceNode& node) {
@@ -944,7 +1356,8 @@ uint32_t TraceTape::make_unary(TraceOp op, uint32_t a) {
     if (op == TraceOp::Neg && nodes_[a].op == TraceOp::Neg) {
         return nodes_[a].a;
     }
-    if (op == TraceOp::Not && nodes_[a].op == TraceOp::Not) {
+    if (op == TraceOp::Not && nodes_[a].op == TraceOp::Not &&
+        op_is_bool(nodes_[nodes_[a].a].op)) {
         return nodes_[a].a;
     }
     if (op == TraceOp::Abs) {
@@ -1009,18 +1422,33 @@ uint32_t TraceTape::make_binary(TraceOp op, uint32_t a, uint32_t b) {
                     if (std::fabs(fa_t - 1.0) <= 5.0e-7 && std::fabs(fb_t - 1.0) <= 5.0e-7) {
                         return one_id_;
                     }
-                    if (std::fabs(fa_t - fb_t) <= 5.0e-7 * std::max(1.0, std::fabs(fa_t))) {
-                        return make_const(0.5 * (fa_t + fb_t));
+                    if ((fa_t > 0.0 && fb_t > 0.0) || (fa_t < 0.0 && fb_t < 0.0)) {
+                        const double scale = std::max(std::fabs(fa_t), std::fabs(fb_t));
+                        if (std::fabs(fa_t - fb_t) <= 5.0e-7 * scale) {
+                            return make_const(0.5 * (fa_t + fb_t));
+                        }
                     }
                 }
             }
-            // Select distribution for identical guards: select(c, a1, b1) + select(c, a2, b2) -> select(c, a1+a2, b1+b2).
+            // Same-term doubling must precede Select distribution so `sel + sel -> 2 * sel`.
+            if (a == b) {
+                return make_binary(TraceOp::Mul, make_const(2.0), a);
+            }
+            // Select distribution for identical guards only when at least one branch simplifies
+            // without increasing arithmetic (both constants or a zero identity).
             if (nodes_[a].op == TraceOp::Select && nodes_[b].op == TraceOp::Select &&
                 nodes_[a].a == nodes_[b].a) {
-                const uint32_t cond = nodes_[a].a;
-                const uint32_t t = make_binary(TraceOp::Add, nodes_[a].b, nodes_[b].b);
-                const uint32_t f = make_binary(TraceOp::Add, nodes_[a].c, nodes_[b].c);
-                return make_select(cond, t, f);
+                const uint32_t ab = nodes_[a].b, ac = nodes_[a].c;
+                const uint32_t bb = nodes_[b].b, bc = nodes_[b].c;
+                const bool branch_simplifies =
+                    (is_const(ab) && is_const(bb)) || (is_const(ac) && is_const(bc)) ||
+                    ab == zero_id_ || bb == zero_id_ || ac == zero_id_ || bc == zero_id_;
+                if (branch_simplifies) {
+                    const uint32_t cond = nodes_[a].a;
+                    const uint32_t t = make_binary(TraceOp::Add, ab, bb);
+                    const uint32_t f = make_binary(TraceOp::Add, ac, bc);
+                    return make_select(cond, t, f);
+                }
             }
             // Factor shared reciprocal divisor out of sum: (u1 * (1/s)) + (u2 * (1/s)) -> (u1 + u2) * (1/s).
             // Exposes idempotent unit-norm checks `norm_sq(normalized(q)) == 1`.
@@ -1038,10 +1466,7 @@ uint32_t TraceTape::make_binary(TraceOp op, uint32_t a, uint32_t b) {
                     return make_binary(TraceOp::Mul, make_binary(TraceOp::Add, ua, ub), ra);
                 }
             }
-            // Same-term and distributive constant combination: c1*x + c2*x -> (c1+c2)*x.
-            if (a == b) {
-                return make_binary(TraceOp::Mul, make_const(2.0), a);
-            }
+            // Distributive constant combination: c1*x + c2*x -> (c1+c2)*x.
             double fa = 1.0, fb = 1.0;
             uint32_t xa = a, xb = b;
             const bool sa = split_const_mul(a, fa, xa);
@@ -1121,32 +1546,41 @@ uint32_t TraceTape::make_binary(TraceOp op, uint32_t a, uint32_t b) {
                 }
             }
             // Factor constant or rsqrt out of squares:
-            //   (c * x)^2 -> (c*c) * (x*x)  (folds unit-axis revolute norms)
-            //   (x * rsqrt(s))^2 -> (x*x) * (1/s)  (folds idempotent quat/vec normalizations)
+            //   (c * x)^2 -> (c*c) * (x*x)  (folds unit-axis revolute norms; guarded against f32 over/underflow)
+            //   (x * rsqrt(s))^2 -> (x*x) * (1/s)  (folds idempotent quat/vec normalizations; requires s > 0)
             if (a == b && nodes_[a].op == TraceOp::Mul) {
                 double c1 = 0.0;
                 uint32_t x = 0;
-                if (split_const_mul(a, c1, x) && !is_const(x)) {
+                if (split_const_mul(a, c1, x) && !is_const(x) &&
+                    std::isfinite(c1) && std::fabs(c1) >= 1.0e-15 && std::fabs(c1) <= 1.0e15) {
                     return make_binary(TraceOp::Mul, make_const(c1 * c1), make_binary(TraceOp::Mul, x, x));
                 }
                 const uint32_t la = nodes_[a].a;
                 const uint32_t lb = nodes_[a].b;
-                if (nodes_[la].op == TraceOp::Rsqrt) {
+                if (nodes_[la].op == TraceOp::Rsqrt && is_provably_positive(nodes_[la].a)) {
                     return make_binary(TraceOp::Mul, make_binary(TraceOp::Mul, lb, lb),
                                        make_binary(TraceOp::Div, one_id_, nodes_[la].a));
                 }
-                if (nodes_[lb].op == TraceOp::Rsqrt) {
+                if (nodes_[lb].op == TraceOp::Rsqrt && is_provably_positive(nodes_[lb].a)) {
                     return make_binary(TraceOp::Mul, make_binary(TraceOp::Mul, la, la),
                                        make_binary(TraceOp::Div, one_id_, nodes_[lb].a));
                 }
             }
-            // Select distribution for identical guards: select(c, a1, b1) * select(c, a2, b2) -> select(c, a1*a2, b1*b2).
+            // Select distribution for identical guards only when at least one branch simplifies
+            // without doubling arithmetic (e.g., constant or zero branch in `Quat::normalized()`).
             if (nodes_[a].op == TraceOp::Select && nodes_[b].op == TraceOp::Select &&
                 nodes_[a].a == nodes_[b].a) {
-                const uint32_t cond = nodes_[a].a;
-                const uint32_t t = make_binary(TraceOp::Mul, nodes_[a].b, nodes_[b].b);
-                const uint32_t f = make_binary(TraceOp::Mul, nodes_[a].c, nodes_[b].c);
-                return make_select(cond, t, f);
+                const uint32_t ab = nodes_[a].b, ac = nodes_[a].c;
+                const uint32_t bb = nodes_[b].b, bc = nodes_[b].c;
+                const bool branch_simplifies =
+                    (is_const(ab) && is_const(bb)) || (is_const(ac) && is_const(bc)) ||
+                    ab == zero_id_ || bb == zero_id_ || ac == zero_id_ || bc == zero_id_;
+                if (branch_simplifies) {
+                    const uint32_t cond = nodes_[a].a;
+                    const uint32_t t = make_binary(TraceOp::Mul, ab, bb);
+                    const uint32_t f = make_binary(TraceOp::Mul, ac, bc);
+                    return make_select(cond, t, f);
+                }
             }
             if (a > b) std::swap(a, b);
             break;
@@ -1160,9 +1594,9 @@ uint32_t TraceTape::make_binary(TraceOp op, uint32_t a, uint32_t b) {
                 const uint32_t rs = make_unary(TraceOp::Rsqrt, nodes_[b].a);
                 return (va == 1.0) ? rs : make_binary(TraceOp::Mul, a, rs);
             }
-            // rsqrt(x) / sqrt(x) -> 1 / x.
+            // rsqrt(x) / sqrt(x) -> 1 / x (only when x > 0 so negative x preserves NaN).
             if (nodes_[a].op == TraceOp::Rsqrt && nodes_[b].op == TraceOp::Sqrt &&
-                nodes_[a].a == nodes_[b].a) {
+                nodes_[a].a == nodes_[b].a && is_provably_positive(nodes_[a].a)) {
                 return make_binary(TraceOp::Div, one_id_, nodes_[a].a);
             }
             // Division by normal nonzero constant -> multiplication by reciprocal.
@@ -1177,7 +1611,6 @@ uint32_t TraceTape::make_binary(TraceOp op, uint32_t a, uint32_t b) {
         case TraceOp::Min:
         case TraceOp::Max:
             if (a == b) return a;
-            if (a > b) std::swap(a, b);
             break;
         case TraceOp::And:
             if ((ca && va == 0.0) || (cb && vb == 0.0)) return zero_id_;
@@ -1194,11 +1627,7 @@ uint32_t TraceTape::make_binary(TraceOp op, uint32_t a, uint32_t b) {
             if (a > b) std::swap(a, b);
             break;
         case TraceOp::CmpEq:
-            if (a == b) return one_id_;
-            if (a > b) std::swap(a, b);
-            break;
         case TraceOp::CmpNe:
-            if (a == b) return zero_id_;
             if (a > b) std::swap(a, b);
             break;
         default:
@@ -1395,6 +1824,8 @@ void TraceTape::compact_dce() {
     loops_.swap(new_loops);
     const_map_.clear();
     cse_map_.clear();
+    bool has_zero = false;
+    bool has_one = false;
     zero_id_ = 0;
     one_id_ = 0;
     for (uint32_t i = 0; i < static_cast<uint32_t>(nodes_.size()); ++i) {
@@ -1404,12 +1835,20 @@ void TraceTape::compact_dce() {
             uint64_t bits = 0;
             std::memcpy(&bits, &v, sizeof(bits));
             const_map_.emplace(bits, i);
-            if (v == 0.0) zero_id_ = i;
-            if (v == 1.0) one_id_ = i;
+            if (v == 0.0) {
+                zero_id_ = i;
+                has_zero = true;
+            }
+            if (v == 1.0) {
+                one_id_ = i;
+                has_one = true;
+            }
         } else if (n.op != TraceOp::CallResult && n.op != TraceOp::LoopResult) {
             cse_map_.emplace(ExprKey{static_cast<uint8_t>(n.op), n.a, n.b, n.c}, i);
         }
     }
+    if (!has_zero) zero_id_ = make_const(0.0);
+    if (!has_one) one_id_ = make_const(1.0);
 }
 
 void TraceTape::evaluate(
@@ -1423,6 +1862,104 @@ void TraceTape::evaluate(
 ) const {
     evaluate_tape_impl<double>(*this, inputs, outputs, call_handler);
 }
+
+namespace {
+
+size_t estimate_peak_live_values_impl(
+    const TraceTape& tape,
+    const std::vector<uint32_t>* order,
+    const std::vector<size_t>* precomputed_loop_extras
+) {
+    const auto& nodes = tape.nodes();
+    const auto& calls = tape.calls();
+    const auto& loops = tape.loops();
+
+    std::vector<uint8_t> live, in_used;
+    bool de = false, dl = false;
+    compute_liveness(tape, live, in_used, de, dl);
+
+    std::vector<uint32_t> default_order;
+    const std::vector<uint32_t>& seq = [&]() -> const std::vector<uint32_t>& {
+        if (order != nullptr) return *order;
+        default_order.reserve(nodes.size());
+        for (uint32_t i = 0; i < static_cast<uint32_t>(nodes.size()); ++i) {
+            if (live[i] && nodes[i].op != TraceOp::Const) default_order.push_back(i);
+        }
+        return default_order;
+    }();
+
+    // Under eager output stores (all batched/staged Metal kernels and disjoint-buffer kernels),
+    // each non-constant SSA value dies immediately after its last SSA consumer (or at definition
+    // if it is stored directly to an output buffer with no further consumers).
+    std::vector<uint32_t> last_use(nodes.size(), 0);
+    std::vector<uint8_t> call_touched(calls.size(), 0);
+    std::vector<uint8_t> loop_touched(loops.size(), 0);
+    std::vector<size_t> loop_exec_extra(seq.size(), 0);
+
+    for (uint32_t p = 0; p < static_cast<uint32_t>(seq.size()); ++p) {
+        const uint32_t i = seq[p];
+        if (i >= nodes.size()) continue;
+        last_use[i] = std::max(last_use[i], p);
+        const TraceNode& n = nodes[i];
+        auto touch = [&](uint32_t dep) {
+            if (dep < nodes.size() && live[dep] && nodes[dep].op != TraceOp::Const) {
+                last_use[dep] = std::max(last_use[dep], p);
+            }
+        };
+        if (n.op == TraceOp::CallResult) {
+            if (n.a < calls.size() && !call_touched[n.a]) {
+                call_touched[n.a] = 1;
+                for (uint32_t arg : calls[n.a].args) touch(arg);
+            }
+        } else if (n.op == TraceOp::LoopResult) {
+            if (n.a < loops.size() && !loop_touched[n.a]) {
+                loop_touched[n.a] = 1;
+                const TraceLoop& lp = loops[n.a];
+                for (uint32_t s : lp.init_state) touch(s);
+                for (uint32_t inv : lp.invariant_inputs) touch(inv);
+                if (precomputed_loop_extras != nullptr && n.a < precomputed_loop_extras->size()) {
+                    loop_exec_extra[p] = (*precomputed_loop_extras)[n.a];
+                } else {
+                    size_t body_peak = 0;
+                    if (lp.body) {
+                        if (order != nullptr) {
+                            const auto body_sched = compute_live_range_schedule(*lp.body);
+                            body_peak = estimate_peak_live_values(*lp.body, &body_sched);
+                        } else {
+                            body_peak = estimate_peak_live_values(*lp.body, nullptr);
+                        }
+                    }
+                    loop_exec_extra[p] = body_peak + 2u * lp.init_state.size() + lp.invariant_inputs.size();
+                }
+            }
+        } else {
+            const int arity = op_arity(n.op);
+            if (arity >= 1) touch(n.a);
+            if (arity >= 2) touch(n.b);
+            if (arity >= 3) touch(n.c);
+        }
+    }
+
+    std::vector<int32_t> delta(seq.size() + 2u, 0);
+    for (uint32_t p = 0; p < static_cast<uint32_t>(seq.size()); ++p) {
+        const uint32_t i = seq[p];
+        if (i >= nodes.size()) continue;
+        ++delta[p];
+        const uint32_t die = std::min(last_use[i] + 1u, static_cast<uint32_t>(seq.size() + 1u));
+        --delta[die];
+    }
+
+    int64_t cur = 0;
+    int64_t peak = 0;
+    for (size_t p = 0; p < seq.size(); ++p) {
+        cur += delta[p];
+        const int64_t at_p = cur + static_cast<int64_t>(loop_exec_extra[p]);
+        if (at_p > peak) peak = at_p;
+    }
+    return static_cast<size_t>(std::max<int64_t>(peak, 0));
+}
+
+}  // namespace
 
 // ════════════════════════════════════════════════════════════════════════════
 // Live-Range-Minimizing DAG Scheduler & Register-Pressure Estimator
@@ -1525,13 +2062,25 @@ std::vector<uint32_t> compute_live_range_schedule(const TraceTape& tape) {
         }
     }
 
+    // Precompute per-loop register pressure once so every schedule candidate evaluates in O(N).
+    std::vector<size_t> loop_extras(loops.size(), 0);
+    for (size_t lid = 0; lid < loops.size(); ++lid) {
+        const TraceLoop& lp = loops[lid];
+        size_t body_peak = 0;
+        if (lp.body) {
+            const auto body_sched = compute_live_range_schedule(*lp.body);
+            body_peak = estimate_peak_live_values(*lp.body, &body_sched);
+        }
+        loop_extras[lid] = body_peak + 2u * lp.init_state.size() + lp.invariant_inputs.size();
+    }
+
     // Candidate 0: natural topological order (guaranteed baseline).
     std::vector<uint32_t> best_schedule;
     best_schedule.reserve(nodes.size());
     for (uint32_t i = 0; i < static_cast<uint32_t>(nodes.size()); ++i) {
         if (live[i] && nodes[i].op != TraceOp::Const) best_schedule.push_back(i);
     }
-    size_t best_peak = estimate_peak_live_values(tape, &best_schedule);
+    size_t best_peak = estimate_peak_live_values_impl(tape, &best_schedule, &loop_extras);
 
     // Candidate 1: Bottom-up Sethi-Ullman / Ershov-number postorder DFS from outputs.
     // Optimal for expression trees and highly effective for tree-structured robotics dynamics DAGs.
@@ -1629,7 +2178,7 @@ std::vector<uint32_t> compute_live_range_schedule(const TraceTape& tape) {
                 }
             }
             if (dfs_sched.size() == best_schedule.size()) {
-                const size_t dfs_peak = estimate_peak_live_values(tape, &dfs_sched);
+                const size_t dfs_peak = estimate_peak_live_values_impl(tape, &dfs_sched, &loop_extras);
                 if (dfs_peak < best_peak) {
                     best_peak = dfs_peak;
                     best_schedule = std::move(dfs_sched);
@@ -1839,7 +2388,7 @@ std::vector<uint32_t> compute_live_range_schedule(const TraceTape& tape) {
             }
         }
         if (list_sched.size() == best_schedule.size()) {
-            const size_t list_peak = estimate_peak_live_values(tape, &list_sched);
+            const size_t list_peak = estimate_peak_live_values_impl(tape, &list_sched, &loop_extras);
             if (list_peak < best_peak) {
                 best_peak = list_peak;
                 best_schedule = std::move(list_sched);
@@ -1854,65 +2403,7 @@ size_t estimate_peak_live_values(
     const TraceTape& tape,
     const std::vector<uint32_t>* order
 ) {
-    const auto& nodes = tape.nodes();
-    const auto& calls = tape.calls();
-    const auto& loops = tape.loops();
-
-    std::vector<uint8_t> live, in_used;
-    bool de = false, dl = false;
-    compute_liveness(tape, live, in_used, de, dl);
-
-    std::vector<uint32_t> default_order;
-    const std::vector<uint32_t>& seq = [&]() -> const std::vector<uint32_t>& {
-        if (order != nullptr) return *order;
-        default_order.reserve(nodes.size());
-        for (uint32_t i = 0; i < static_cast<uint32_t>(nodes.size()); ++i) {
-            if (live[i] && nodes[i].op != TraceOp::Const) default_order.push_back(i);
-        }
-        return default_order;
-    }();
-
-    // Under eager output stores (all batched/staged Metal kernels and disjoint-buffer kernels),
-    // each non-constant SSA value dies immediately after its last SSA consumer (or at definition
-    // if it is stored directly to an output buffer with no further consumers).
-    std::vector<uint32_t> last_use(nodes.size(), 0);
-    for (uint32_t p = 0; p < static_cast<uint32_t>(seq.size()); ++p) {
-        const uint32_t i = seq[p];
-        last_use[i] = std::max(last_use[i], p);
-        const TraceNode& n = nodes[i];
-        auto touch = [&](uint32_t dep) {
-            if (dep < nodes.size() && live[dep] && nodes[dep].op != TraceOp::Const) {
-                last_use[dep] = std::max(last_use[dep], p);
-            }
-        };
-        if (n.op == TraceOp::CallResult) {
-            for (uint32_t arg : calls[n.a].args) touch(arg);
-        } else if (n.op == TraceOp::LoopResult) {
-            for (uint32_t s : loops[n.a].init_state) touch(s);
-            for (uint32_t inv : loops[n.a].invariant_inputs) touch(inv);
-        } else {
-            const int arity = op_arity(n.op);
-            if (arity >= 1) touch(n.a);
-            if (arity >= 2) touch(n.b);
-            if (arity >= 3) touch(n.c);
-        }
-    }
-
-    std::vector<int32_t> delta(seq.size() + 2u, 0);
-    for (uint32_t p = 0; p < static_cast<uint32_t>(seq.size()); ++p) {
-        const uint32_t i = seq[p];
-        ++delta[p];
-        const uint32_t die = std::min(last_use[i] + 1u, static_cast<uint32_t>(seq.size() + 1u));
-        --delta[die];
-    }
-
-    int32_t cur = 0;
-    int32_t peak = 0;
-    for (size_t p = 0; p < seq.size(); ++p) {
-        cur += delta[p];
-        if (cur > peak) peak = cur;
-    }
-    return static_cast<size_t>(std::max(peak, 0));
+    return estimate_peak_live_values_impl(tape, order, nullptr);
 }
 
 TraceTapeStats compute_tape_stats(const TraceTape& tape) {
@@ -1968,7 +2459,7 @@ std::string emit_kernel(const TraceTape& tape, const CodegenOptions& opts) {
 
     const bool is_simd = (opts.target == CodegenTarget::Cpp20Simd);
     const bool single_precision =
-        (opts.target == CodegenTarget::MetalSL || is_simd) ? true : opts.single_precision;
+        (opts.target == CodegenTarget::MetalSL) ? true : opts.single_precision;
     const std::string scalar_type = is_simd ? "V" : (single_precision ? "float" : "double");
 
     std::vector<uint8_t> live, in_used;
@@ -1998,7 +2489,7 @@ std::string emit_kernel(const TraceTape& tape, const CodegenOptions& opts) {
                 os << "#include <cmath>\n#include <cstdint>\n\n";
                 break;
             case CodegenTarget::Cpp20Simd:
-                os << "#include <cstdint>\n\n";
+                os << "#include <cmath>\n#include <cstddef>\n#include <cstdint>\n#include <type_traits>\n\n";
                 break;
             case CodegenTarget::MetalSL:
                 os << "#include <metal_stdlib>\nusing namespace metal;\n\n";
@@ -2007,6 +2498,10 @@ std::string emit_kernel(const TraceTape& tape, const CodegenOptions& opts) {
     }
     if (opts.target == CodegenTarget::MetalSL) {
         emit_metal_math_helpers(os, need_expm1, need_log1p);
+    } else if (opts.target == CodegenTarget::Cuda) {
+        emit_cuda_math_helpers(os);
+    } else if (opts.target == CodegenTarget::Cpp20Simd) {
+        emit_simd_helpers(os);
     }
 
     const std::string fn_name = sanitize_ident(opts.function_name, "baked_kernel");
@@ -2032,7 +2527,7 @@ std::string emit_kernel(const TraceTape& tape, const CodegenOptions& opts) {
     for (size_t i = 0; i < in_slots.size(); ++i, ++p_idx) {
         const char* comma = (p_idx + 1 < total_params) ? "," : "";
         if (opts.target == CodegenTarget::MetalSL) {
-            os << "    const device " << scalar_type << "* " << in_names[i]
+            os << "    const device " << scalar_type << "* __restrict__ " << in_names[i]
                << " [[buffer(" << buf_idx++ << ")]]" << comma << "\n";
         } else {
             os << "    const " << scalar_type << "* __restrict__ " << in_names[i] << comma << "\n";
@@ -2041,7 +2536,7 @@ std::string emit_kernel(const TraceTape& tape, const CodegenOptions& opts) {
     for (size_t i = 0; i < out_slots.size(); ++i, ++p_idx) {
         const char* comma = (p_idx + 1 < total_params) ? "," : "";
         if (opts.target == CodegenTarget::MetalSL) {
-            os << "    device " << scalar_type << "* " << out_names[i]
+            os << "    device " << scalar_type << "* __restrict__ " << out_names[i]
                << " [[buffer(" << buf_idx++ << ")]]" << comma << "\n";
         } else {
             os << "    " << scalar_type << "* __restrict__ " << out_names[i] << comma << "\n";
@@ -2074,6 +2569,9 @@ std::string emit_metal_batched_world_step(
     bool schedule_live_range,
     bool enable_sincos_fusion
 ) {
+    if (!tape_inputs_fit(tape, 7u) || nq < 0 || nd < 0) {
+        return "";
+    }
     const std::string pfx = sanitize_ident(prefix, "baked_world");
     std::vector<uint8_t> live, in_used;
     bool need_expm1 = false, need_log1p = false;
@@ -2096,7 +2594,7 @@ std::string emit_metal_batched_world_step(
        << "};\n\n";
 
     // Register-resident 1-substep inline device function.
-    // Input slots: 0:q, 1:qd, 2:tpos, 3:tvel, 4:atau, 5:grav, 6:dt [, extra optional slots].
+    // Input slots: 0:q, 1:qd, 2:tpos, 3:tvel, 4:atau, 5:grav, 6:dt.
     os << "static inline void " << pfx << "_step_reg(\n"
        << "    thread float* rq,\n"
        << "    thread float* rqd,\n"
@@ -2108,6 +2606,9 @@ std::string emit_metal_batched_world_step(
        << ") {\n"
        << "    float nq_out[" << std::max(1, nq) << "];\n"
        << "    float nqd_out[" << std::max(1, nd) << "];\n";
+    for (int32_t i = 0; i < nq; ++i) os << "    nq_out[" << i << "] = rq[" << i << "];\n";
+    for (int32_t i = 0; i < nd; ++i) os << "    nqd_out[" << i << "] = rqd[" << i << "];\n";
+    os << "    (void)rq; (void)rqd; (void)rtpos; (void)rtvel; (void)ratau; (void)rgrav; (void)rdt;\n";
 
     std::vector<std::string> in_pfx = {"rq", "rqd", "rtpos", "rtvel", "ratau", "rgrav", "rdt"};
     std::vector<std::string> out_pfx = {"nq_out", "nqd_out"};
@@ -2129,8 +2630,9 @@ std::string emit_metal_batched_world_step(
            << "    uint w [[thread_position_in_grid]]\n"
            << ") {\n"
            << "    if (w >= P.worldCount) return;\n"
-           << "    const uint W = P.worldCount;\n"
-           << "    (void)W;\n"
+           << "    const ulong wu = ulong(w);\n"
+           << "    const ulong Wu = ulong(P.worldCount);\n"
+           << "    (void)wu; (void)Wu;\n"
            << "    float rq[" << std::max(1, nq) << "];\n"
            << "    float rqd[" << std::max(1, nd) << "];\n"
            << "    float rtpos[" << std::max(1, nd) << "];\n"
@@ -2139,25 +2641,27 @@ std::string emit_metal_batched_world_step(
            << "    const float rgrav[3] = {P.gx, P.gy, P.gz};\n"
            << "    const float rdt[1] = {P.dt};\n";
         if (!soa) {
-            os << "    const uint qb = w * " << nq << "u;\n"
-               << "    const uint db = w * " << nd << "u;\n"
-               << "    const uint cb = P.ctrlPerWorld != 0u ? db : 0u;\n";
-            for (int32_t i = 0; i < nq; ++i) os << "    rq[" << i << "] = qBuf[qb + " << i << "u];\n";
-            for (int32_t i = 0; i < nd; ++i) os << "    rqd[" << i << "] = qdBuf[db + " << i << "u];\n";
+            os << "    const ulong qb = wu * " << static_cast<uint64_t>(nq) << "ul;\n"
+               << "    const ulong db = wu * " << static_cast<uint64_t>(nd) << "ul;\n"
+               << "    const ulong cb = P.ctrlPerWorld != 0u ? db : 0ul;\n"
+               << "    (void)qb; (void)db; (void)cb;\n";
+            for (int32_t i = 0; i < nq; ++i) os << "    rq[" << i << "] = qBuf[qb + " << i << "ul];\n";
+            for (int32_t i = 0; i < nd; ++i) os << "    rqd[" << i << "] = qdBuf[db + " << i << "ul];\n";
             for (int32_t i = 0; i < nd; ++i) {
-                os << "    rtpos[" << i << "] = tposBuf[cb + " << i << "u];\n";
-                os << "    rtvel[" << i << "] = tvelBuf[cb + " << i << "u];\n";
-                os << "    ratau[" << i << "] = atauBuf[cb + " << i << "u];\n";
+                os << "    rtpos[" << i << "] = tposBuf[cb + " << i << "ul];\n";
+                os << "    rtvel[" << i << "] = tvelBuf[cb + " << i << "ul];\n";
+                os << "    ratau[" << i << "] = atauBuf[cb + " << i << "ul];\n";
             }
         } else {
-            os << "    const uint cw = P.ctrlPerWorld != 0u ? w : 0u;\n"
-               << "    const uint cW = P.ctrlPerWorld != 0u ? W : 1u;\n";
-            for (int32_t i = 0; i < nq; ++i) os << "    rq[" << i << "] = qBuf[" << i << "u * W + w];\n";
-            for (int32_t i = 0; i < nd; ++i) os << "    rqd[" << i << "] = qdBuf[" << i << "u * W + w];\n";
+            os << "    const ulong cw = P.ctrlPerWorld != 0u ? wu : 0ul;\n"
+               << "    const ulong cW = P.ctrlPerWorld != 0u ? Wu : 1ul;\n"
+               << "    (void)cw; (void)cW;\n";
+            for (int32_t i = 0; i < nq; ++i) os << "    rq[" << i << "] = qBuf[" << i << "ul * Wu + wu];\n";
+            for (int32_t i = 0; i < nd; ++i) os << "    rqd[" << i << "] = qdBuf[" << i << "ul * Wu + wu];\n";
             for (int32_t i = 0; i < nd; ++i) {
-                os << "    rtpos[" << i << "] = tposBuf[" << i << "u * cW + cw];\n";
-                os << "    rtvel[" << i << "] = tvelBuf[" << i << "u * cW + cw];\n";
-                os << "    ratau[" << i << "] = atauBuf[" << i << "u * cW + cw];\n";
+                os << "    rtpos[" << i << "] = tposBuf[" << i << "ul * cW + cw];\n";
+                os << "    rtvel[" << i << "] = tvelBuf[" << i << "ul * cW + cw];\n";
+                os << "    ratau[" << i << "] = atauBuf[" << i << "ul * cW + cw];\n";
             }
         }
         if (fused_frame) {
@@ -2168,11 +2672,11 @@ std::string emit_metal_batched_world_step(
             os << "    " << pfx << "_step_reg(rq, rqd, rtpos, rtvel, ratau, rgrav, rdt);\n";
         }
         if (!soa) {
-            for (int32_t i = 0; i < nq; ++i) os << "    qBuf[qb + " << i << "u] = rq[" << i << "];\n";
-            for (int32_t i = 0; i < nd; ++i) os << "    qdBuf[db + " << i << "u] = rqd[" << i << "];\n";
+            for (int32_t i = 0; i < nq; ++i) os << "    qBuf[qb + " << i << "ul] = rq[" << i << "];\n";
+            for (int32_t i = 0; i < nd; ++i) os << "    qdBuf[db + " << i << "ul] = rqd[" << i << "];\n";
         } else {
-            for (int32_t i = 0; i < nq; ++i) os << "    qBuf[" << i << "u * W + w] = rq[" << i << "];\n";
-            for (int32_t i = 0; i < nd; ++i) os << "    qdBuf[" << i << "u * W + w] = rqd[" << i << "];\n";
+            for (int32_t i = 0; i < nq; ++i) os << "    qBuf[" << i << "ul * Wu + wu] = rq[" << i << "];\n";
+            for (int32_t i = 0; i < nd; ++i) os << "    qdBuf[" << i << "ul * Wu + wu] = rqd[" << i << "];\n";
         }
         os << "}\n\n";
     };
@@ -2191,9 +2695,11 @@ std::string emit_metal_batched_world_step(
        << "    uint w [[thread_position_in_grid]]\n"
        << ") {\n"
        << "    if (w >= P.worldCount) return;\n"
-       << "    const uint totalDofs = P.worldCount * " << nd << "u;\n"
-       << "    const uint qb = w * " << nq << "u;\n"
-       << "    const uint db = w * " << nd << "u;\n"
+       << "    const ulong wu = ulong(w);\n"
+       << "    const ulong totalDofs = ulong(P.worldCount) * " << static_cast<uint64_t>(nd) << "ul;\n"
+       << "    const ulong qb = wu * " << static_cast<uint64_t>(nq) << "ul;\n"
+       << "    const ulong db = wu * " << static_cast<uint64_t>(nd) << "ul;\n"
+       << "    (void)totalDofs; (void)qb; (void)db;\n"
        << "    float rq[" << std::max(1, nq) << "];\n"
        << "    float rqd[" << std::max(1, nd) << "];\n"
        << "    float rtpos[" << std::max(1, nd) << "];\n"
@@ -2201,18 +2707,18 @@ std::string emit_metal_batched_world_step(
        << "    float ratau[" << std::max(1, nd) << "];\n"
        << "    const float rgrav[3] = {P.gx, P.gy, P.gz};\n"
        << "    const float rdt[1] = {P.dt};\n";
-    for (int32_t i = 0; i < nq; ++i) os << "    rq[" << i << "] = qBuf[qb + " << i << "u];\n";
+    for (int32_t i = 0; i < nq; ++i) os << "    rq[" << i << "] = qBuf[qb + " << i << "ul];\n";
     for (int32_t i = 0; i < nd; ++i) {
-        os << "    rqd[" << i << "] = qdBuf[db + " << i << "u];\n";
-        os << "    rtpos[" << i << "] = ctrlBuf[db + " << i << "u];\n";
-        os << "    rtvel[" << i << "] = ctrlBuf[totalDofs + db + " << i << "u];\n";
-        os << "    ratau[" << i << "] = ctrlBuf[2u * totalDofs + db + " << i << "u];\n";
+        os << "    rqd[" << i << "] = qdBuf[db + " << i << "ul];\n";
+        os << "    rtpos[" << i << "] = ctrlBuf[db + " << i << "ul];\n";
+        os << "    rtvel[" << i << "] = ctrlBuf[totalDofs + db + " << i << "ul];\n";
+        os << "    ratau[" << i << "] = ctrlBuf[2ul * totalDofs + db + " << i << "ul];\n";
     }
     os << "    for (uint s = 0u; s < P.substeps; ++s) {\n"
        << "        " << pfx << "_step_reg(rq, rqd, rtpos, rtvel, ratau, rgrav, rdt);\n"
        << "    }\n";
-    for (int32_t i = 0; i < nq; ++i) os << "    qBuf[qb + " << i << "u] = rq[" << i << "];\n";
-    for (int32_t i = 0; i < nd; ++i) os << "    qdBuf[db + " << i << "u] = rqd[" << i << "];\n";
+    for (int32_t i = 0; i < nq; ++i) os << "    qBuf[qb + " << i << "ul] = rq[" << i << "];\n";
+    for (int32_t i = 0; i < nd; ++i) os << "    qdBuf[db + " << i << "ul] = rqd[" << i << "];\n";
     os << "}\n";
 
     return os.str();
@@ -2228,6 +2734,9 @@ std::string emit_metal_batched_world_dynamics(
     bool schedule_live_range,
     bool enable_sincos_fusion
 ) {
+    if (!tape_inputs_fit(tape, 7u) || nq < 0 || nd < 0 || nb < 0 || lnz_count < 0) {
+        return "";
+    }
     const std::string pfx = sanitize_ident(prefix, "baked_dyn");
     std::vector<uint8_t> live, in_used;
     bool need_expm1 = false, need_log1p = false;
@@ -2248,37 +2757,40 @@ std::string emit_metal_batched_world_dynamics(
        << "};\n\n";
 
     auto emit_entry = [&](const std::string& suffix, bool soa) {
+        const char* restrict_kw = soa ? "" : " __restrict__";
         os << "kernel void " << pfx << "_" << suffix << "(\n"
            << "    constant BakedDynParams& P [[buffer(0)]],\n"
-           << "    const device float* qBuf [[buffer(1)]],\n"
-           << "    const device float* qdBuf [[buffer(2)]],\n"
-           << "    const device float* tposBuf [[buffer(3)]],\n"
-           << "    const device float* tvelBuf [[buffer(4)]],\n"
-           << "    const device float* atauBuf [[buffer(5)]],\n"
-           << "    device float* posOut [[buffer(6)]],\n"
-           << "    device float* rotOut [[buffer(7)]],\n"
-           << "    device float* lnzOut [[buffer(8)]],\n"
-           << "    device float* vhatOut [[buffer(9)]],\n"
+           << "    const device float*" << restrict_kw << " qBuf [[buffer(1)]],\n"
+           << "    const device float*" << restrict_kw << " qdBuf [[buffer(2)]],\n"
+           << "    const device float*" << restrict_kw << " tposBuf [[buffer(3)]],\n"
+           << "    const device float*" << restrict_kw << " tvelBuf [[buffer(4)]],\n"
+           << "    const device float*" << restrict_kw << " atauBuf [[buffer(5)]],\n"
+           << "    device float*" << restrict_kw << " posOut [[buffer(6)]],\n"
+           << "    device float*" << restrict_kw << " rotOut [[buffer(7)]],\n"
+           << "    device float*" << restrict_kw << " lnzOut [[buffer(8)]],\n"
+           << "    device float*" << restrict_kw << " vhatOut [[buffer(9)]],\n"
            << "    uint w [[thread_position_in_grid]]\n"
            << ") {\n"
            << "    if (w >= P.worldCount) return;\n"
-           << "    const uint W = P.worldCount;\n"
-           << "    (void)W; (void)tposBuf; (void)tvelBuf; (void)atauBuf;\n"
+           << "    const ulong wu = ulong(w);\n"
+           << "    const ulong Wu = ulong(P.worldCount);\n"
+           << "    (void)wu; (void)Wu; (void)tposBuf; (void)tvelBuf; (void)atauBuf;\n"
            << "    const float rgrav[3] = {P.gx, P.gy, P.gz};\n"
            << "    const float rdt[1] = {P.dt};\n";
 
         if (!soa) {
-            os << "    const device float* rq = qBuf + w * " << nq << "u;\n"
-               << "    const device float* rqd = qdBuf + w * " << nd << "u;\n"
-               << "    const uint cb = P.ctrlPerWorld != 0u ? (w * " << nd << "u) : 0u;\n"
+            os << "    const device float* rq = qBuf + wu * " << static_cast<uint64_t>(nq) << "ul;\n"
+               << "    const device float* rqd = qdBuf + wu * " << static_cast<uint64_t>(nd) << "ul;\n"
+               << "    const ulong cb = P.ctrlPerWorld != 0u ? (wu * " << static_cast<uint64_t>(nd) << "ul) : 0ul;\n"
                << "    const device float* rtpos = tposBuf + cb;\n"
                << "    const device float* rtvel = tvelBuf + cb;\n"
                << "    const device float* ratau = atauBuf + cb;\n"
-               << "    device float* opos = posOut + w * " << (3 * nb) << "u;\n"
-               << "    device float* orot = rotOut + w * " << (4 * nb) << "u;\n"
-               << "    device float* olnz = lnzOut + w * " << std::max(1, lnz_count) << "u;\n"
-               << "    device float* ovhat = vhatOut + w * " << nd << "u;\n"
-               << "    (void)cb; (void)rtpos; (void)rtvel; (void)ratau;\n";
+               << "    device float* opos = posOut + wu * " << (3ull * static_cast<uint64_t>(nb)) << "ul;\n"
+               << "    device float* orot = rotOut + wu * " << (4ull * static_cast<uint64_t>(nb)) << "ul;\n"
+               << "    device float* olnz = lnzOut + wu * " << static_cast<uint64_t>(std::max(1, lnz_count)) << "ul;\n"
+               << "    device float* ovhat = vhatOut + wu * " << static_cast<uint64_t>(nd) << "ul;\n"
+               << "    (void)cb; (void)rq; (void)rqd; (void)rtpos; (void)rtvel; (void)ratau;\n"
+               << "    (void)opos; (void)orot; (void)olnz; (void)ovhat;\n";
             std::vector<std::string> in_pfx = {"rq", "rqd", "rtpos", "rtvel", "ratau", "rgrav", "rdt"};
             std::vector<std::string> out_pfx = {"opos", "orot", "olnz", "ovhat"};
             EmitContext ctx{CodegenTarget::MetalSL, true, schedule_live_range, enable_sincos_fusion};
@@ -2289,18 +2801,19 @@ std::string emit_metal_batched_world_dynamics(
                << "    float rtpos[" << std::max(1, nd) << "];\n"
                << "    float rtvel[" << std::max(1, nd) << "];\n"
                << "    float ratau[" << std::max(1, nd) << "];\n"
-               << "    const uint cw = P.ctrlPerWorld != 0u ? w : 0u;\n"
-               << "    const uint cW = P.ctrlPerWorld != 0u ? W : 1u;\n";
-            for (int32_t i = 0; i < nq; ++i) os << "    rq[" << i << "] = qBuf[" << i << "u * W + w];\n";
-            for (int32_t i = 0; i < nd; ++i) os << "    rqd[" << i << "] = qdBuf[" << i << "u * W + w];\n";
+               << "    const ulong cw = P.ctrlPerWorld != 0u ? wu : 0ul;\n"
+               << "    const ulong cW = P.ctrlPerWorld != 0u ? Wu : 1ul;\n"
+               << "    (void)cw; (void)cW; (void)rtpos; (void)rtvel; (void)ratau;\n";
+            for (int32_t i = 0; i < nq; ++i) os << "    rq[" << i << "] = qBuf[" << i << "ul * Wu + wu];\n";
+            for (int32_t i = 0; i < nd; ++i) os << "    rqd[" << i << "] = qdBuf[" << i << "ul * Wu + wu];\n";
             if (in_used.size() > 2 && in_used[2]) {
-                for (int32_t i = 0; i < nd; ++i) os << "    rtpos[" << i << "] = tposBuf[" << i << "u * cW + cw];\n";
+                for (int32_t i = 0; i < nd; ++i) os << "    rtpos[" << i << "] = tposBuf[" << i << "ul * cW + cw];\n";
             }
             if (in_used.size() > 3 && in_used[3]) {
-                for (int32_t i = 0; i < nd; ++i) os << "    rtvel[" << i << "] = tvelBuf[" << i << "u * cW + cw];\n";
+                for (int32_t i = 0; i < nd; ++i) os << "    rtvel[" << i << "] = tvelBuf[" << i << "ul * cW + cw];\n";
             }
             if (in_used.size() > 4 && in_used[4]) {
-                for (int32_t i = 0; i < nd; ++i) os << "    ratau[" << i << "] = atauBuf[" << i << "u * cW + cw];\n";
+                for (int32_t i = 0; i < nd; ++i) os << "    ratau[" << i << "] = atauBuf[" << i << "ul * cW + cw];\n";
             }
             os << "    float opos[" << std::max(1, 3 * nb) << "];\n"
                << "    float orot[" << std::max(1, 4 * nb) << "];\n"
@@ -2310,10 +2823,10 @@ std::string emit_metal_batched_world_dynamics(
             std::vector<std::string> out_pfx = {"opos", "orot", "olnz", "ovhat"};
             EmitContext ctx{CodegenTarget::MetalSL, true, schedule_live_range, enable_sincos_fusion};
             emit_ssa_body(os, tape, ctx, in_pfx, out_pfx, "    ", "", true);
-            for (int32_t i = 0; i < 3 * nb; ++i) os << "    posOut[" << i << "u * W + w] = opos[" << i << "];\n";
-            for (int32_t i = 0; i < 4 * nb; ++i) os << "    rotOut[" << i << "u * W + w] = orot[" << i << "];\n";
-            for (int32_t i = 0; i < lnz_count; ++i) os << "    lnzOut[" << i << "u * W + w] = olnz[" << i << "];\n";
-            for (int32_t i = 0; i < nd; ++i) os << "    vhatOut[" << i << "u * W + w] = ovhat[" << i << "];\n";
+            for (int32_t i = 0; i < 3 * nb; ++i) os << "    posOut[" << i << "ul * Wu + wu] = opos[" << i << "];\n";
+            for (int32_t i = 0; i < 4 * nb; ++i) os << "    rotOut[" << i << "ul * Wu + wu] = orot[" << i << "];\n";
+            for (int32_t i = 0; i < lnz_count; ++i) os << "    lnzOut[" << i << "ul * Wu + wu] = olnz[" << i << "];\n";
+            for (int32_t i = 0; i < nd; ++i) os << "    vhatOut[" << i << "ul * Wu + wu] = ovhat[" << i << "];\n";
         }
         os << "}\n\n";
     };
@@ -2328,17 +2841,43 @@ std::string emit_metal_solver_dynamics_hook(
     const std::string& prefix,
     const SolverDynamicsMetalLayout& layout
 ) {
-    const std::string pfx = sanitize_ident(prefix, "compiled_solver");
-    std::vector<uint8_t> live, in_used;
-    bool need_expm1 = false, need_log1p = false;
-    compute_liveness(tape, live, in_used, need_expm1, need_log1p);
-
+    if (!tape_inputs_fit(tape, 7u)) {
+        return "";
+    }
     const int32_t nq = layout.coords_per_world;
     const int32_t nd = layout.dofs_per_world;
     const int32_t nb = layout.bodies_per_world;
     const int32_t na = layout.arts_per_world;
     const int32_t lpw = layout.l_floats_per_world;
     const size_t lnz_count = layout.lnz_world_offsets.size();
+    if (nq < 0 || nd < 0 || nb < 0 || na < 0 || lpw < 0) {
+        return "";
+    }
+    const auto& out_slots = tape.output_slots();
+    if (out_slots.size() < 9u) {
+        return "";
+    }
+    if (static_cast<uint64_t>(out_slots[0].size) < static_cast<uint64_t>(nb) * 3u ||
+        static_cast<uint64_t>(out_slots[1].size) < static_cast<uint64_t>(nb) * 4u ||
+        static_cast<uint64_t>(out_slots[2].size) < static_cast<uint64_t>(nb) * 3u ||
+        static_cast<uint64_t>(out_slots[3].size) < static_cast<uint64_t>(na) * 3u ||
+        static_cast<uint64_t>(out_slots[4].size) < static_cast<uint64_t>(nd) * 6u ||
+        static_cast<uint64_t>(out_slots[5].size) < static_cast<uint64_t>(nd) ||
+        static_cast<uint64_t>(out_slots[6].size) < static_cast<uint64_t>(lnz_count) ||
+        static_cast<uint64_t>(out_slots[7].size) < static_cast<uint64_t>(nd) ||
+        static_cast<uint64_t>(out_slots[8].size) < static_cast<uint64_t>(nb)) {
+        return "";
+    }
+    for (int32_t off : layout.lnz_world_offsets) {
+        if (off < 0 || off >= lpw) {
+            return "";
+        }
+    }
+
+    const std::string pfx = sanitize_ident(prefix, "compiled_solver");
+    std::vector<uint8_t> live, in_used;
+    bool need_expm1 = false, need_log1p = false;
+    compute_liveness(tape, live, in_used, need_expm1, need_log1p);
 
     std::ostringstream os;
     os << "// Auto-generated by SteelRef TraceTape drop-in SteelMetalSolver dynamics kernel\n"
@@ -2373,13 +2912,14 @@ std::string emit_metal_solver_dynamics_hook(
        << "    uint w [[thread_position_in_grid]]\n"
        << ") {\n"
        << "    if (w >= P.worldCount) return;\n"
-       << "    const uint totalDofs = P.worldCount * " << nd << "u;\n"
-       << "    const device float* rq = qBuf + w * " << nq << "u;\n"
-       << "    const device float* rqd = qdBuf + w * " << nd << "u;\n"
-       << "    const device float* rtpos = ctrlBuf + w * " << nd << "u;\n"
-       << "    const device float* rtvel = ctrlBuf + totalDofs + w * " << nd << "u;\n"
-       << "    const device float* ratau = ctrlBuf + 2u * totalDofs + w * " << nd << "u;\n"
-       << "    const float3 gvec = P.hasWorldGravity != 0u ? worldGravity[w * " << na << "u].xyz : float3(P.gx, P.gy, P.gz);\n"
+       << "    const ulong wu = ulong(w);\n"
+       << "    const ulong totalDofs = ulong(P.worldCount) * " << static_cast<uint64_t>(nd) << "ul;\n"
+       << "    const device float* rq = qBuf + wu * " << static_cast<uint64_t>(nq) << "ul;\n"
+       << "    const device float* rqd = qdBuf + wu * " << static_cast<uint64_t>(nd) << "ul;\n"
+       << "    const device float* rtpos = ctrlBuf + wu * " << static_cast<uint64_t>(nd) << "ul;\n"
+       << "    const device float* rtvel = ctrlBuf + totalDofs + wu * " << static_cast<uint64_t>(nd) << "ul;\n"
+       << "    const device float* ratau = ctrlBuf + 2ul * totalDofs + wu * " << static_cast<uint64_t>(nd) << "ul;\n"
+       << "    const float3 gvec = P.hasWorldGravity != 0u ? worldGravity[wu * " << static_cast<uint64_t>(std::max(na, 1)) << "ul].xyz : float3(P.gx, P.gy, P.gz);\n"
        << "    const float rgrav[3] = {gvec.x, gvec.y, gvec.z};\n"
        << "    const float rdt[1] = {P.dt};\n"
        << "    (void)rq; (void)rqd; (void)rtpos; (void)rtvel; (void)ratau;\n";
@@ -2397,30 +2937,32 @@ std::string emit_metal_solver_dynamics_hook(
     // Emit SSA body directly into compact local outputs, then scatter directly into SteelMetalSolver buffers.
     const auto& nodes = tape.nodes();
     std::vector<std::string> in_pfx = {"rq", "rqd", "rtpos", "rtvel", "ratau", "rgrav", "rdt"};
-    std::vector<std::string> no_out(tape.output_slots().size());
+    std::vector<std::string> no_out(out_slots.size());
     EmitContext ctx{CodegenTarget::MetalSL, true, layout.schedule_live_range, layout.enable_sincos_fusion};
     emit_ssa_body(os, tape, ctx, in_pfx, no_out, "    ", "", false);
 
-    // Build lookup for output node IDs by (slot, index)
-    std::vector<std::vector<uint32_t>> out_map(tape.output_slots().size());
-    for (size_t s = 0; s < tape.output_slots().size(); ++s) {
-        out_map[s].assign(tape.output_slots()[s].size, 0u);
+    // Build lookup for output node IDs by (slot, index), initialized to UINT32_MAX sentinel.
+    std::vector<std::vector<uint32_t>> out_map(out_slots.size());
+    for (size_t s = 0; s < out_slots.size(); ++s) {
+        out_map[s].assign(out_slots[s].size, UINT32_MAX);
     }
     for (const auto& o : tape.outputs()) {
-        if (o.slot < out_map.size() && o.index < out_map[o.slot].size()) {
+        if (o.slot < out_map.size() && o.index < out_map[o.slot].size() && o.node_id < nodes.size()) {
             out_map[o.slot][o.index] = o.node_id;
         }
     }
     auto ref = [&](uint32_t id) -> std::string {
+        if (id == UINT32_MAX || id >= nodes.size()) return "0.0f";
         if (nodes[id].op == TraceOp::Const) return format_literal(nodes[id].imm, true);
         if (op_is_bool(nodes[id].op)) return "(v" + std::to_string(id) + " ? 1.0f : 0.0f)";
         return "v" + std::to_string(id);
     };
 
     // Scatter poses, COMs, and speeds
-    os << "    const uint bBase = w * " << nb << "u;\n";
+    os << "    const ulong bBase = wu * " << static_cast<uint64_t>(nb) << "ul;\n"
+       << "    (void)bBase;\n";
     for (int32_t b = 0; b < nb; ++b) {
-        os << "    bodyQ[bBase + " << b << "u] = XFormGPU{float4("
+        os << "    bodyQ[bBase + " << b << "ul] = XFormGPU{float4("
            << ref(out_map[0][static_cast<size_t>(3 * b + 0)]) << ", "
            << ref(out_map[0][static_cast<size_t>(3 * b + 1)]) << ", "
            << ref(out_map[0][static_cast<size_t>(3 * b + 2)]) << ", 0.0f), float4("
@@ -2428,33 +2970,35 @@ std::string emit_metal_solver_dynamics_hook(
            << ref(out_map[1][static_cast<size_t>(4 * b + 1)]) << ", "
            << ref(out_map[1][static_cast<size_t>(4 * b + 2)]) << ", "
            << ref(out_map[1][static_cast<size_t>(4 * b + 3)]) << ")};\n";
-        os << "    bodyComWorld[bBase + " << b << "u] = float4("
+        os << "    bodyComWorld[bBase + " << b << "ul] = float4("
            << ref(out_map[2][static_cast<size_t>(3 * b + 0)]) << ", "
            << ref(out_map[2][static_cast<size_t>(3 * b + 1)]) << ", "
            << ref(out_map[2][static_cast<size_t>(3 * b + 2)]) << ", 0.0f);\n";
-        os << "    bodySpeed[bBase + " << b << "u] = " << ref(out_map[8][static_cast<size_t>(b)]) << ";\n";
+        os << "    bodySpeed[bBase + " << b << "ul] = " << ref(out_map[8][static_cast<size_t>(b)]) << ";\n";
     }
-    os << "    const uint aBase = w * " << na << "u;\n";
+    os << "    const ulong aBase = wu * " << static_cast<uint64_t>(na) << "ul;\n"
+       << "    (void)aBase;\n";
     for (int32_t a = 0; a < na; ++a) {
-        os << "    artOrigin[aBase + " << a << "u] = float4("
+        os << "    artOrigin[aBase + " << a << "ul] = float4("
            << ref(out_map[3][static_cast<size_t>(3 * a + 0)]) << ", "
            << ref(out_map[3][static_cast<size_t>(3 * a + 1)]) << ", "
            << ref(out_map[3][static_cast<size_t>(3 * a + 2)]) << ", 0.0f);\n";
     }
-    os << "    const uint dBase = w * " << nd << "u;\n";
+    os << "    const ulong dBase = wu * " << static_cast<uint64_t>(nd) << "ul;\n"
+       << "    (void)dBase;\n";
     for (int32_t d = 0; d < nd; ++d) {
-        os << "    qdWork[dBase + " << d << "u] = " << ref(out_map[5][static_cast<size_t>(d)]) << ";\n";
-        os << "    vHat[dBase + " << d << "u] = " << ref(out_map[7][static_cast<size_t>(d)]) << ";\n";
+        os << "    qdWork[dBase + " << d << "ul] = " << ref(out_map[5][static_cast<size_t>(d)]) << ";\n";
+        os << "    vHat[dBase + " << d << "ul] = " << ref(out_map[7][static_cast<size_t>(d)]) << ";\n";
         for (int k = 0; k < 6; ++k) {
-            os << "    jointS[(dBase + " << d << "u) * 6u + " << k << "u] = "
+            os << "    jointS[(dBase + " << d << "ul) * 6ul + " << k << "ul] = "
                << ref(out_map[4][static_cast<size_t>(6 * d + k)]) << ";\n";
         }
     }
     if (lpw > 0 && lnz_count > 0) {
         os << "    if (P.refreshMass != 0u) {\n"
-           << "        device float* Ldst = Lbuf + w * " << lpw << "u;\n";
+           << "        device float* Ldst = Lbuf + wu * " << static_cast<uint64_t>(lpw) << "ul;\n";
         for (size_t k = 0; k < lnz_count; ++k) {
-            os << "        Ldst[" << layout.lnz_world_offsets[k] << "u] = "
+            os << "        Ldst[" << static_cast<uint64_t>(layout.lnz_world_offsets[k]) << "ul] = "
                << ref(out_map[6][k]) << ";\n";
         }
         os << "    }\n";
@@ -2469,6 +3013,12 @@ std::string emit_metal_staged_dynamics(
     bool schedule_live_range,
     bool enable_sincos_fusion
 ) {
+    if (!tape_inputs_fit(plan.stage0_fk_rnea_crba, 7u) ||
+        !tape_inputs_fit(plan.stage1_factor_predict, 4u) ||
+        plan.coords_per_world < 0 || plan.dofs_per_world < 0 ||
+        plan.bodies_per_world < 0 || plan.hnz_count < 0 || plan.lnz_count < 0) {
+        return "";
+    }
     const std::string pfx = sanitize_ident(prefix, "staged_dyn");
     std::vector<uint8_t> l0, i0, l1, i1;
     bool e0 = false, lg0 = false, e1 = false, lg1 = false;
@@ -2492,42 +3042,45 @@ std::string emit_metal_staged_dynamics(
     // Stage 0: FK + RNEA + CRBA -> (body_pos, body_rot, H_nz, tau, qd_work)
     os << "kernel void " << pfx << "_stage0(\n"
        << "    constant StagedDynParams& P [[buffer(0)]],\n"
-       << "    const device float* qBuf [[buffer(1)]],\n"
-       << "    const device float* qdBuf [[buffer(2)]],\n"
-       << "    const device float* tposBuf [[buffer(3)]],\n"
-       << "    const device float* tvelBuf [[buffer(4)]],\n"
-       << "    const device float* atauBuf [[buffer(5)]],\n"
-       << "    device float* posOut [[buffer(6)]],\n"
-       << "    device float* rotOut [[buffer(7)]],\n"
-       << "    device float* hnzOut [[buffer(8)]],\n"
-       << "    device float* tauOut [[buffer(9)]],\n"
-       << "    device float* qdWorkOut [[buffer(10)]],\n"
+       << "    const device float* __restrict__ qBuf [[buffer(1)]],\n"
+       << "    const device float* __restrict__ qdBuf [[buffer(2)]],\n"
+       << "    const device float* __restrict__ tposBuf [[buffer(3)]],\n"
+       << "    const device float* __restrict__ tvelBuf [[buffer(4)]],\n"
+       << "    const device float* __restrict__ atauBuf [[buffer(5)]],\n"
+       << "    device float* __restrict__ posOut [[buffer(6)]],\n"
+       << "    device float* __restrict__ rotOut [[buffer(7)]],\n"
+       << "    device float* __restrict__ hnzOut [[buffer(8)]],\n"
+       << "    device float* __restrict__ tauOut [[buffer(9)]],\n"
+       << "    device float* __restrict__ qdWorkOut [[buffer(10)]],\n"
        << "    uint w [[thread_position_in_grid]]\n"
        << ") {\n"
        << "    if (w >= P.worldCount) return;\n"
+       << "    const ulong wu = ulong(w);\n"
        << "    const float rgrav[3] = {P.gx, P.gy, P.gz};\n"
        << "    const float rdt[1] = {P.dt};\n"
-       << "    const device float* rq = qBuf + w * " << plan.coords_per_world << "u;\n"
-       << "    const device float* rqd = qdBuf + w * " << plan.dofs_per_world << "u;\n"
-       << "    const uint cb = P.ctrlPerWorld != 0u ? (w * " << plan.dofs_per_world << "u) : 0u;\n"
+       << "    const device float* rq = qBuf + wu * " << static_cast<uint64_t>(plan.coords_per_world) << "ul;\n"
+       << "    const device float* rqd = qdBuf + wu * " << static_cast<uint64_t>(plan.dofs_per_world) << "ul;\n"
+       << "    const ulong cb = P.ctrlPerWorld != 0u ? (wu * " << static_cast<uint64_t>(plan.dofs_per_world) << "ul) : 0ul;\n"
        << "    const device float* rtpos = tposBuf + cb;\n"
        << "    const device float* rtvel = tvelBuf + cb;\n"
        << "    const device float* ratau = atauBuf + cb;\n"
-       << "    device float* opos = posOut + w * " << (3 * plan.bodies_per_world) << "u;\n"
-       << "    device float* orot = rotOut + w * " << (4 * plan.bodies_per_world) << "u;\n"
-       << "    device float* ohnz = hnzOut + w * " << std::max(1, plan.hnz_count) << "u;\n"
-       << "    device float* otau = tauOut + w * " << std::max(1, plan.dofs_per_world) << "u;\n"
-       << "    device float* oqdw = qdWorkOut + w * " << std::max(1, plan.dofs_per_world) << "u;\n"
-       << "    (void)cb; (void)rtpos; (void)rtvel; (void)ratau;\n";
-    EmitContext ctx{CodegenTarget::MetalSL, true, schedule_live_range, enable_sincos_fusion};
+       << "    device float* opos = posOut + wu * " << (3ull * static_cast<uint64_t>(plan.bodies_per_world)) << "ul;\n"
+       << "    device float* orot = rotOut + wu * " << (4ull * static_cast<uint64_t>(plan.bodies_per_world)) << "ul;\n"
+       << "    device float* ohnz = hnzOut + wu * " << static_cast<uint64_t>(std::max(1, plan.hnz_count)) << "ul;\n"
+       << "    device float* otau = tauOut + wu * " << static_cast<uint64_t>(std::max(1, plan.dofs_per_world)) << "ul;\n"
+       << "    device float* oqdw = qdWorkOut + wu * " << static_cast<uint64_t>(std::max(1, plan.dofs_per_world)) << "ul;\n"
+       << "    (void)cb; (void)rq; (void)rqd; (void)rtpos; (void)rtvel; (void)ratau;\n"
+       << "    (void)opos; (void)orot; (void)ohnz; (void)otau; (void)oqdw;\n";
+    EmitContext ctx_s0{CodegenTarget::MetalSL, true, schedule_live_range, enable_sincos_fusion, true};
     emit_ssa_body(
-        os, plan.stage0_fk_rnea_crba, ctx,
+        os, plan.stage0_fk_rnea_crba, ctx_s0,
         {"rq", "rqd", "rtpos", "rtvel", "ratau", "rgrav", "rdt"},
         {"opos", "orot", "ohnz", "otau", "oqdw"},
         "    ", "s0_", true);
     os << "}\n\n";
 
     // Stage 1: ReverseTreeCholesky + Predictor -> (L_nz, v_hat)
+    // Eager output stores are disabled so callers may safely alias `hnzIn` and `lnzOut` in place.
     os << "kernel void " << pfx << "_stage1(\n"
        << "    constant StagedDynParams& P [[buffer(0)]],\n"
        << "    const device float* hnzIn [[buffer(1)]],\n"
@@ -2538,14 +3091,17 @@ std::string emit_metal_staged_dynamics(
        << "    uint w [[thread_position_in_grid]]\n"
        << ") {\n"
        << "    if (w >= P.worldCount) return;\n"
+       << "    const ulong wu = ulong(w);\n"
        << "    const float rdt[1] = {P.dt};\n"
-       << "    const device float* rhnz = hnzIn + w * " << std::max(1, plan.hnz_count) << "u;\n"
-       << "    const device float* rtau = tauIn + w * " << std::max(1, plan.dofs_per_world) << "u;\n"
-       << "    const device float* rqdw = qdWorkIn + w * " << std::max(1, plan.dofs_per_world) << "u;\n"
-       << "    device float* olnz = lnzOut + w * " << std::max(1, plan.lnz_count) << "u;\n"
-       << "    device float* ovhat = vhatOut + w * " << std::max(1, plan.dofs_per_world) << "u;\n";
+       << "    const device float* rhnz = hnzIn + wu * " << static_cast<uint64_t>(std::max(1, plan.hnz_count)) << "ul;\n"
+       << "    const device float* rtau = tauIn + wu * " << static_cast<uint64_t>(std::max(1, plan.dofs_per_world)) << "ul;\n"
+       << "    const device float* rqdw = qdWorkIn + wu * " << static_cast<uint64_t>(std::max(1, plan.dofs_per_world)) << "ul;\n"
+       << "    device float* olnz = lnzOut + wu * " << static_cast<uint64_t>(std::max(1, plan.lnz_count)) << "ul;\n"
+       << "    device float* ovhat = vhatOut + wu * " << static_cast<uint64_t>(std::max(1, plan.dofs_per_world)) << "ul;\n"
+       << "    (void)rhnz; (void)rtau; (void)rqdw; (void)olnz; (void)ovhat;\n";
+    EmitContext ctx_s1{CodegenTarget::MetalSL, true, schedule_live_range, enable_sincos_fusion, false};
     emit_ssa_body(
-        os, plan.stage1_factor_predict, ctx,
+        os, plan.stage1_factor_predict, ctx_s1,
         {"rhnz", "rtau", "rqdw", "rdt"},
         {"olnz", "ovhat"},
         "    ", "s1_", true);
