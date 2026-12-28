@@ -86,11 +86,12 @@ struct ColoredPackedScene {
     device const uint2* query_ranges() const { return reinterpret_cast<device const uint2*>(scene_u + SU_HULL); }
     device const float4* query_vertices() const { return scene_f + SF_VERTS; }
 #if HAS_CURVED
-    // A pair without a certified witness fails the step (ColoredSolver.checkCapacity).
-    bool query_failed(thread const NPCShape&, thread const NPCShape&, device const uint2*, device const float4*,
-                      thread NPCResult&) {
-        store(&counters[CURVED_QUERY_STATUS], 1u);
-        return false;
+    // No certified witness: match PairNarrowPhase and MeshContacts by taking portal refinement's
+    // answer when valid, rather than aborting the step.
+    bool query_failed(thread const NPCShape& a, thread const NPCShape& b, device const uint2* ranges,
+                      device const float4* points, thread NPCResult& w) {
+        w = npcMPR(a, b, ranges, points);
+        return w.valid;
     }
 #endif
 
