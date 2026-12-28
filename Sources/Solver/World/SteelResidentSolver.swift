@@ -97,6 +97,10 @@ public final class SteelResidentSolver {
     public private(set) var lastRunUsedSpecializedFullStep = false
     /// True when the most recent substep executed an injected `SteelMetalDynamicsEncoder`.
     public var lastStepUsedSpecializedDynamics: Bool { solver.lastStepUsedSpecializedDynamics }
+    /// True when an external GPU contact producer is attached.
+    public var hasExternalContactProducer: Bool { producer != nil }
+    /// Observables enabled on the underlying solver.
+    public var observables: SteelObservables { solver.observables }
 
     /// Install or clear Metal pipeline specialization hooks between completed runs.
     public func setSpecializationHooks(_ hooks: SteelMetalSpecializationHooks?) throws {
@@ -1386,13 +1390,16 @@ public final class SteelResidentSolver {
             producer?.setRigidContactTimeStep(dt * Float(interval))
             var published = false
             var producerEncoded = false
+            var usedFullStepInRun = false
             lastRunUsedSpecializedFullStep = false
-            let activeFullStep =
-                (solver.recordingTape == nil && solver.articulationActive.allSatisfy({ $0 }))
+            solver.lastStepUsedSpecializedDynamics = false
+            let activeFullStep = solver.canUseSpecializedFullStep
                 ? specializationHooks?.activeFullStepEncoder(
                     modelRevision: solver.modelRevision, options: solver.options)
                 : nil
             var fusedFullStepHandled = false
+            var resetEncodedForStartStep = false
+            var skipPerStepFullStep = false
             if let activeFullStep,
                beforeStep == nil && afterStep == nil && afterReset == nil
             {
@@ -1400,6 +1407,7 @@ public final class SteelResidentSolver {
                     let resets = try computeEncoder(command)
                     encodeMaskReset(resetMask, into: resets)
                     resets.endEncoding()
+                    resetEncodedForStartStep = true
                 }
                 let remaining = steps - startStep
                 let ctx = SteelMetalFullStepContext(
@@ -1419,23 +1427,27 @@ public final class SteelResidentSolver {
                     hasCallbacks: false)
                 if try activeFullStep.encodeFullStep(into: command, context: ctx) {
                     fusedFullStepHandled = true
+                    usedFullStepInRun = true
                     lastRunUsedSpecializedFullStep = true
                     solver.stepCounter += remaining
                     solver.simulationTime += Double(remaining) * Double(dt)
                     // Full-step encoders do not populate `bL`; force mass refresh if a later run falls back.
                     solver.massFactorTimeStep = nil
+                } else if remaining == 1 {
+                    // Avoid invoking the same 1-step full-step hook a second time immediately below.
+                    skipPerStepFullStep = true
                 }
             }
             if !fusedFullStepHandled {
             for step in startStep..<steps {
-                if let resetMask {
+                if let resetMask, !(step == startStep && resetEncodedForStartStep) {
                     let resets = try computeEncoder(command)
                     encodeMaskReset(resetMask, into: resets)
                     resets.endEncoding()
                 }
                 try beforeStep?(command, state, step)
                 var stepHandledByFullStep = false
-                if let activeFullStep {
+                if let activeFullStep, !skipPerStepFullStep {
                     let ctx = SteelMetalFullStepContext(
                         device: device,
                         state: state,
@@ -1453,8 +1465,11 @@ public final class SteelResidentSolver {
                         hasCallbacks: beforeStep != nil || afterStep != nil || afterReset != nil)
                     if try activeFullStep.encodeFullStep(into: command, context: ctx) {
                         stepHandledByFullStep = true
+                        usedFullStepInRun = true
                         lastRunUsedSpecializedFullStep = true
                         solver.massFactorTimeStep = nil
+                        stepContacts = .primitives
+                        recordedInterval?.index = 0
                     }
                 }
                 if !stepHandledByFullStep {
@@ -1519,8 +1534,15 @@ public final class SteelResidentSolver {
                 }
             }
             } // end if !fusedFullStepHandled
-            recordedInterval?.contacts = stepContacts
-            recordedInterval?.index += steps
+            if usedFullStepInRun {
+                // Full-step encoders do not populate cached external contacts; force a fresh
+                // collision pass if a subsequent run falls back inside a recorded interval.
+                recordedInterval?.contacts = .primitives
+                recordedInterval?.index = 0
+            } else {
+                recordedInterval?.contacts = stepContacts
+                recordedInterval?.index += steps
+            }
             if !published {
                 let poses = try computeEncoder(command)
                 encodePoses(into: poses)

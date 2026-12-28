@@ -120,9 +120,12 @@ final class CollisionShaderLibrary {
                         throw RigidContactGPUProducer.ProducerError.shaderCompile(
                             "PairNarrowPhase.metal is missing custom narrow-phase injection marker")
                     }
+                    let safeID = custom.id
+                        .replacingOccurrences(of: "\r", with: " ")
+                        .replacingOccurrences(of: "\n", with: " ")
                     body = body.replacingOccurrences(
                         of: marker,
-                        with: "\n// Custom narrow-phase specialization: \(custom.id)\n\(custom.metalSource)\n")
+                        with: "\n// Custom narrow-phase specialization: \(safeID)\n\(custom.metalSource)\n")
                 }
                 return body
             }.joined()

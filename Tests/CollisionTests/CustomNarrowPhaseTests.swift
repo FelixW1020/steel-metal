@@ -193,4 +193,26 @@ final class CustomNarrowPhaseTests: XCTestCase {
             XCTAssertEqual(UInt32(bitPattern: stream.records[i].feature), Self.sphereCustomFeatureKey)
         }
     }
+
+    func testCustomNarrowPhaseSanitizesMultilineIDAndClearsStationaryCacheOnSwap() throws {
+        try CollisionTestSupport.requireMetal()
+        var scene = PhysicsScene(name: "custom-stationary-swap")
+        _ = scene.addSphere(diameter: 0.4, density: 100, friction: 0.5, position: F3(0, 0, 0.20))
+        _ = scene.addSphere(diameter: 0.4, density: 100, friction: 0.5, position: F3(0.05, 0, 0.57))
+
+        // Stationary reuse enabled: hot-swapping custom narrow phase must clear cached manifolds.
+        let producer = try RigidContactGPUProducer(scene: scene, reuseStationaryContacts: true)
+        _ = try producer.detectRigidContacts(capacity: 64)
+        let cachedGeneric = CollisionTestSupport.world(try producer.detectRigidContacts(capacity: 64), scene: scene)
+        XCTAssertEqual(cachedGeneric.count, 1)
+        XCTAssertNotEqual(UInt32(bitPattern: cachedGeneric[0].feature), Self.sphereCustomFeatureKey)
+
+        let multiline = RigidContactCustomNarrowPhase(
+            id: "line1\n#error should_be_sanitized\r\nline3",
+            metalSource: Self.analyticSpherePair.metalSource)
+        try producer.setCustomNarrowPhase(multiline)
+        let afterSwap = CollisionTestSupport.world(try producer.detectRigidContacts(capacity: 64), scene: scene)
+        XCTAssertEqual(afterSwap.count, 1)
+        XCTAssertEqual(UInt32(bitPattern: afterSwap[0].feature), Self.sphereCustomFeatureKey)
+    }
 }

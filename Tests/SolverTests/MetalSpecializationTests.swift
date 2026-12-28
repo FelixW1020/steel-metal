@@ -448,4 +448,129 @@ final class MetalSpecializationTests: XCTestCase {
         XCTAssertLessThan(Self.maxAbsDiff(refState.q, specState.q), 1e-4)
         XCTAssertLessThan(Self.maxAbsDiff(refState.qd, specState.qd), 2e-4)
     }
+
+    // MARK: - 7. Review regression tests: resetMask fallback, body wrenches, observables, & multi-world validation
+
+    func testFullStepFallbackPreservesResetMaskWithoutDoubleReset() throws {
+        let device = try Self.requireDevice()
+        let worlds = 4
+        let model = Self.unconstrainedModel(worlds: worlds)
+        let initState = Self.diverseInitialState(model)
+
+        let ref = try SteelResidentSolver(model: model, initialState: initState)
+        let spec = try SteelResidentSolver(model: model, initialState: initState)
+
+        // Advance both solvers away from initial state first.
+        try ref.run(steps: 10, dt: Self.dt)
+        try spec.run(steps: 10, dt: Self.dt)
+
+        let fullHook = FallbackFullStepEncoder()
+        try spec.setSpecializationHooks(SteelMetalSpecializationHooks(
+            fullStepEncoder: fullHook,
+            expectedModelRevision: spec.modelRevision,
+            expectedDynamicsOptions: SteelMetalDynamicsOptionsStamp(options: spec.options)))
+
+        // Reset world 1 via resetMask while full-step hook declines (returns false).
+        var maskWords: [UInt32] = [0, 1, 0, 0]
+        let maskRef = device.makeBuffer(bytes: &maskWords, length: worlds * 4, options: .storageModeShared)!
+        let maskSpec = device.makeBuffer(bytes: &maskWords, length: worlds * 4, options: .storageModeShared)!
+
+        try ref.run(steps: 1, dt: Self.dt, resetMask: maskRef)
+        try spec.run(steps: 1, dt: Self.dt, resetMask: maskSpec)
+
+        // 1-step fallback must not invoke the same full-step hook twice.
+        XCTAssertEqual(fullHook.callCount, 1)
+        XCTAssertFalse(spec.lastRunUsedSpecializedFullStep)
+
+        var refState = SteelState(model: model)
+        var specState = SteelState(model: model)
+        try ref.download(into: &refState)
+        try spec.download(into: &specState)
+        XCTAssertEqual(refState.q, specState.q)
+        XCTAssertEqual(refState.qd, specState.qd)
+    }
+
+    func testFullStepFallsBackWhenBodyWrenchesActive() throws {
+        _ = try Self.requireDevice()
+        let model = Self.unconstrainedModel(worlds: 2)
+        let initState = Self.diverseInitialState(model)
+
+        let ref = try SteelResidentSolver(model: model, initialState: initState)
+        let spec = try SteelResidentSolver(model: model, initialState: initState)
+        _ = try spec.injectCompiledFullStep()
+
+        // Sanity: without wrenches, compiled full step runs.
+        try ref.run(steps: 2, dt: Self.dt)
+        try spec.run(steps: 2, dt: Self.dt)
+        XCTAssertTrue(spec.lastRunUsedSpecializedFullStep)
+
+        // Apply external body force via bodyWrenchControl -> full-step must fall back cleanly.
+        let (refBuf, refOff) = ref.bodyWrenchControl()
+        let (specBuf, specOff) = spec.bodyWrenchControl()
+        let refPtr = refBuf.contents().advanced(by: refOff).assumingMemoryBound(to: Float.self)
+        let specPtr = specBuf.contents().advanced(by: specOff).assumingMemoryBound(to: Float.self)
+        // Free body is body 2 (world 0) and body 5 (world 1).
+        for b in [2, 5] {
+            refPtr[b * 6 + 0] = 25.0
+            refPtr[b * 6 + 4] = 3.0
+            specPtr[b * 6 + 0] = 25.0
+            specPtr[b * 6 + 4] = 3.0
+        }
+
+        try ref.run(steps: 10, dt: Self.dt)
+        try spec.run(steps: 10, dt: Self.dt)
+        XCTAssertFalse(spec.lastRunUsedSpecializedFullStep,
+                       "compiled full-step must fall back when external body wrenches are active")
+
+        var refState = SteelState(model: model)
+        var specState = SteelState(model: model)
+        try ref.download(into: &refState)
+        try spec.download(into: &specState)
+        XCTAssertLessThan(Self.maxAbsDiff(refState.q, specState.q), 1e-4)
+        XCTAssertLessThan(Self.maxAbsDiff(refState.qd, specState.qd), 2e-4)
+    }
+
+    func testCodegenValidationCoversAllWorldsAndPerArticulationGravity() throws {
+        let device = try Self.requireDevice()
+
+        // 1. Single-world scene with distinct per-articulation gravities must be rejected.
+        var mixedArtGrav = Self.unconstrainedModel(worlds: 1)
+        mixedArtGrav.articulationGravities = [F3(0, 0, -9.81), F3(0, 0, -1.62)]
+        XCTAssertThrowsError(try SteelMetalCodegen.compileDynamicsEncoder(for: mixedArtGrav, device: device))
+
+        // 2. When tracing world 1, differences in world 0 must still be caught.
+        var diffWorld0 = Self.unconstrainedModel(worlds: 2)
+        diffWorld0.bodyMass[0] *= 2.0
+        XCTAssertThrowsError(
+            try SteelMetalCodegen.compileDynamicsEncoder(for: diffWorld0, device: device, world: 1))
+
+        // 3. Full-step validation must reject a joint limit that exists only in world 1.
+        var limitWorld1 = Self.unconstrainedModel(worlds: 2)
+        let nd = limitWorld1.dofCount / 2
+        limitWorld1.limitLower[nd] = -0.5
+        limitWorld1.limitUpper[nd] = 0.5
+        XCTAssertThrowsError(
+            try SteelMetalCodegen.compileFullStepEncoder(for: limitWorld1, device: device, world: 0))
+
+        // 4. Compiled dynamics with contact-force observables matches generic Metal.
+        let contactModel = Self.contactArmAndBoxModel(worlds: 2)
+        let contactInit = Self.diverseInitialState(contactModel)
+        var obsOptions = SteelOptions()
+        obsOptions.observables = [.contactForce]
+        let refObs = try SteelResidentSolver(
+            model: contactModel, initialState: contactInit, options: obsOptions)
+        let specObs = try SteelResidentSolver(
+            model: contactModel, initialState: contactInit, options: obsOptions)
+        _ = try specObs.injectCompiledDynamics()
+        try refObs.run(steps: 10, dt: Self.dt)
+        try specObs.run(steps: 10, dt: Self.dt)
+        XCTAssertTrue(specObs.lastStepUsedSpecializedDynamics)
+        let refContacts = try refObs.contactForces()
+        let specContacts = try specObs.contactForces()
+        XCTAssertEqual(refContacts.count, specContacts.count)
+        XCTAssertGreaterThan(refContacts.count, 0)
+        for (a, b) in zip(refContacts, specContacts) {
+            XCTAssertLessThan(simd_length(a.wrench.force - b.wrench.force), 5e-2)
+        }
+    }
 }

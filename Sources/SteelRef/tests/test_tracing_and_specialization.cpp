@@ -1563,6 +1563,14 @@ void test_metal_world_codegen_and_c_abi() {
         CHECK(buf.find("kernel void c_full_kernel") != std::string::npos);
         steel_ref_tape_destroy(c_full);
     }
+
+    // 4. Ineligible models (e.g. kinematic bodies or sleep enabled) return empty tapes cleanly.
+    Options sleep_opt = opt;
+    sleep_opt.sleep_enabled = true;
+    CHECK(trace_world_metal_dynamics(solver.model(), sleep_opt, 0).outputs().empty());
+    ModelData kin_m = m;
+    kin_m.body_kinematic[2] = 1;
+    CHECK(trace_world_metal_full_step(kin_m, opt, 0).outputs().empty());
 }
 
 }  // namespace

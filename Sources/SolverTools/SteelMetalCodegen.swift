@@ -319,6 +319,11 @@ public enum SteelMetalCodegen {
         kernelName: String
     ) throws -> MTLComputePipelineState {
         let compileOptions = MTLCompileOptions()
+        if #available(macOS 15.0, iOS 18.0, *) {
+            compileOptions.mathMode = .fast
+        } else {
+            compileOptions.fastMathEnabled = true
+        }
         let library = try device.makeLibrary(source: source, options: compileOptions)
         guard let function = library.makeFunction(name: kernelName) else {
             throw SteelConfigurationError.unsupported("compiled Metal library missing function '\(kernelName)'")
@@ -337,8 +342,14 @@ public enum SteelMetalCodegen {
         guard model.isUniformWorldLayout else {
             throw SteelConfigurationError.unsupported("Metal world codegen requires a uniform world layout")
         }
+        guard model.articulationCount > 0, model.bodyCount > 0, model.dofCount > 0 else {
+            throw SteelConfigurationError.unsupported("Metal world codegen requires at least one articulation, body, and DOF")
+        }
         guard !model.hasCableJoints else {
             throw SteelConfigurationError.unsupported("Metal world codegen does not support cable joints")
+        }
+        guard !model.jointDahlTau.contains(where: { $0 > 0 }) && !model.jointDahlEpsMax.contains(where: { $0 > 0 }) else {
+            throw SteelConfigurationError.unsupported("Metal world codegen does not support Dahl joint hysteresis")
         }
         guard model.closureBodyA.isEmpty else {
             throw SteelConfigurationError.unsupported("Metal world codegen does not support loop closures")
@@ -355,16 +366,55 @@ public enum SteelMetalCodegen {
         guard options.speculativeContactGapMax == nil else {
             throw SteelConfigurationError.unsupported("Metal world codegen does not support predictive speculative contact caps")
         }
-        // Verify all worlds share identical dynamics parameters before reusing one traced kernel across worlds.
+
+        let nb = model.bodyCount / model.worldCount
+        let nd = model.dofCount / model.worldCount
+        let nj = model.jointCount / model.worldCount
+        let na = model.articulationCount / model.worldCount
+        let nq = model.coordCount / model.worldCount
+
+        // Generated kernels read one gravity vector per world (`worldGravity[w * na]`), so all
+        // articulations within each world (including world 0 / single-world scenes) must agree.
+        let initArtGrav = model.initialArticulationGravities
+        if !initArtGrav.isEmpty && na > 1 {
+            for w in 0..<model.worldCount {
+                let g0 = initArtGrav[w * na]
+                for la in 1..<na where initArtGrav[w * na + la] != g0 {
+                    throw SteelConfigurationError.unsupported(
+                        "Metal world codegen requires uniform gravity within each world (world \(w) differs)")
+                }
+            }
+        }
+
+        // Verify every world shares identical topology, kinematics, and dynamics parameters
+        // with the traced reference `world`.
         if model.worldCount > 1 {
-            let nb = model.bodyCount / model.worldCount
-            let nd = model.dofCount / model.worldCount
-            let nj = model.jointCount / model.worldCount
-            let na = model.articulationCount / model.worldCount
-            for w in 1..<model.worldCount {
+            let aRef = world * na
+            let bRef = world * nb
+            let jRef = world * nj
+            let qRef = world * nq
+            let dRef = world * nd
+            for w in 0..<model.worldCount where w != world {
+                let aOff = w * na
+                let bOff = w * nb
+                let jOff = w * nj
+                let qOff = w * nq
+                let dOff = w * nd
+                for la in 0..<na {
+                    let a0 = aRef + la
+                    let aw = aOff + la
+                    guard model.articulationDofCount[a0] == model.articulationDofCount[aw],
+                          model.articulationRootIsFree[a0] == model.articulationRootIsFree[aw],
+                          Int(model.articulationJointStart[a0]) - jRef == Int(model.articulationJointStart[aw]) - jOff,
+                          Int(model.articulationDofStart[a0]) - dRef == Int(model.articulationDofStart[aw]) - dOff
+                    else {
+                        throw SteelConfigurationError.unsupported(
+                            "Metal world codegen requires uniform articulation topology across worlds (world \(w) differs)")
+                    }
+                }
                 for b in 0..<nb {
-                    let b0 = world * nb + b
-                    let bw = w * nb + b
+                    let b0 = bRef + b
+                    let bw = bOff + b
                     guard model.bodyMass[b0] == model.bodyMass[bw],
                           model.bodyInertia[b0] == model.bodyInertia[bw],
                           model.bodyCom[b0] == model.bodyCom[bw],
@@ -376,9 +426,21 @@ public enum SteelMetalCodegen {
                     }
                 }
                 for j in 0..<nj {
-                    let j0 = world * nj + j
-                    let jw = w * nj + j
+                    let j0 = jRef + j
+                    let jw = jOff + j
+                    let p0 = Int(model.jointParent[j0])
+                    let pw = Int(model.jointParent[jw])
+                    let anc0 = Int(model.jointAncestor[j0])
+                    let ancw = Int(model.jointAncestor[jw])
+                    let parentsMatch = (p0 < 0 && pw < 0) || (p0 >= 0 && pw >= 0 && (p0 - bRef) == (pw - bOff))
+                    let ancestorsMatch = (anc0 < 0 && ancw < 0) || (anc0 >= 0 && ancw >= 0 && (anc0 - jRef) == (ancw - jOff))
                     guard model.jointType[j0] == model.jointType[jw],
+                          parentsMatch,
+                          Int(model.jointChild[j0]) - bRef == Int(model.jointChild[jw]) - bOff,
+                          ancestorsMatch,
+                          Int(model.jointQStart[j0]) - qRef == Int(model.jointQStart[jw]) - qOff,
+                          Int(model.jointQdStart[j0]) - dRef == Int(model.jointQdStart[jw]) - dOff,
+                          model.jointD6LinearDofCount[j0] == model.jointD6LinearDofCount[jw],
                           model.jointXp[j0] == model.jointXp[jw],
                           model.jointXc[j0] == model.jointXc[jw],
                           model.jointAxis[j0] == model.jointAxis[jw]
@@ -388,9 +450,10 @@ public enum SteelMetalCodegen {
                     }
                 }
                 for d in 0..<nd {
-                    let d0 = world * nd + d
-                    let dw = w * nd + d
-                    guard model.armature[d0] == model.armature[dw],
+                    let d0 = dRef + d
+                    let dw = dOff + d
+                    guard model.jointDofAxis[d0] == model.jointDofAxis[dw],
+                          model.armature[d0] == model.armature[dw],
                           model.targetKe[d0] == model.targetKe[dw],
                           model.targetKd[d0] == model.targetKd[dw],
                           model.passiveStiffness[d0] == model.passiveStiffness[dw],
@@ -404,13 +467,6 @@ public enum SteelMetalCodegen {
                             "Metal world codegen requires uniform DOF parameters across worlds (world \(w) differs)")
                     }
                 }
-                if !model.articulationGravities.isEmpty && na > 1 {
-                    let g0 = model.articulationGravities[w * na]
-                    for la in 1..<na where model.articulationGravities[w * na + la] != g0 {
-                        throw SteelConfigurationError.unsupported(
-                            "Metal world codegen requires uniform gravity within each world")
-                    }
-                }
             }
         }
     }
@@ -419,69 +475,79 @@ public enum SteelMetalCodegen {
         model: SteelModel,
         world: Int
     ) throws {
+        _ = world
         guard model.mimicConstraints.isEmpty else {
             throw SteelConfigurationError.unsupported("Metal full-step codegen does not support mimic constraints")
         }
+        guard model.kinematicRotations.isEmpty else {
+            throw SteelConfigurationError.unsupported("Metal full-step codegen does not support kinematic rotations")
+        }
+        guard model.contactBodyOfShape.isEmpty else {
+            throw SteelConfigurationError.unsupported(
+                "Metal full-step codegen does not support external collision shapes; use injectCompiledDynamics() instead")
+        }
         let nb = model.bodyCount / model.worldCount
-        let bStart = world * nb
-        let collidingLocals = (0..<nb).filter { model.bodyShape[bStart + $0] != .none }
-        if !collidingLocals.isEmpty {
-            if model.groundEnabled {
-                throw SteelConfigurationError.unsupported(
-                    "Metal full-step codegen requires no active ground contacts; use injectCompiledDynamics() instead")
-            }
-            if !model.staticShapes.isEmpty {
-                throw SteelConfigurationError.unsupported(
-                    "Metal full-step codegen requires no static collider contacts; use injectCompiledDynamics() instead")
-            }
-            if collidingLocals.count > 1 {
-                for i in 0..<collidingLocals.count {
-                    for j in (i + 1)..<collidingLocals.count {
-                        let a = collidingLocals[i]
-                        let b = collidingLocals[j]
-                        let keyLocal = (UInt64(min(a, b)) << 32) | UInt64(max(a, b))
-                        let ga = bStart + a
-                        let gb = bStart + b
-                        let keyGlobal = (UInt64(min(ga, gb)) << 32) | UInt64(max(ga, gb))
-                        let excluded = model.collisionExcludedIsGlobal
-                            ? model.collisionExcluded.contains(keyGlobal)
-                            : model.collisionExcluded.contains(keyLocal)
-                        if !excluded {
-                            throw SteelConfigurationError.unsupported(
-                                "Metal full-step codegen requires no dynamic body-body contacts; use injectCompiledDynamics() instead")
+        let nd = model.dofCount / model.worldCount
+        for w in 0..<model.worldCount {
+            let bStart = w * nb
+            let collidingLocals = (0..<nb).filter { model.bodyShape[bStart + $0] != .none }
+            if !collidingLocals.isEmpty {
+                if model.groundEnabled {
+                    throw SteelConfigurationError.unsupported(
+                        "Metal full-step codegen requires no active ground contacts; use injectCompiledDynamics() instead")
+                }
+                if !model.staticShapes.isEmpty {
+                    throw SteelConfigurationError.unsupported(
+                        "Metal full-step codegen requires no static collider contacts; use injectCompiledDynamics() instead")
+                }
+                if collidingLocals.count > 1 {
+                    for i in 0..<collidingLocals.count {
+                        for j in (i + 1)..<collidingLocals.count {
+                            let a = collidingLocals[i]
+                            let b = collidingLocals[j]
+                            let keyLocal = (UInt64(min(a, b)) << 32) | UInt64(max(a, b))
+                            let ga = bStart + a
+                            let gb = bStart + b
+                            let keyGlobal = (UInt64(min(ga, gb)) << 32) | UInt64(max(ga, gb))
+                            let excluded = model.collisionExcludedIsGlobal
+                                ? model.collisionExcluded.contains(keyGlobal)
+                                : model.collisionExcluded.contains(keyLocal)
+                            if !excluded {
+                                throw SteelConfigurationError.unsupported(
+                                    "Metal full-step codegen requires no dynamic body-body contacts; use injectCompiledDynamics() instead")
+                            }
                         }
                     }
                 }
             }
-        }
-        for b in 0..<nb {
-            let limits = model.bodySpeedLimits[bStart + b]
-            if limits.x > 0 || limits.y > 0 {
-                throw SteelConfigurationError.unsupported(
-                    "Metal full-step codegen does not support body speed limits; use injectCompiledDynamics() instead")
+            for b in 0..<nb {
+                let limits = model.bodySpeedLimits[bStart + b]
+                if limits.x > 0 || limits.y > 0 {
+                    throw SteelConfigurationError.unsupported(
+                        "Metal full-step codegen does not support body speed limits; use injectCompiledDynamics() instead")
+                }
             }
-        }
-        let nd = model.dofCount / model.worldCount
-        let dStart = world * nd
-        for d in dStart..<(dStart + nd) {
-            if model.limitLower[d].isFinite || model.limitUpper[d].isFinite {
-                throw SteelConfigurationError.unsupported(
-                    "Metal full-step codegen does not support joint limits; use injectCompiledDynamics() instead")
-            }
-            if model.velocityLimit[d] > 0 && model.velocityLimit[d].isFinite {
-                throw SteelConfigurationError.unsupported(
-                    "Metal full-step codegen does not support joint velocity limits; use injectCompiledDynamics() instead")
-            }
-            if model.jointFriction[d] > 0 {
-                throw SteelConfigurationError.unsupported(
-                    "Metal full-step codegen does not support dry joint friction; use injectCompiledDynamics() instead")
-            }
-            if (model.targetKe[d] > 0 || model.targetKd[d] > 0),
-               !model.clampsExplicitDriveEffort[d],
-               model.effortLimit[d] > 0 && model.effortLimit[d].isFinite
-            {
-                throw SteelConfigurationError.unsupported(
-                    "Metal full-step codegen does not support explicit bounded drive rows; use injectCompiledDynamics() instead")
+            let dStart = w * nd
+            for d in dStart..<(dStart + nd) {
+                if model.limitLower[d].isFinite || model.limitUpper[d].isFinite {
+                    throw SteelConfigurationError.unsupported(
+                        "Metal full-step codegen does not support joint limits; use injectCompiledDynamics() instead")
+                }
+                if model.velocityLimit[d] > 0 && model.velocityLimit[d].isFinite {
+                    throw SteelConfigurationError.unsupported(
+                        "Metal full-step codegen does not support joint velocity limits; use injectCompiledDynamics() instead")
+                }
+                if model.jointFriction[d] > 0 {
+                    throw SteelConfigurationError.unsupported(
+                        "Metal full-step codegen does not support dry joint friction; use injectCompiledDynamics() instead")
+                }
+                if (model.targetKe[d] > 0 || model.targetKd[d] > 0),
+                   !model.clampsExplicitDriveEffort[d],
+                   model.effortLimit[d] > 0 && model.effortLimit[d].isFinite
+                {
+                    throw SteelConfigurationError.unsupported(
+                        "Metal full-step codegen does not support explicit bounded drive rows; use injectCompiledDynamics() instead")
+                }
             }
         }
     }
@@ -500,6 +566,10 @@ extension SteelResidentSolver {
         world: Int = 0,
         kernelName: String = "steel_baked_dynamics"
     ) throws -> SteelMetalCompiledDynamicsEncoder {
+        guard !observables.contains(.bodyParentForce) else {
+            throw SteelConfigurationError.unsupported(
+                "Metal compiled dynamics does not support .bodyParentForce observables")
+        }
         let encoder = try SteelMetalCodegen.compileDynamicsEncoder(
             for: model, options: options, device: device, world: world, kernelName: kernelName)
         let currentStamp = SteelMetalDynamicsOptionsStamp(options: options)
@@ -530,6 +600,14 @@ extension SteelResidentSolver {
         world: Int = 0,
         kernelName: String = "steel_baked_full_step"
     ) throws -> SteelMetalCompiledFullStepEncoder {
+        guard !hasExternalContactProducer else {
+            throw SteelConfigurationError.unsupported(
+                "Metal compiled full-step rollout does not support external contact producers; use injectCompiledDynamics() instead")
+        }
+        guard observables.isEmpty else {
+            throw SteelConfigurationError.unsupported(
+                "Metal compiled full-step rollout does not support solver observables; use injectCompiledDynamics() instead")
+        }
         let encoder = try SteelMetalCodegen.compileFullStepEncoder(
             for: model, options: options, device: device, world: world, kernelName: kernelName)
         let currentStamp = SteelMetalDynamicsOptionsStamp(options: options)

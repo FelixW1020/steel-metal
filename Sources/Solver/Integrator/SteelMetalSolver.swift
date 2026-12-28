@@ -745,6 +745,22 @@ public final class SteelMetalSolver {
     public internal(set) var bodyActive: [Bool]
     let updateSleep, updateSleepTG: MTLComputePipelineState
     private var hadSleepEnabled = false
+    /// True when the solver's runtime state is eligible for a `SteelMetalFullStepEncoder`.
+    var canUseSpecializedFullStep: Bool {
+        recordingTape == nil
+            && !readsBodyWrenches
+            && observables.isEmpty
+            && !hasPrescribedMotion
+            && !options.sleepEnabled
+            && !hadSleepEnabled
+            && !isHeterogeneousWorlds
+            && bCableJoints == nil
+            && bClosureMotion == nil
+            && model.kinematicRotations.isEmpty
+            && articulationActive.allSatisfy({ $0 })
+            && bodyActive.allSatisfy({ $0 })
+    }
+
     var bClosureRowStart, bClosureFactors: MTLBuffer
     var bMomentumHistory: MTLBuffer?
     var bPairRowCount, bPairRowOffset: MTLBuffer
@@ -4072,6 +4088,7 @@ public final class SteelMetalSolver {
             && !hadSleepEnabled
             && !isHeterogeneousWorlds
             && articulationActive.allSatisfy({ $0 })
+            && bodyActive.allSatisfy({ $0 })
         var specializedDynamicsHandled = false
         if canUseSpecializedDynamics,
            let dynEncoder = specializationHooks?.activeDynamicsEncoder(

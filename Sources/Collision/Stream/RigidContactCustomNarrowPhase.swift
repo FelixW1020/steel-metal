@@ -28,6 +28,9 @@
 /// `np_collide_pairs_solo`, emitting contacts via `scene.emit(sa, sb, midPoint, normalAB, phi, key)`
 /// while reusing `RigidContactGPUProducer`'s spatial grid, BVH hierarchy, stationary contact cache,
 /// Metal 4 sparse contact storage, and `RigidContactMetalBatch` export.
+///
+/// Note: mesh SDF pairs (`SHAPE_MESH_SDF`) are handled by `np_collide_mesh_sdf` and are not
+/// passed to `steel_custom_is_pair`.
 public struct RigidContactCustomNarrowPhase: Hashable, Sendable {
     /// Stable cache identifier for this specialization (e.g. scene or asset specialization name).
     public let id: String

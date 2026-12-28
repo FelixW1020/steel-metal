@@ -473,10 +473,30 @@ void emit_metal_math_helpers(std::ostringstream& os, const TraceTape& tape) {
     }
     if (need_log1p) {
         os << "static inline float steel_log1p(float x) {\n"
-           << "    const float u = 1.0f + x;\n"
-           << "    return (u == 1.0f) ? x : (log(u) * (x / (u - 1.0f)));\n"
+           << "    return fabs(x) < 1e-4f ? (x - 0.5f * x * x + (1.0f / 3.0f) * x * x * x) : log(1.0f + x);\n"
            << "}\n\n";
     }
+}
+
+bool world_metal_trace_eligible(const ModelData& m, const Options& opt, const WorldSpan& span) noexcept {
+    if (!span.valid || m.has_cable_joints || m.has_dahl_hysteresis || !m.closure_body_a.empty() || opt.sleep_enabled) {
+        return false;
+    }
+    if (span.art_end <= span.art_start || span.body_end <= span.body_start || span.dof_end <= span.dof_start) {
+        return false;
+    }
+    for (int32_t b = span.body_start; b < span.body_end; ++b) {
+        if (static_cast<size_t>(b) < m.body_kinematic.size() && m.body_kinematic[static_cast<size_t>(b)] != 0) {
+            return false;
+        }
+    }
+    for (int32_t d = span.dof_start; d < span.dof_end; ++d) {
+        if (static_cast<size_t>(d) < m.joint_friction_load_coeff.size() &&
+            m.joint_friction_load_coeff[static_cast<size_t>(d)] > 0.0f) {
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -487,7 +507,7 @@ TraceTape trace_world_metal_dynamics(
     int32_t world
 ) {
     const WorldSpan span = compute_world_span(m, world);
-    if (!span.valid || m.has_cable_joints) {
+    if (!world_metal_trace_eligible(m, opt, span)) {
         return TraceTape{};
     }
     const int32_t na = span.art_end - span.art_start;
@@ -667,7 +687,7 @@ TraceTape trace_world_metal_full_step(
     int32_t world
 ) {
     const WorldSpan span = compute_world_span(m, world);
-    if (!span.valid || m.has_cable_joints) {
+    if (!world_metal_trace_eligible(m, opt, span)) {
         return TraceTape{};
     }
     const int32_t na = span.art_end - span.art_start;
