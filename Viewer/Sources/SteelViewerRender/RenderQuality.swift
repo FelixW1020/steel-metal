@@ -104,9 +104,10 @@ public struct RenderQuality: Equatable, Sendable {
     public static func fromEnvironment(
         _ environment: [String: String] = ProcessInfo.processInfo.environment,
         base: RenderQuality = RenderQuality()
-    ) -> RenderQuality {
+    ) throws -> RenderQuality {
         var quality = base
         guard let value = environment["STEEL_VIEWER_RENDER"] else { return quality }
+        var explicitHQScaleRaw: String?
         for item in value.split(separator: ",") {
             let pair = item.split(separator: "=", maxSplits: 1).map(String.init)
             guard pair.count == 2 else { continue }
@@ -120,33 +121,56 @@ public struct RenderQuality: Equatable, Sendable {
                 if raw == "off" || raw == "none" { quality.hqDenoiser = .off }
                 else if raw == "metalfx" { quality.hqDenoiser = .metalFX }
                 else if raw == "oidn" || raw == "oidn3" { quality.hqDenoiser = .oidn }
+            case "ao":
+                quality.ambientOcclusion = try parseFiniteDouble(raw, key: key) != 0
+            case "contact":
+                quality.contactShadows = try parseFiniteDouble(raw, key: key) != 0
+            case "aa":
+                quality.edgeAntialiasing = try parseFiniteDouble(raw, key: key) != 0
+            case "ground":
+                quality.groundPlane = try parseFiniteDouble(raw, key: key) != 0
+            case "scale":
+                let number = try parseFiniteDouble(raw, key: key)
+                quality.resolutionScale = min(max(number, resolutionScales.lowerBound), resolutionScales.upperBound)
+            case "bounces", "diffuse_bounces":
+                quality.hqDiffuseBounces = try parseClampedInt(raw, key: key, in: hqDiffuseBounceRange)
+            case "transmission", "transmission_bounces":
+                let n = try parseClampedInt(raw, key: key, in: hqTransmissionBounceRange)
+                quality.hqTransmissionBounces = n <= 0 ? 0 : max(n, 2)
+            case "diffuse_samples":
+                quality.hqDiffuseSamples = try parseClampedInt(raw, key: key, in: hqDiffuseSampleRange)
+            case "shadow_samples":
+                quality.hqShadowSamples = try parseClampedInt(raw, key: key, in: hqSampleRange)
+            case "reflection_samples":
+                quality.hqReflectionSamples = try parseClampedInt(raw, key: key, in: hqSampleRange)
+            case "hq_scale":
+                let number = try parseFiniteDouble(raw, key: key)
+                quality.hqReconstructionScale = min(max(number, hqReconstructionScales.lowerBound), hqReconstructionScales.upperBound)
+                explicitHQScaleRaw = pair[1]
             default:
-                guard let number = Double(raw) else { continue }
-                switch key {
-                case "ao": quality.ambientOcclusion = number != 0
-                case "contact": quality.contactShadows = number != 0
-                case "aa": quality.edgeAntialiasing = number != 0
-                case "ground": quality.groundPlane = number != 0
-                case "scale":
-                    quality.resolutionScale = min(max(number, resolutionScales.lowerBound), resolutionScales.upperBound)
-                case "bounces", "diffuse_bounces":
-                    quality.hqDiffuseBounces = min(max(Int(number.rounded()), hqDiffuseBounceRange.lowerBound), hqDiffuseBounceRange.upperBound)
-                case "transmission", "transmission_bounces":
-                    let n = Int(number.rounded())
-                    quality.hqTransmissionBounces = n <= 0 ? 0 : min(max(n, 2), hqTransmissionBounceRange.upperBound)
-                case "diffuse_samples":
-                    quality.hqDiffuseSamples = min(max(Int(number.rounded()), hqDiffuseSampleRange.lowerBound), hqDiffuseSampleRange.upperBound)
-                case "shadow_samples":
-                    quality.hqShadowSamples = min(max(Int(number.rounded()), hqSampleRange.lowerBound), hqSampleRange.upperBound)
-                case "reflection_samples":
-                    quality.hqReflectionSamples = min(max(Int(number.rounded()), hqSampleRange.lowerBound), hqSampleRange.upperBound)
-                case "hq_scale":
-                    quality.hqReconstructionScale = min(max(number, hqReconstructionScales.lowerBound), hqReconstructionScales.upperBound)
-                default: continue
-                }
+                continue
             }
         }
+        if quality.mode == .hq, quality.hqDenoiser == .off, let rawScale = explicitHQScaleRaw,
+           abs(quality.hqReconstructionScale - 1.0) > 1e-6
+        {
+            throw ViewerError.invalidArgument(
+                "STEEL_VIEWER_RENDER: hq_scale=\(rawScale) is incompatible with denoiser=off (native resolution 1.0 is required)")
+        }
         return quality
+    }
+
+    private static func parseFiniteDouble(_ raw: String, key: String) throws -> Double {
+        guard let number = Double(raw), number.isFinite else {
+            throw ViewerError.invalidArgument("STEEL_VIEWER_RENDER: \(key)=\(raw) must be a finite number")
+        }
+        return number
+    }
+
+    private static func parseClampedInt(_ raw: String, key: String, in range: ClosedRange<Int>) throws -> Int {
+        let number = try parseFiniteDouble(raw, key: key)
+        let bounded = min(max(number.rounded(), Double(range.lowerBound)), Double(range.upperBound))
+        return Int(bounded)
     }
 
     /// Applies the switches to renderer options (the scene decides whether there is a ground).
@@ -157,8 +181,10 @@ public struct RenderQuality: Equatable, Sendable {
         options.edgeAntialiasing = edgeAntialiasing
         options.fastSampleCount = edgeAntialiasing ? 1 : 4
         options.showsGroundPlane = sceneHasGround && groundPlane
-        options.reconstructionScale = Float(
-            min(max(hqReconstructionScale, Self.hqReconstructionScales.lowerBound), Self.hqReconstructionScales.upperBound))
+        let effectiveScale = hqDenoiser == .off
+            ? 1.0
+            : min(max(hqReconstructionScale, Self.hqReconstructionScales.lowerBound), Self.hqReconstructionScales.upperBound)
+        options.reconstructionScale = Float(effectiveScale)
         switch hqDenoiser {
         case .off:
             options.rayTracingDenoising = false

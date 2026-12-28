@@ -190,7 +190,11 @@ struct SettingsPanel: View {
             .pickerStyle(.segmented)
             .disabled(!model.stage.supportsHQ)
             if !model.stage.supportsHQ {
-                Text("HQ ray tracing is not supported on this GPU.")
+                Text(
+                    model.stage.deviceSupportsHQ
+                        ? "HQ ray tracing is only supported for single-world scenes."
+                        : "HQ ray tracing is not supported on this GPU."
+                )
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -252,12 +256,24 @@ struct SettingsPanel: View {
                 ) {
                     Text("Reflection samples: \(model.quality.hqReflectionSamples)")
                 }
-                Picker("Trace scale", selection: $model.quality.hqReconstructionScale) {
+                Picker(
+                    "Trace scale",
+                    selection: Binding(
+                        get: { model.quality.hqDenoiser == .off ? 1.0 : model.quality.hqReconstructionScale },
+                        set: { model.quality.hqReconstructionScale = $0 }
+                    )
+                ) {
                     Text("50%").tag(0.5)
                     Text("67%").tag(0.67)
                     Text("100%").tag(1.0)
                 }
                 .pickerStyle(.segmented)
+                .disabled(model.quality.hqDenoiser == .off)
+                if model.quality.hqDenoiser == .off {
+                    Text("Native resolution (100%) is required with denoising off.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             } else {
                 Toggle("Edge antialiasing", isOn: $model.quality.edgeAntialiasing)
                 Toggle("Ambient occlusion", isOn: $model.quality.ambientOcclusion)
