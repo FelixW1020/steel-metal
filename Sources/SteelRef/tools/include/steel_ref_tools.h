@@ -240,6 +240,65 @@ size_t steel_ref_tape_emit_metal_full_step_kernel(
     size_t out_buf_cap
 );
 
+/* Per-articulation-class Metal dynamics & 2-stage in-place fission C ABI. */
+uint64_t steel_ref_solver_articulation_metal_hash(
+    const steel_ref_solver* solver,
+    int32_t art
+);
+
+steel_ref_tape* steel_ref_solver_trace_articulation_metal_dynamics(
+    const steel_ref_solver* solver,
+    int32_t art
+);
+
+size_t steel_ref_tape_emit_metal_articulation_dynamics_kernel(
+    const steel_ref_tape* tape,
+    const char* kernel_name,
+    uint32_t nq_world,
+    uint32_t nd_world,
+    uint32_t nb_world,
+    uint32_t na_world,
+    uint32_t l_stride_world,
+    char* out_buf,
+    size_t out_buf_cap
+);
+
+typedef struct steel_ref_staged_art_metal steel_ref_staged_art_metal;
+
+steel_ref_staged_art_metal* steel_ref_solver_trace_articulation_metal_staged_dynamics(
+    const steel_ref_solver* solver,
+    int32_t art
+);
+
+size_t steel_ref_staged_art_metal_emit(
+    const steel_ref_staged_art_metal* plan,
+    const char* prefix,
+    uint32_t nq_world,
+    uint32_t nd_world,
+    uint32_t nb_world,
+    uint32_t na_world,
+    uint32_t l_stride_world,
+    char* out_buf,
+    size_t out_buf_cap
+);
+
+void steel_ref_staged_art_metal_stats(
+    const steel_ref_staged_art_metal* plan,
+    steel_ref_tape_stats* out_stage0_stats,
+    steel_ref_tape_stats* out_stage1_stats,
+    int32_t* out_hnz_count
+);
+
+void steel_ref_staged_art_metal_destroy(steel_ref_staged_art_metal* plan);
+
+/* Emits static ancestor-tree sparse solve helpers for `Solver.metal`'s `steel_response`. */
+size_t steel_ref_solver_emit_metal_sparse_response_helpers(
+    const steel_ref_solver* solver,
+    int32_t world,
+    char* out_buf,
+    size_t out_buf_cap
+);
+
 size_t steel_ref_tape_emit_metal_world_step(
     const steel_ref_tape* tape,
     const char* prefix,

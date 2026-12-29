@@ -8,8 +8,81 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace steel_ref {
+
+/// 2-stage fissioned Metal dynamics tapes for a single articulation class,
+/// operating in place over `SteelMetalDynamicsContext`'s existing `L` and `vHat`
+/// buffers with zero extra GPU scratch allocations.
+struct StagedArticulationMetalDynamics {
+    TraceTape stage0_fk_id_crba;
+    TraceTape stage1_cholesky_predict;
+    /// Flat row-major lower-triangle `r * nd + c` indices in `L` for structural nonzeros.
+    std::vector<uint32_t> h_l_indices;
+    int32_t nq = 0;
+    int32_t nd = 0;
+    int32_t nb = 0;
+    bool root_is_free = false;
+};
+
+/// Compute a deterministic content hash for a single articulation's unconstrained dynamics
+/// so identical articulations within a multi-articulation world share one compiled kernel.
+uint64_t compute_articulation_metal_hash(
+    const ModelData& m,
+    const Options& opt,
+    int32_t art
+);
+
+/// Trace a single articulation's complete unconstrained dynamics stage matching
+/// `SteelMetalSolver`'s `steel_dynamics` buffer contract (1 thread per articulation instance).
+TraceTape trace_articulation_metal_dynamics(
+    const ModelData& m,
+    const Options& opt,
+    int32_t art
+);
+
+/// Trace a single articulation into 2 in-place fissioned Metal stages:
+///   - stage0: FK -> ID -> Tau -> CRBA -> (bodyQ, bodyCom, artOrigin, jointS, qdWork,
+///             tau->vHat, H_nz->L, bodySpeed, bodyMotion)
+///   - stage1: Sparse reverse equilibrated Cholesky + Predictor -> (L_nz->L, vHat->vHat)
+StagedArticulationMetalDynamics trace_articulation_metal_staged_dynamics(
+    const ModelData& m,
+    const Options& opt,
+    int32_t art
+);
+
+/// Emit a standalone Metal compute kernel for a single articulation morphology class
+/// dispatching 1 thread per `(world, instance)` via a small GPU offset table (`buffer(15)`).
+std::string emit_metal_articulation_dynamics_kernel(
+    const TraceTape& tape,
+    const std::string& kernel_name,
+    uint32_t nq_world,
+    uint32_t nd_world,
+    uint32_t nb_world,
+    uint32_t na_world,
+    uint32_t l_stride_world
+);
+
+/// Emit `<prefix>_stage0` and `<prefix>_stage1` Metal compute kernels for an in-place
+/// 2-stage fissioned articulation dynamics class (`buffer(0..15)` ABI).
+std::string emit_metal_articulation_staged_dynamics_kernels(
+    const StagedArticulationMetalDynamics& plan,
+    const std::string& prefix,
+    uint32_t nq_world,
+    uint32_t nd_world,
+    uint32_t nb_world,
+    uint32_t na_world,
+    uint32_t l_stride_world
+);
+
+/// Emit compile-time static ancestor-tree sparse triangular solve helpers injected into
+/// `Solver.metal`'s `steel_response` (`#define STEEL_COMPILED_SPARSE_RESPONSE 1`).
+/// Returns empty string if ineligible (e.g., `max_art_nd > 48` or `> 16` distinct sparsity classes).
+std::string emit_metal_sparse_response_helpers(
+    const ModelData& m,
+    int32_t world
+);
 
 /// Trace world `world`'s complete unconstrained dynamics stage (FK -> ID -> Tau -> CRBA ->
 /// Featherstone reverse L^T L equilibrated Cholesky -> Predictor -> body speeds) matching

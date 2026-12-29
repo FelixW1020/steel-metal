@@ -375,3 +375,32 @@ def test_7dof_constrained_arm_auto_selects_full_step():
         assert comp.last_step_used_compiled is True
         np.testing.assert_allclose(comp.joint_q.numpy(), base.joint_q.numpy(), rtol=0.0, atol=1e-3)
         np.testing.assert_allclose(comp.joint_qd.numpy(), base.joint_qd.numpy(), rtol=0.0, atol=5e-3)
+
+
+def test_multi_articulation_world_auto_compiles_with_parity():
+    m = sm.Model(ground=sm.Ground())
+    for i in range(6):
+        m.add_body(
+            pose=sm.Pose((0.0, 0.0, 0.15 + i * 0.25)),
+            mass=1.0,
+            inertia=(0.02, 0.02, 0.02),
+            shape=sm.Box((0.1, 0.1, 0.1)),
+        )
+
+    with (
+        sm.Sim(m, worlds=32, dt=1.0 / 240.0, substeps=4, iterations=10, backend="metal", compile=True) as comp,
+        sm.Sim(m, worlds=32, dt=1.0 / 240.0, substeps=4, iterations=10, backend="metal", compile=False) as base,
+    ):
+        rep = comp.compile_report
+        assert rep is not None
+        assert rep.strategy == "dynamics"
+        assert rep.injected is True
+        assert rep.verification_passed is True
+
+        for _ in range(10):
+            comp.step()
+            base.step()
+
+        assert comp.last_step_used_compiled is True
+        np.testing.assert_allclose(comp.joint_q.numpy(), base.joint_q.numpy(), rtol=0.0, atol=2e-3)
+        np.testing.assert_allclose(comp.joint_qd.numpy(), base.joint_qd.numpy(), rtol=0.0, atol=5e-3)

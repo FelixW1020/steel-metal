@@ -88,7 +88,7 @@ public enum SteelCompilationError: Error, CustomStringConvertible {
     }
 }
 
-// GPU parameter structs matching the MSL emitted by `trace_and_codegen.cpp`.
+// GPU parameter structs matching the MSL emitted by `trace_and_codegen.cpp` and `metal_codegen.cpp`.
 private struct BakedStepParamsGPU {
     var worldCount: UInt32
     var substeps: UInt32
@@ -98,6 +98,138 @@ private struct BakedStepParamsGPU {
     var gy: Float
     var gz: Float
     var iterations: UInt32
+}
+
+private struct ArtInstanceOffsetsGPU {
+    var qOff: UInt32
+    var dOff: UInt32
+    var bOff: UInt32
+    var aOff: UInt32
+    var lOff: UInt32
+}
+
+private struct BakedArtDynParamsGPU {
+    var worldCount: UInt32
+    var totalDofs: UInt32
+    var refreshMass: UInt32
+    var hasWorldGravity: UInt32
+    var dt: Float
+    var gx: Float
+    var gy: Float
+    var gz: Float
+    var hasObservationTime: UInt32
+    var predictContacts: UInt32
+    var instCount: UInt32
+    var writeObsTime: UInt32
+}
+
+/// Compiled `SteelMetalDynamicsEncoder` that partitions each world's articulations into unique
+/// morphology classes, dispatches `W * instancesInClass` parallel GPU threads per class, and
+/// uses in-place 2-stage register fission (`stage0` + `stage1` over `bL`/`bVHat` with zero extra
+/// GPU scratch buffers) for high-DOF articulation classes (`> 20` DOFs).
+public final class SteelMetalCompiledArticulationDynamicsEncoder: SteelMetalDynamicsEncoder {
+    public struct ClassKernel {
+        public let label: String
+        public let stage0: MTLComputePipelineState
+        public let stage1: MTLComputePipelineState?
+        public let offsetsBuffer: MTLBuffer
+        public let instanceCount: Int
+        public let dofsPerArt: Int
+    }
+
+    public let label: String
+    public let articulationsPerWorld: Int
+    public let bodiesPerWorld: Int
+    public let coordsPerWorld: Int
+    public let dofsPerWorld: Int
+    public let classes: [ClassKernel]
+    private let hasStagedClass: Bool
+
+    public init(
+        label: String,
+        articulationsPerWorld: Int,
+        bodiesPerWorld: Int,
+        coordsPerWorld: Int,
+        dofsPerWorld: Int,
+        classes: [ClassKernel]
+    ) {
+        self.label = label
+        self.articulationsPerWorld = articulationsPerWorld
+        self.bodiesPerWorld = bodiesPerWorld
+        self.coordsPerWorld = coordsPerWorld
+        self.dofsPerWorld = dofsPerWorld
+        self.classes = classes
+        self.hasStagedClass = classes.contains { $0.stage1 != nil }
+    }
+
+    public func encodeDynamics(
+        into encoder: MTLComputeCommandEncoder,
+        context: SteelMetalDynamicsContext
+    ) throws -> Bool {
+        guard !context.partialMassRefresh,
+              context.worldCount > 0,
+              context.articulationCount == context.worldCount * articulationsPerWorld,
+              context.bodyCount == context.worldCount * bodiesPerWorld,
+              context.coordCount == context.worldCount * coordsPerWorld,
+              context.dofCount == context.worldCount * dofsPerWorld
+        else {
+            return false
+        }
+        if hasStagedClass && !context.refreshMass {
+            return false
+        }
+        let obsBuf = context.observationTime ?? context.bodySpeed
+        encoder.setBuffer(context.q, offset: 0, index: 1)
+        encoder.setBuffer(context.qd, offset: 0, index: 2)
+        encoder.setBuffer(context.controls, offset: 0, index: 3)
+        encoder.setBuffer(context.worldGravity, offset: 0, index: 4)
+        encoder.setBuffer(context.bodyRadius, offset: 0, index: 5)
+        encoder.setBuffer(context.bodyQ, offset: 0, index: 6)
+        encoder.setBuffer(context.bodyComWorld, offset: 0, index: 7)
+        encoder.setBuffer(context.artOrigin, offset: 0, index: 8)
+        encoder.setBuffer(context.jointS, offset: 0, index: 9)
+        encoder.setBuffer(context.qdWork, offset: 0, index: 10)
+        encoder.setBuffer(context.vHat, offset: 0, index: 11)
+        encoder.setBuffer(context.L, offset: 0, index: 12)
+        encoder.setBuffer(context.bodySpeed, offset: 0, index: 13)
+        encoder.setBuffer(obsBuf, offset: 0, index: 14)
+
+        for (idx, cls) in classes.enumerated() {
+            let totalThreads = context.worldCount * cls.instanceCount
+            guard totalThreads > 0 else { continue }
+            var params = BakedArtDynParamsGPU(
+                worldCount: UInt32(context.worldCount),
+                totalDofs: UInt32(context.dofCount),
+                refreshMass: context.refreshMass ? 1 : 0,
+                hasWorldGravity: context.hasWorldGravity ? 1 : 0,
+                dt: context.dt,
+                gx: context.gravity.x,
+                gy: context.gravity.y,
+                gz: context.gravity.z,
+                hasObservationTime: context.observationTime != nil ? 1 : 0,
+                predictContacts: context.options.speculativeContactGapMax != nil ? 1 : 0,
+                instCount: UInt32(cls.instanceCount),
+                writeObsTime: idx == 0 ? 1 : 0)
+            encoder.setComputePipelineState(cls.stage0)
+            encoder.setBytes(&params, length: MemoryLayout<BakedArtDynParamsGPU>.stride, index: 0)
+            encoder.setBuffer(cls.offsetsBuffer, offset: 0, index: 15)
+            let tg0 = max(1, min(cls.stage0.maxTotalThreadsPerThreadgroup, min(256, totalThreads)))
+            encoder.dispatchThreads(
+                MTLSize(width: totalThreads, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: tg0, height: 1, depth: 1))
+
+            if let stage1 = cls.stage1 {
+                params.writeObsTime = 0
+                encoder.setComputePipelineState(stage1)
+                encoder.setBytes(&params, length: MemoryLayout<BakedArtDynParamsGPU>.stride, index: 0)
+                let tg1 = max(1, min(stage1.maxTotalThreadsPerThreadgroup, min(256, totalThreads)))
+                encoder.dispatchThreads(
+                    MTLSize(width: totalThreads, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: tg1, height: 1, depth: 1))
+            }
+        }
+        return true
+    }
 }
 
 /// Compiled `SteelMetalFullStepEncoder` wrapping a `<prefix>_solver_full_step` Metal kernel
@@ -902,21 +1034,32 @@ extension SteelMetalSolver {
                 chosenStrategy = .dynamicsStage1TPerWorld
                 rationale = "automatic profitability model selected \(decision.strategy)"
             case .stagedDynamics:
-                if singleModel.dofCount <= opts.bakeConfig.fissionDofThreshold,
-                   model.worldCount >= 16,
+                let maxArtNd = singleModel.articulationDofCount.map(Int.init).max() ?? 0
+                if maxArtNd > 0 && maxArtNd <= 48,
+                   model.worldCount >= 8,
                    dynamicsStageIneligibilityReason() == nil
                 {
                     chosenStrategy = .dynamicsStage1TPerWorld
-                    rationale = "automatic profitability model promoted \(singleModel.dofCount)-DOF model to dynamicsStage1TPerWorld"
+                    rationale = "automatic profitability model selected compiled dynamics/constraint specialization (maxArtDof=\(maxArtNd))"
                 } else {
                     return try makeFallbackReport(
                         cacheHash: cacheHash,
-                        rationale: "high-DOF model exceeds single-kernel register threshold; falling back to general cooperative Metal solver")
+                        rationale: "high-DOF articulation (\(maxArtNd) DOFs) exceeds specialization budget; falling back to general cooperative Metal solver")
                 }
             case .fallbackGeneral:
-                return try makeFallbackReport(
-                    cacheHash: cacheHash,
-                    rationale: "automatic profitability model selected \(decision.strategy)")
+                let maxArtNd = singleModel.articulationDofCount.map(Int.init).max() ?? 0
+                if maxArtNd > 0 && maxArtNd <= 48,
+                   (singleModel.articulationCount > 1 || maxArtNd > opts.bakeConfig.fissionDofThreshold),
+                   model.worldCount >= 8,
+                   dynamicsStageIneligibilityReason() == nil
+                {
+                    chosenStrategy = .dynamicsStage1TPerWorld
+                    rationale = "automatic profitability model selected per-articulation / constraint specialization (\(singleModel.articulationCount) arts, maxArtDof=\(maxArtNd))"
+                } else {
+                    return try makeFallbackReport(
+                        cacheHash: cacheHash,
+                        rationale: "automatic profitability model selected \(decision.strategy)")
+                }
             }
         case .fullStep:
             if let reason = fullStepIneligibilityReason(
@@ -1061,40 +1204,324 @@ extension SteelMetalSolver {
         }
 
         // Dynamics stage drop-in hook (`dynamicsStage1TPerWorld`) wired directly into
-        // `SteelMetalSpecializationHooks` (`SteelMetalCompiledDynamicsEncoder`).
-        let tTrace0 = CFAbsoluteTimeGetCurrent()
-        guard let dynTape = cpuRef.traceWorldMetalDynamics(world: 0),
-              dynTape.outputCount > 0
-        else {
-            if opts.mode == .automatic {
-                return try makeFallbackReport(
-                    cacheHash: cacheHash,
-                    rationale: "traceWorldMetalDynamics declined model; falling back to general solver")
+        // `SteelMetalSpecializationHooks`, paired with compiled static-tree `steel_response`
+        // and optimal-lane `steel_gs_solve` pipelines.
+        let naPerWorld = singleModel.articulationCount
+        let nbPerWorld = singleModel.bodyCount
+        let maxArtNd = singleModel.articulationDofCount.map(Int.init).max() ?? 0
+        // Keep zero-indirection world kernel for small/medium worlds (<= 28 DOFs, <= 3 arts);
+        // use per-articulation-class parallel dispatch for multi-articulation or > 28-DOF worlds.
+        // Above 28 DOFs per articulation, keep general cooperative GPU dynamics and specialize
+        // sparse-tree `steel_response` + optimal-lane `steel_gs_solve` (avoids AGXMetal backend limits).
+        let compileDynamicsStage = (maxArtNd <= 28) || (opts.mode == .dynamicsStage)
+        let useArticulationClassDynamics = compileDynamicsStage && ((nd > 28) || (naPerWorld >= 4))
+
+        var dynamicsEncoder: (any SteelMetalDynamicsEncoder)? = nil
+        var stats = SteelTraceTapeStats(totalNodes: 0)
+        var traceSec: Double = 0
+        var compileSec: Double = 0
+        var fromMemoryCache = true
+        var fromBinaryArchive = false
+
+        if useArticulationClassDynamics {
+            let tTrace0 = CFAbsoluteTimeGetCurrent()
+            var lStrideWorld = 0
+            var artLStart = [Int](repeating: 0, count: naPerWorld)
+            for a in 0..<naPerWorld {
+                artLStart[a] = lStrideWorld
+                let ndA = Int(singleModel.articulationDofCount[a])
+                lStrideWorld += ndA * ndA
             }
-            throw SteelCompilationError.traceFailed("traceWorldMetalDynamics returned nil")
+
+            // Partition world-0 articulations into unique morphology classes.
+            var classOrder: [UInt64] = []
+            var classRepArt: [UInt64: Int] = [:]
+            var classOffsets: [UInt64: [ArtInstanceOffsetsGPU]] = [:]
+            for a in 0..<naPerWorld {
+                let h = cpuRef.articulationMetalHash(art: a)
+                guard h != 0 else {
+                    if opts.mode == .automatic {
+                        return try makeFallbackReport(
+                            cacheHash: cacheHash,
+                            rationale: "articulation \(a) ineligible for per-articulation dynamics; falling back")
+                    }
+                    throw SteelCompilationError.traceFailed("articulationMetalHash failed for articulation \(a)")
+                }
+                let j0 = Int(singleModel.articulationJointStart[a])
+                let j1 = Int(singleModel.articulationJointStart[a + 1])
+                var bMin = Int.max
+                var bMax = Int.min
+                for j in j0..<j1 {
+                    let c = Int(singleModel.jointChild[j])
+                    bMin = min(bMin, c)
+                    bMax = max(bMax, c)
+                }
+                guard bMin >= 0, (bMax - bMin + 1) == (j1 - j0) else {
+                    if opts.mode == .automatic {
+                        return try makeFallbackReport(
+                            cacheHash: cacheHash,
+                            rationale: "non-contiguous articulation body layout; falling back")
+                    }
+                    throw SteelCompilationError.traceFailed("non-contiguous articulation body layout")
+                }
+                let off = ArtInstanceOffsetsGPU(
+                    qOff: UInt32(singleModel.jointQStart[j0]),
+                    dOff: UInt32(singleModel.articulationDofStart[a]),
+                    bOff: UInt32(bMin),
+                    aOff: UInt32(a),
+                    lOff: UInt32(artLStart[a]))
+                if classRepArt[h] == nil {
+                    classOrder.append(h)
+                    classRepArt[h] = a
+                    classOffsets[h] = [off]
+                } else {
+                    classOffsets[h]?.append(off)
+                }
+            }
+
+            var classKernels: [SteelMetalCompiledArticulationDynamicsEncoder.ClassKernel] = []
+            // Too many distinct articulation classes (> 6) would emit too many sequential Metal
+            // dispatches per substep; in automatic mode skip the dynamics encoder and still allow
+            // compiled sparse `steel_response` + optimal-lane `steel_gs_solve` to attach.
+            let skipArtDynamicsTooManyClasses = (opts.mode == .automatic && classOrder.count > 6)
+            var totalNodesSum = 0
+            var totalInputs = 0
+            var totalOutputs = 0
+            var maxPeakLive = 0
+            var maxSchedPeakLive = 0
+            var worldLayoutSalt: UInt64 = 14695981039346656037
+            for v in [nq, nd, nbPerWorld, naPerWorld, lStrideWorld] {
+                worldLayoutSalt ^= UInt64(v)
+                worldLayoutSalt &*= 1099511628211
+            }
+
+            if !skipArtDynamicsTooManyClasses {
+            for h in classOrder {
+                guard let repArt = classRepArt[h], let offs = classOffsets[h] else { continue }
+                let ndA = Int(singleModel.articulationDofCount[repArt])
+                guard let offBuf = device.makeBuffer(
+                    bytes: offs,
+                    length: max(offs.count * MemoryLayout<ArtInstanceOffsetsGPU>.stride, 16),
+                    options: .storageModeShared)
+                else {
+                    throw SteelCompilationError.traceFailed("failed to allocate articulation offset table")
+                }
+                let useStaged = (ndA > 28)
+                let combinedHash = h ^ worldLayoutSalt
+
+                if useStaged {
+                    guard let plan = cpuRef.traceArticulationMetalStagedDynamics(art: repArt) else {
+                        if opts.mode == .automatic {
+                            return try makeFallbackReport(
+                                cacheHash: cacheHash,
+                                rationale: "traceArticulationMetalStagedDynamics declined articulation \(repArt); falling back")
+                        }
+                        throw SteelCompilationError.traceFailed("traceArticulationMetalStagedDynamics returned nil")
+                    }
+                    let sum = plan.summary
+                    totalNodesSum += sum.stage0.totalNodes + sum.stage1.totalNodes
+                    totalInputs += sum.stage0.inputNodes
+                    totalOutputs += sum.stage0.outputCount + sum.stage1.outputCount
+                    maxPeakLive = max(maxPeakLive, sum.stage0.peakLiveValues, sum.stage1.peakLiveValues)
+                    maxSchedPeakLive = max(maxSchedPeakLive, sum.stage0.scheduledPeakLiveValues, sum.stage1.scheduledPeakLiveValues)
+
+                    let pfx = "steel_staged_art_\(String(format: "%08llx", combinedHash & 0xffff_ffff))"
+                    var cachedSource: String? = nil
+                    func stagedSource() -> String {
+                        if let s = cachedSource { return s }
+                        let s = plan.emitMetal(
+                            prefix: pfx,
+                            coordCountWorld: nq, dofCountWorld: nd,
+                            bodyCountWorld: nbPerWorld, artCountWorld: naPerWorld,
+                            lStrideWorld: lStrideWorld)
+                        cachedSource = s
+                        return s
+                    }
+                    let c0 = try cache.pipeline(
+                        device: device,
+                        cacheHash: combinedHash ^ 0x6162_6364_0000_0001,
+                        functionName: "\(pfx)_stage0",
+                        source: stagedSource,
+                        cacheDirectory: opts.cacheDirectory)
+                    let c1 = try cache.pipeline(
+                        device: device,
+                        cacheHash: combinedHash ^ 0x6162_6364_0000_0002,
+                        functionName: "\(pfx)_stage1",
+                        source: stagedSource,
+                        cacheDirectory: opts.cacheDirectory)
+                    compileSec += c0.compileSeconds + c1.compileSeconds
+                    fromMemoryCache = fromMemoryCache && c0.fromMemoryCache && c1.fromMemoryCache
+                    fromBinaryArchive = fromBinaryArchive || c0.fromBinaryArchive || c1.fromBinaryArchive
+                    classKernels.append(.init(
+                        label: pfx, stage0: c0.pipeline, stage1: c1.pipeline,
+                        offsetsBuffer: offBuf, instanceCount: offs.count, dofsPerArt: ndA))
+                } else {
+                    guard let artTape = cpuRef.traceArticulationMetalDynamics(art: repArt),
+                          artTape.outputCount > 0
+                    else {
+                        if opts.mode == .automatic {
+                            return try makeFallbackReport(
+                                cacheHash: cacheHash,
+                                rationale: "traceArticulationMetalDynamics declined articulation \(repArt); falling back")
+                        }
+                        throw SteelCompilationError.traceFailed("traceArticulationMetalDynamics returned nil")
+                    }
+                    let st = artTape.stats
+                    totalNodesSum += st.totalNodes
+                    totalInputs += st.inputNodes
+                    totalOutputs += st.outputCount
+                    maxPeakLive = max(maxPeakLive, st.peakLiveValues)
+                    maxSchedPeakLive = max(maxSchedPeakLive, st.scheduledPeakLiveValues)
+
+                    let fnName = "steel_art_dyn_\(String(format: "%08llx", combinedHash & 0xffff_ffff))"
+                    let c0 = try cache.pipeline(
+                        device: device,
+                        cacheHash: combinedHash ^ 0x7172_7374_0000_0001,
+                        functionName: fnName,
+                        source: {
+                            artTape.emitMetalArticulationDynamicsKernel(
+                                kernelName: fnName,
+                                coordCountWorld: nq, dofCountWorld: nd,
+                                bodyCountWorld: nbPerWorld, artCountWorld: naPerWorld,
+                                lStrideWorld: lStrideWorld)
+                        },
+                        cacheDirectory: opts.cacheDirectory)
+                    compileSec += c0.compileSeconds
+                    fromMemoryCache = fromMemoryCache && c0.fromMemoryCache
+                    fromBinaryArchive = fromBinaryArchive || c0.fromBinaryArchive
+                    classKernels.append(.init(
+                        label: fnName, stage0: c0.pipeline, stage1: nil,
+                        offsetsBuffer: offBuf, instanceCount: offs.count, dofsPerArt: ndA))
+                }
+            }
+            traceSec = CFAbsoluteTimeGetCurrent() - tTrace0
+            stats = SteelTraceTapeStats(
+                totalNodes: totalNodesSum, inputNodes: totalInputs, outputCount: totalOutputs,
+                peakLiveValues: maxPeakLive, scheduledPeakLiveValues: maxSchedPeakLive)
+            dynamicsEncoder = SteelMetalCompiledArticulationDynamicsEncoder(
+                label: "steel_art_dyn_classes_\(classKernels.count)",
+                articulationsPerWorld: naPerWorld,
+                bodiesPerWorld: nbPerWorld,
+                coordsPerWorld: nq,
+                dofsPerWorld: nd,
+                classes: classKernels)
+            } else {
+                traceSec = CFAbsoluteTimeGetCurrent() - tTrace0
+            }
+        } else if compileDynamicsStage {
+            let tTrace0 = CFAbsoluteTimeGetCurrent()
+            guard let dynTape = cpuRef.traceWorldMetalDynamics(world: 0),
+                  dynTape.outputCount > 0
+            else {
+                if opts.mode == .automatic {
+                    return try makeFallbackReport(
+                        cacheHash: cacheHash,
+                        rationale: "traceWorldMetalDynamics declined model; falling back to general solver")
+                }
+                throw SteelCompilationError.traceFailed("traceWorldMetalDynamics returned nil")
+            }
+            traceSec = CFAbsoluteTimeGetCurrent() - tTrace0
+            stats = dynTape.stats
+            let fnName = "steel_compiled_dyn_\(String(format: "%08llx", cacheHash & 0xffff_ffff))"
+            let cached = try cache.pipeline(
+                device: device,
+                cacheHash: cacheHash ^ 0x5555_6666_7777_8888,
+                functionName: fnName,
+                source: {
+                    dynTape.emitMetalDynamicsKernel(kernelName: fnName)
+                },
+                cacheDirectory: opts.cacheDirectory)
+            compileSec = cached.compileSeconds
+            fromMemoryCache = cached.fromMemoryCache
+            fromBinaryArchive = cached.fromBinaryArchive
+            dynamicsEncoder = SteelMetalCompiledDynamicsEncoder(
+                label: fnName,
+                metalSource: cached.source,
+                nodeCount: stats.totalNodes,
+                articulationsPerWorld: naPerWorld,
+                bodiesPerWorld: nbPerWorld,
+                coordsPerWorld: nq,
+                dofsPerWorld: nd,
+                pipeline: cached.pipeline)
         }
-        let traceSec = CFAbsoluteTimeGetCurrent() - tTrace0
-        let stats = dynTape.stats
-        let fnName = "steel_compiled_dyn_\(String(format: "%08llx", cacheHash & 0xffff_ffff))"
 
-        let cached = try cache.pipeline(
-            device: device,
-            cacheHash: cacheHash ^ 0x5555_6666_7777_8888,
-            functionName: fnName,
-            source: {
-                dynTape.emitMetalDynamicsKernel(kernelName: fnName)
-            },
-            cacheDirectory: opts.cacheDirectory)
+        // Optionally compile static ancestor-tree sparse `steel_response` and optimal-lane `steel_gs_solve`
+        // for medium/high-DOF contact-rich models (zero change to collision math).
+        var specResponsePipeline: MTLComputePipelineState? = nil
+        var specGsSolve: SteelMetalCompiledGsSolve? = nil
+        var sparseResponseHeader = ""
+        if let makeConstraintLib = self.makeSpecializedConstraintLibrary,
+           !isHeterogeneousWorlds && !currentUsesCompactRows
+        {
+            let wantsSparseResp = (maxArtNd >= 12 && maxArtNd <= 48)
+            var targetLanes = currentWorldLanes
+            var targetLambdaBytes = 0
+            if currentSerialWorldDofs == 0 && currentColorGroups == 1 && currentFactorRows
+                && currentWorldLanes == 32 && model.worldCount >= 32
+            {
+                // Most contact/joint rows involve a single limb (ancestor depth <= longestFactorRow / 2);
+                // packing 2 worlds per SIMDgroup (16 lanes/world) doubles GPU solve parallelism up to
+                // 32-entry factor rows, and 4 worlds/SIMDgroup (8 lanes) wins when <= 8 entries.
+                let cand: Int
+                if currentLongestFactorRow <= 8 && model.worldCount >= 64 {
+                    cand = 8
+                } else if currentLongestFactorRow <= 32 {
+                    cand = 16
+                } else {
+                    cand = 32
+                }
+                if cand < 32 {
+                    let perWorldBase = ((currentMaxWorldDofs * 4 + 15) / 16) * 16 + currentClosureScratchBytes
+                    let worldsPerSimd = 32 / cand
+                    if perWorldBase * worldsPerSimd <= device.maxThreadgroupMemoryLength {
+                        let remaining = device.maxThreadgroupMemoryLength / worldsPerSimd - perWorldBase
+                        let cachedRowLimit = max(remaining / 16, 0) * 4
+                        let newLamBytes = capacity.maxRowsPerWorld <= cachedRowLimit
+                            ? ((capacity.maxRowsPerWorld * 4 + 15) / 16) * 16 : 0
+                        if newLamBytes > 0 {
+                            targetLanes = cand
+                            targetLambdaBytes = newLamBytes
+                        }
+                    }
+                }
+            }
+            if wantsSparseResp {
+                sparseResponseHeader = cpuRef.emitMetalSparseResponseHelpers(world: 0)
+            }
+            let wantsSpecGs = (targetLanes != currentWorldLanes)
+            if !sparseResponseHeader.isEmpty || wantsSpecGs {
+                let tSpec0 = CFAbsoluteTimeGetCurrent()
+                if let specLib = try? makeConstraintLib(
+                    sparseResponseHeader,
+                    wantsSpecGs ? targetLanes : nil,
+                    wantsSpecGs ? (targetLambdaBytes == 0) : nil)
+                {
+                    if !sparseResponseHeader.isEmpty,
+                       let respFn = specLib.makeFunction(name: "steel_response"),
+                       let respPso = try? device.makeComputePipelineState(function: respFn)
+                    {
+                        specResponsePipeline = respPso
+                    }
+                    if wantsSpecGs,
+                       let gsFn = specLib.makeFunction(name: "steel_gs_solve"),
+                       let gsPso = try? device.makeComputePipelineState(function: gsFn)
+                    {
+                        specGsSolve = SteelMetalCompiledGsSolve(
+                            label: "steel_gs_solve_L\(targetLanes)",
+                            pipeline: gsPso,
+                            worldLanes: targetLanes,
+                            cooperativeLambdaBytes: targetLambdaBytes)
+                    }
+                }
+                compileSec += CFAbsoluteTimeGetCurrent() - tSpec0
+            }
+        }
 
-        let encoder = SteelMetalCompiledDynamicsEncoder(
-            label: fnName,
-            metalSource: cached.source,
-            nodeCount: stats.totalNodes,
-            articulationsPerWorld: singleModel.articulationCount,
-            bodiesPerWorld: singleModel.bodyCount,
-            coordsPerWorld: nq,
-            dofsPerWorld: nd,
-            pipeline: cached.pipeline)
+        if dynamicsEncoder == nil && specResponsePipeline == nil && specGsSolve == nil {
+            return try makeFallbackReport(
+                cacheHash: cacheHash,
+                rationale: "no profitable dynamics or constraint specialization available; falling back to general solver")
+        }
 
         var verPassed: Bool? = nil
         var verErr: Float? = nil
@@ -1104,30 +1531,39 @@ extension SteelMetalSolver {
                 solverOptions: self.options,
                 gravity: self.gravity,
                 dt: opts.verifyDT,
-                encoder: encoder)
+                encoder: dynamicsEncoder,
+                sparseResponseHeader: specResponsePipeline != nil ? sparseResponseHeader : "")
             verErr = err
             verPassed = err.isFinite && err <= opts.verifyTolerance
             if verPassed == false {
                 if opts.allowFallbackOnVerificationFailure {
                     return try makeFallbackReport(
                         cacheHash: cacheHash,
-                        fromMemoryCache: cached.fromMemoryCache,
-                        fromBinaryArchive: cached.fromBinaryArchive,
+                        fromMemoryCache: fromMemoryCache,
+                        fromBinaryArchive: fromBinaryArchive,
                         traceSeconds: traceSec,
-                        compileSeconds: cached.compileSeconds,
+                        compileSeconds: compileSec,
                         stats: stats,
                         verificationPassed: false,
                         verificationMaxError: err,
-                        rationale: "dynamics differential verification failed (maxError=\(err) > \(opts.verifyTolerance)); kept general solver")
+                        rationale: "dynamics/response differential verification failed (maxError=\(err) > \(opts.verifyTolerance)); kept general solver")
                 }
                 throw SteelCompilationError.verificationFailed(maxError: err, tolerance: opts.verifyTolerance)
             }
         }
 
+        // Ensure out-of-sparsity entries of `bL` are zeroed once since sparse-L kernels skip 0.0f stores.
+        if dynamicsEncoder != nil {
+            self.zeroFactorBuffer()
+        }
+
         let hooks = SteelMetalSpecializationHooks(
-            dynamicsEncoder: encoder,
+            dynamicsEncoder: dynamicsEncoder,
+            responsePipeline: specResponsePipeline,
+            gsSolveSpecialization: specGsSolve,
             expectedModelRevision: bakedRevision,
-            expectedDynamicsOptions: SteelMetalDynamicsOptionsStamp(options: self.options))
+            expectedDynamicsOptions: SteelMetalDynamicsOptionsStamp(options: self.options),
+            expectedConstraintOptions: SteelMetalConstraintOptionsStamp(options: self.options))
         if let installOnResident {
             try installOnResident(hooks)
             self.compiledFullStepHook = nil
@@ -1141,10 +1577,10 @@ extension SteelMetalSolver {
             strategy: .dynamicsStage1TPerWorld,
             injected: true,
             cacheHash: cacheHash,
-            fromMemoryCache: cached.fromMemoryCache,
-            fromBinaryArchive: cached.fromBinaryArchive,
+            fromMemoryCache: fromMemoryCache,
+            fromBinaryArchive: fromBinaryArchive,
             traceSeconds: traceSec,
-            compileSeconds: cached.compileSeconds,
+            compileSeconds: compileSec,
             stats: stats,
             verificationPassed: verPassed,
             verificationMaxError: verErr,
@@ -1227,7 +1663,8 @@ extension SteelMetalSolver {
         solverOptions: SteelOptions,
         gravity: F3,
         dt: Float,
-        encoder: SteelMetalCompiledDynamicsEncoder
+        encoder: (any SteelMetalDynamicsEncoder)?,
+        sparseResponseHeader: String = ""
     ) throws -> Float {
         let verifyConfig = SteelSolverConfiguration(
             solveMode: self.configuration.solveMode,
@@ -1248,10 +1685,21 @@ extension SteelMetalSolver {
             contactStorage: .compatible)
         refMetal.gravity = gravity
         testMetal.gravity = gravity
+        testMetal.zeroFactorBuffer()
+        var testRespPso: MTLComputePipelineState? = nil
+        if !sparseResponseHeader.isEmpty,
+           let makeTestLib = testMetal.makeSpecializedConstraintLibrary,
+           let lib = try? makeTestLib(sparseResponseHeader, nil, nil),
+           let fn = lib.makeFunction(name: "steel_response")
+        {
+            testRespPso = try? device.makeComputePipelineState(function: fn)
+        }
         testMetal.specializationHooks = SteelMetalSpecializationHooks(
             dynamicsEncoder: encoder,
+            responsePipeline: testRespPso,
             expectedModelRevision: testMetal.currentModelRevision,
-            expectedDynamicsOptions: SteelMetalDynamicsOptionsStamp(options: solverOptions))
+            expectedDynamicsOptions: SteelMetalDynamicsOptionsStamp(options: solverOptions),
+            expectedConstraintOptions: SteelMetalConstraintOptionsStamp(options: solverOptions))
 
         var worst: Float = 0
         for st0 in [SteelState(model: singleModel), makePerturbedState(model: singleModel)] {
@@ -1259,8 +1707,15 @@ extension SteelMetalSolver {
             testMetal.upload(st0, resetSolverHistory: true)
             try refMetal.run(steps: 1, dt: dt)
             try testMetal.run(steps: 1, dt: dt)
-            guard testMetal.lastStepUsedSpecializedDynamics else {
-                return .infinity
+            if encoder != nil {
+                guard testMetal.lastStepUsedSpecializedDynamics else {
+                    return .infinity
+                }
+            }
+            if testRespPso != nil {
+                guard testMetal.lastStepUsedSpecializedResponse else {
+                    return .infinity
+                }
             }
 
             var refOut = st0

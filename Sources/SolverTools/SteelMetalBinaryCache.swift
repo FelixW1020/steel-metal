@@ -39,7 +39,7 @@ public struct SteelMetalCachedPipeline {
 public final class SteelMetalBinaryCache: @unchecked Sendable {
     public static let shared = SteelMetalBinaryCache()
 
-    private static let cacheSchemaVersion = "v3"
+    private static let cacheSchemaVersion = "v4"
 
     private struct MemoryEntry {
         let pipeline: MTLComputePipelineState

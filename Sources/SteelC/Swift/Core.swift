@@ -858,11 +858,17 @@ final class SteelSimulation {
     var lastStepUsedCompiled: Bool {
         switch backend {
         case .serial(let serial, _):
-            return serial.lastRunUsedSpecializedFullStep || serial.lastStepUsedSpecializedDynamics
+            return serial.lastRunUsedSpecializedFullStep
+                || serial.lastStepUsedSpecializedDynamics
+                || serial.lastStepUsedSpecializedResponse
+                || serial.lastStepUsedSpecializedGsSolve
         case .batched(let batched, _):
             guard batched.buckets.count == 1 && batched.unifiedState.isZeroCopyAlias else { return false }
             let r = batched.buckets[0].residentSolver
-            return r.lastRunUsedSpecializedFullStep || r.lastStepUsedSpecializedDynamics
+            return r.lastRunUsedSpecializedFullStep
+                || r.lastStepUsedSpecializedDynamics
+                || r.lastStepUsedSpecializedResponse
+                || r.lastStepUsedSpecializedGsSolve
         case .colored:
             return false
         case .cpu(let cpu):

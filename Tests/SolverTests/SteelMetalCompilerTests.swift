@@ -1354,4 +1354,107 @@ final class SteelMetalCompilerTests: XCTestCase {
         XCTAssertLessThan(maxDiff(compClosureOut.q, refClosureOut.q), 5e-4)
         XCTAssertLessThan(maxDiff(compClosureOut.qd, refClosureOut.qd), 2e-3)
     }
+
+    func testMultiArticulationClassDynamicsAndSparseResponseGsSolveParity() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("No Metal device") }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("steel-compiler-multiart-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cache = SteelMetalBinaryCache()
+        let dt: Float = 1.0 / 240.0
+
+        // 1. Multi-articulation world (6 identical 6-DOF free boxes = 36 DOFs > 28) auto-compiles
+        //    via per-articulation-class parallel dynamics and optimal-lane steel_gs_solve!
+        var boxArts: [SteelArticulation] = []
+        for i in 0..<6 {
+            let body = SteelBody(
+                mass: 1.0,
+                inertia: F3(0.02, 0.02, 0.02),
+                com: .zero,
+                shape: .box(F3(0.1, 0.1, 0.1)),
+                friction: 0.6,
+                restitution: 0.1)
+            let joint = SteelJoint(
+                type: .free,
+                parent: -1,
+                child: 0,
+                parentAnchor: .identity,
+                childAnchor: .identity,
+                axis: F3(0, 0, 1))
+            boxArts.append(SteelArticulation(bodies: [body], joints: [joint]))
+            _ = i
+        }
+        var boxModel = SteelModel(
+            articulations: boxArts,
+            worlds: 32,
+            gravity: F3(0, 0, -9.81),
+            allowWorldRootForest: true)
+        boxModel.groundEnabled = true
+        for w in 0..<32 {
+            let qBase = w * (6 * 7)
+            for i in 0..<6 {
+                boxModel.initialQ[qBase + i * 7 + 2] = 0.12 + Float(i) * 0.22
+                boxModel.initialQ[qBase + i * 7 + 6] = 1.0
+            }
+        }
+        var opt = SteelOptions()
+        opt.iterations = 10
+        let refBoxes = try SteelMetalSolver(model: boxModel, options: opt)
+        let compBoxes = try SteelMetalSolver(model: boxModel, options: opt)
+        let repBoxes = try compBoxes.compile(options: SteelCompilationOptions(
+            mode: .automatic,
+            verifyOnFirstBake: true,
+            verifyTolerance: 2e-3,
+            cacheDirectory: tempDir,
+            allowFallbackOnVerificationFailure: false,
+            binaryCache: cache))
+        XCTAssertEqual(repBoxes.strategy, .dynamicsStage1TPerWorld)
+        XCTAssertTrue(repBoxes.injected)
+        XCTAssertEqual(repBoxes.verificationPassed, true)
+
+        let stBoxes = SteelState(model: boxModel)
+        refBoxes.upload(stBoxes, resetSolverHistory: true)
+        compBoxes.upload(stBoxes, resetSolverHistory: true)
+        try refBoxes.run(steps: 12, dt: dt)
+        try compBoxes.run(steps: 12, dt: dt)
+        XCTAssertTrue(compBoxes.lastStepUsedSpecializedDynamics)
+        XCTAssertTrue(compBoxes.lastStepUsedSpecializedGsSolve)
+
+        var refBoxOut = SteelState(model: boxModel)
+        var compBoxOut = SteelState(model: boxModel)
+        refBoxes.download(into: &refBoxOut)
+        compBoxes.download(into: &compBoxOut)
+        XCTAssertLessThan(maxDiff(compBoxOut.q, refBoxOut.q), 5e-4)
+        XCTAssertLessThan(maxDiff(compBoxOut.qd, refBoxOut.qd), 2e-3)
+
+        // 2. Branched 12-DOF biped (W=32, ground contacts) activates compiled dynamics + sparse steel_response.
+        let biped = makeFreeBipedModel(worlds: 32, groundEnabled: true)
+        let refBiped = try SteelMetalSolver(model: biped, options: opt)
+        let compBiped = try SteelMetalSolver(model: biped, options: opt)
+        let repBiped = try compBiped.compile(options: SteelCompilationOptions(
+            mode: .automatic,
+            verifyOnFirstBake: true,
+            verifyTolerance: 2e-3,
+            cacheDirectory: tempDir,
+            allowFallbackOnVerificationFailure: false,
+            binaryCache: cache))
+        XCTAssertEqual(repBiped.strategy, .dynamicsStage1TPerWorld)
+        XCTAssertTrue(repBiped.injected)
+        XCTAssertEqual(repBiped.verificationPassed, true)
+
+        let stBiped = SteelState(model: biped)
+        refBiped.upload(stBiped, resetSolverHistory: true)
+        compBiped.upload(stBiped, resetSolverHistory: true)
+        try refBiped.run(steps: 12, dt: dt)
+        try compBiped.run(steps: 12, dt: dt)
+        XCTAssertTrue(compBiped.lastStepUsedSpecializedDynamics)
+        XCTAssertTrue(compBiped.lastStepUsedSpecializedResponse)
+
+        var refBipedOut = SteelState(model: biped)
+        var compBipedOut = SteelState(model: biped)
+        refBiped.download(into: &refBipedOut)
+        compBiped.download(into: &compBipedOut)
+        XCTAssertLessThan(maxDiff(compBipedOut.q, refBipedOut.q), 5e-4)
+        XCTAssertLessThan(maxDiff(compBipedOut.qd, refBipedOut.qd), 2e-3)
+    }
 }

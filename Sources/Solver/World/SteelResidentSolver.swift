@@ -97,6 +97,10 @@ public final class SteelResidentSolver {
     public private(set) var lastRunUsedSpecializedFullStep = false
     /// True when the most recent substep executed an injected `SteelMetalDynamicsEncoder`.
     public var lastStepUsedSpecializedDynamics: Bool { solver.lastStepUsedSpecializedDynamics }
+    /// True when the most recent substep executed an injected specialized `steel_response` pipeline.
+    public var lastStepUsedSpecializedResponse: Bool { solver.lastStepUsedSpecializedResponse }
+    /// True when the most recent substep executed an injected specialized `steel_gs_solve` pipeline.
+    public var lastStepUsedSpecializedGsSolve: Bool { solver.lastStepUsedSpecializedGsSolve }
     /// True when an external GPU contact producer is attached.
     public var hasExternalContactProducer: Bool { producer != nil }
     /// Package-internal read-only access for `SolverTools` without coupling `Solver` to it.
@@ -1434,6 +1438,8 @@ public final class SteelResidentSolver {
             var producerEncoded = false
             lastRunUsedSpecializedFullStep = false
             solver.lastStepUsedSpecializedDynamics = false
+            solver.lastStepUsedSpecializedResponse = false
+            solver.lastStepUsedSpecializedGsSolve = false
             let activeFullStep = solver.canUseSpecializedFullStep
                 ? specializationHooks?.activeFullStepEncoder(
                     modelRevision: solver.modelRevision, options: solver.options)

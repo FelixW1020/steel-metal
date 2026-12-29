@@ -65,6 +65,10 @@ struct steel_ref_staged_dynamics {
     StagedDynamicsPlan plan;
 };
 
+struct steel_ref_staged_art_metal {
+    StagedArticulationMetalDynamics plan;
+};
+
 namespace {
 
 struct StageHookSlot {
@@ -609,6 +613,151 @@ size_t steel_ref_tape_emit_metal_full_step_kernel(
         const std::string name = (kernel_name != nullptr && kernel_name[0] != '\0')
             ? std::string(kernel_name) : std::string("steel_baked_full_step");
         const std::string code = emit_metal_full_step_kernel(tape->tape, name);
+        return copy_string_out(code, out_buf, out_buf_cap);
+    } catch (...) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
+    }
+}
+
+uint64_t steel_ref_solver_articulation_metal_hash(
+    const steel_ref_solver* solver,
+    int32_t art
+) {
+    if (solver == nullptr || !solver->impl) return 0ULL;
+    try {
+        return compute_articulation_metal_hash(solver->impl->model(), solver->impl->options(), art);
+    } catch (...) {
+        return 0ULL;
+    }
+}
+
+steel_ref_tape* steel_ref_solver_trace_articulation_metal_dynamics(
+    const steel_ref_solver* solver,
+    int32_t art
+) {
+    if (solver == nullptr || !solver->impl) return nullptr;
+    try {
+        TraceTape tape = trace_articulation_metal_dynamics(solver->impl->model(), solver->impl->options(), art);
+        if (tape.outputs().empty()) return nullptr;
+        auto* out = new steel_ref_tape();
+        out->tape = std::move(tape);
+        return out;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+size_t steel_ref_tape_emit_metal_articulation_dynamics_kernel(
+    const steel_ref_tape* tape,
+    const char* kernel_name,
+    uint32_t nq_world,
+    uint32_t nd_world,
+    uint32_t nb_world,
+    uint32_t na_world,
+    uint32_t l_stride_world,
+    char* out_buf,
+    size_t out_buf_cap
+) {
+    if (tape == nullptr) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
+    }
+    try {
+        const std::string name = (kernel_name != nullptr && kernel_name[0] != '\0')
+            ? std::string(kernel_name) : std::string("steel_baked_art_dyn");
+        const std::string code = emit_metal_articulation_dynamics_kernel(
+            tape->tape, name, nq_world, nd_world, nb_world, na_world, l_stride_world);
+        return copy_string_out(code, out_buf, out_buf_cap);
+    } catch (...) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
+    }
+}
+
+steel_ref_staged_art_metal* steel_ref_solver_trace_articulation_metal_staged_dynamics(
+    const steel_ref_solver* solver,
+    int32_t art
+) {
+    if (solver == nullptr || !solver->impl) return nullptr;
+    try {
+        StagedArticulationMetalDynamics plan =
+            trace_articulation_metal_staged_dynamics(solver->impl->model(), solver->impl->options(), art);
+        if (plan.stage0_fk_id_crba.outputs().empty() || plan.stage1_cholesky_predict.outputs().empty()) {
+            return nullptr;
+        }
+        auto* out = new steel_ref_staged_art_metal();
+        out->plan = std::move(plan);
+        return out;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+size_t steel_ref_staged_art_metal_emit(
+    const steel_ref_staged_art_metal* plan,
+    const char* prefix,
+    uint32_t nq_world,
+    uint32_t nd_world,
+    uint32_t nb_world,
+    uint32_t na_world,
+    uint32_t l_stride_world,
+    char* out_buf,
+    size_t out_buf_cap
+) {
+    if (plan == nullptr) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
+    }
+    try {
+        const std::string pfx = (prefix != nullptr && prefix[0] != '\0')
+            ? std::string(prefix) : std::string("steel_staged_art");
+        const std::string code = emit_metal_articulation_staged_dynamics_kernels(
+            plan->plan, pfx, nq_world, nd_world, nb_world, na_world, l_stride_world);
+        return copy_string_out(code, out_buf, out_buf_cap);
+    } catch (...) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
+    }
+}
+
+void steel_ref_staged_art_metal_stats(
+    const steel_ref_staged_art_metal* plan,
+    steel_ref_tape_stats* out_stage0_stats,
+    steel_ref_tape_stats* out_stage1_stats,
+    int32_t* out_hnz_count
+) {
+    if (out_stage0_stats != nullptr) *out_stage0_stats = steel_ref_tape_stats{};
+    if (out_stage1_stats != nullptr) *out_stage1_stats = steel_ref_tape_stats{};
+    if (out_hnz_count != nullptr) *out_hnz_count = 0;
+    if (plan == nullptr) return;
+    if (out_stage0_stats != nullptr) {
+        *out_stage0_stats = to_c_tape_stats(compute_tape_stats(plan->plan.stage0_fk_id_crba));
+    }
+    if (out_stage1_stats != nullptr) {
+        *out_stage1_stats = to_c_tape_stats(compute_tape_stats(plan->plan.stage1_cholesky_predict));
+    }
+    if (out_hnz_count != nullptr) {
+        *out_hnz_count = static_cast<int32_t>(plan->plan.h_l_indices.size());
+    }
+}
+
+void steel_ref_staged_art_metal_destroy(steel_ref_staged_art_metal* plan) {
+    delete plan;
+}
+
+size_t steel_ref_solver_emit_metal_sparse_response_helpers(
+    const steel_ref_solver* solver,
+    int32_t world,
+    char* out_buf,
+    size_t out_buf_cap
+) {
+    if (solver == nullptr || !solver->impl) {
+        clear_string_out(out_buf, out_buf_cap);
+        return 0u;
+    }
+    try {
+        const std::string code = emit_metal_sparse_response_helpers(solver->impl->model(), world);
         return copy_string_out(code, out_buf, out_buf_cap);
     } catch (...) {
         clear_string_out(out_buf, out_buf_cap);

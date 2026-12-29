@@ -114,6 +114,27 @@ public struct SteelTraceTapeStats: Sendable, Equatable {
         peakLiveValues = Int(c.peak_live_values)
         scheduledPeakLiveValues = Int(c.scheduled_peak_live_values)
     }
+
+    init(
+        totalNodes: Int,
+        inputNodes: Int = 0,
+        outputCount: Int = 0,
+        peakLiveValues: Int = 0,
+        scheduledPeakLiveValues: Int = 0
+    ) {
+        self.totalNodes = totalNodes
+        self.arithNodes = 0
+        self.transNodes = 0
+        self.selectNodes = 0
+        self.inputNodes = inputNodes
+        self.constNodes = 0
+        self.outputCount = outputCount
+        self.loopCount = 0
+        self.callCount = 0
+        self.loopBodyNodes = 0
+        self.peakLiveValues = peakLiveValues
+        self.scheduledPeakLiveValues = scheduledPeakLiveValues
+    }
 }
 
 /// Strategy chosen by the deterministic compilation profitability model.
@@ -210,6 +231,67 @@ public final class SteelTraceTape {
                 steel_ref_tape_emit_metal_world_dynamics(
                     ptr, pfxPtr, Int32(coordCount), Int32(dofCount),
                     Int32(bodyCount), Int32(lnzCount), scheduleLiveRange, buf, cap)
+            }
+        }
+    }
+
+    /// Emit a per-articulation-class parallel Metal dynamics kernel (`buffer(0..15)` ABI).
+    public func emitMetalArticulationDynamicsKernel(
+        kernelName: String = "steel_baked_art_dyn",
+        coordCountWorld: Int,
+        dofCountWorld: Int,
+        bodyCountWorld: Int,
+        artCountWorld: Int,
+        lStrideWorld: Int
+    ) -> String {
+        kernelName.withCString { namePtr in
+            readCString { buf, cap in
+                steel_ref_tape_emit_metal_articulation_dynamics_kernel(
+                    ptr, namePtr,
+                    UInt32(coordCountWorld), UInt32(dofCountWorld),
+                    UInt32(bodyCountWorld), UInt32(artCountWorld),
+                    UInt32(lStrideWorld), buf, cap)
+            }
+        }
+    }
+}
+
+/// 2-stage in-place fissioned Metal dynamics plan for a single articulation class
+/// (`stage0: FK+ID+Tau+CRBA -> H_nz in L, tau in vHat`, `stage1: SparseReverseChol+Predictor`).
+public final class SteelStagedArticulationMetalPlan {
+    let ptr: OpaquePointer
+
+    init(_ ptr: OpaquePointer) {
+        self.ptr = ptr
+    }
+
+    deinit {
+        steel_ref_staged_art_metal_destroy(ptr)
+    }
+
+    public var summary: (stage0: SteelTraceTapeStats, stage1: SteelTraceTapeStats, hnzCount: Int) {
+        var s0 = steel_ref_tape_stats()
+        var s1 = steel_ref_tape_stats()
+        var hnz: Int32 = 0
+        steel_ref_staged_art_metal_stats(ptr, &s0, &s1, &hnz)
+        return (SteelTraceTapeStats(s0), SteelTraceTapeStats(s1), Int(hnz))
+    }
+
+    public func emitMetal(
+        prefix: String = "steel_staged_art",
+        coordCountWorld: Int,
+        dofCountWorld: Int,
+        bodyCountWorld: Int,
+        artCountWorld: Int,
+        lStrideWorld: Int
+    ) -> String {
+        prefix.withCString { pfxPtr in
+            readCString { buf, cap in
+                steel_ref_staged_art_metal_emit(
+                    ptr, pfxPtr,
+                    UInt32(coordCountWorld), UInt32(dofCountWorld),
+                    UInt32(bodyCountWorld), UInt32(artCountWorld),
+                    UInt32(lStrideWorld), buf, cap)
             }
         }
     }
@@ -334,6 +416,30 @@ extension SteelCPUSolver {
     ) -> UInt64 {
         var c = config.toC()
         return steel_ref_solver_world_compilation_hash(refSolver, Int32(world), &c)
+    }
+
+    /// Deterministic 64-bit morphology & dynamics hash for a single articulation `art`.
+    public func articulationMetalHash(art: Int) -> UInt64 {
+        steel_ref_solver_articulation_metal_hash(refSolver, Int32(art))
+    }
+
+    /// Trace single articulation `art`'s Metal dynamics stage (1 thread per articulation instance).
+    public func traceArticulationMetalDynamics(art: Int) -> SteelTraceTape? {
+        steel_ref_solver_trace_articulation_metal_dynamics(refSolver, Int32(art))
+            .map(SteelTraceTape.init)
+    }
+
+    /// Trace single articulation `art`'s in-place 2-stage fissioned Metal dynamics plan.
+    public func traceArticulationMetalStagedDynamics(art: Int) -> SteelStagedArticulationMetalPlan? {
+        steel_ref_solver_trace_articulation_metal_staged_dynamics(refSolver, Int32(art))
+            .map(SteelStagedArticulationMetalPlan.init)
+    }
+
+    /// Emit static ancestor-tree sparse solve helpers for `Solver.metal`'s `steel_response`.
+    public func emitMetalSparseResponseHelpers(world: Int = 0) -> String {
+        readCString { buf, cap in
+            steel_ref_solver_emit_metal_sparse_response_helpers(refSolver, Int32(world), buf, cap)
+        }
     }
 
     /// Evaluate the deterministic compilation profitability model for this solver.

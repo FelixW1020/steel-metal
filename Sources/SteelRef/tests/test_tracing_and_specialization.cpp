@@ -2951,6 +2951,90 @@ void test_mimic_and_closure_compilation() {
     CHECK(!dyn_tape.outputs().empty());
 }
 
+void test_articulation_class_staged_and_sparse_response_codegen() {
+    std::printf("Running test_articulation_class_staged_and_sparse_response_codegen...\n");
+    const ModelData tree = build_30dof_branched_tree();
+    Options opt;
+    const float dt = 1.0f / 240.0f;
+
+    // 1. Per-articulation Metal hash determinism and sensitivity to mass change.
+    const uint64_t h0 = compute_articulation_metal_hash(tree, opt, 0);
+    CHECK(h0 != 0ULL);
+    ModelData tree_heavy = tree;
+    tree_heavy.body_mass[0] *= 2.0f;
+    CHECK(compute_articulation_metal_hash(tree_heavy, opt, 0) != h0);
+
+    // 2. Per-articulation single-stage and 2-stage in-place fission parity on 30-DOF branched tree.
+    const TraceTape art_tape = trace_articulation_metal_dynamics(tree, opt, 0);
+    CHECK(!art_tape.outputs().empty());
+    const std::string art_msl = emit_metal_articulation_dynamics_kernel(
+        art_tape, "test_art30",
+        static_cast<uint32_t>(tree.coord_count), static_cast<uint32_t>(tree.dof_count),
+        static_cast<uint32_t>(tree.body_count), static_cast<uint32_t>(tree.articulation_count),
+        static_cast<uint32_t>(tree.dof_count * tree.dof_count));
+    CHECK(art_msl.find("SteelArtInstanceOffsets") != std::string::npos);
+
+    const StagedArticulationMetalDynamics staged = trace_articulation_metal_staged_dynamics(tree, opt, 0);
+    CHECK(!staged.stage0_fk_id_crba.outputs().empty());
+    CHECK(!staged.stage1_cholesky_predict.outputs().empty());
+    // Branched 4-limb 30-DOF tree has far fewer structural nonzeros than dense 30*31/2 = 465!
+    CHECK(staged.h_l_indices.size() < 300u);
+    const std::string staged_msl = emit_metal_articulation_staged_dynamics_kernels(
+        staged, "test_staged30",
+        static_cast<uint32_t>(tree.coord_count), static_cast<uint32_t>(tree.dof_count),
+        static_cast<uint32_t>(tree.body_count), static_cast<uint32_t>(tree.articulation_count),
+        static_cast<uint32_t>(tree.dof_count * tree.dof_count));
+    CHECK(staged_msl.find("test_staged30_stage0") != std::string::npos);
+    CHECK(staged_msl.find("test_staged30_stage1") != std::string::npos);
+
+    // Evaluate both single-stage and 2-stage tapes on the same input and check exact parity!
+    const int32_t nd = tree.dof_count;
+    const int32_t nb = tree.body_count;
+    const float grav[3] = {tree.gravity.x, tree.gravity.y, tree.gravity.z};
+    const float dt_arr[1] = {dt};
+    std::vector<float> zero_nd(static_cast<size_t>(nd), 0.0f);
+    std::vector<float> rad_nb(static_cast<size_t>(nb), 0.1f);
+    const float* ins8[8] = {
+        tree.initial_q.data(), tree.initial_qd.data(), tree.initial_target_pos.data(),
+        tree.initial_target_vel.data(), zero_nd.data(), grav, dt_arr, rad_nb.data()
+    };
+
+    std::vector<float> bq_a(static_cast<size_t>(8 * nb)), bc_a(static_cast<size_t>(4 * nb));
+    std::vector<float> ao_a(4), js_a(static_cast<size_t>(6 * nd)), qdw_a(static_cast<size_t>(nd));
+    std::vector<float> vh_a(static_cast<size_t>(nd)), l_a(static_cast<size_t>(nd * nd));
+    std::vector<float> sp_a(static_cast<size_t>(nb)), mo_a(static_cast<size_t>(6 * nb));
+    float* outs_a[9] = {bq_a.data(), bc_a.data(), ao_a.data(), js_a.data(), qdw_a.data(),
+                        vh_a.data(), l_a.data(), sp_a.data(), mo_a.data()};
+    art_tape.evaluate(ins8, outs_a);
+
+    std::vector<float> bq_s(static_cast<size_t>(8 * nb)), bc_s(static_cast<size_t>(4 * nb));
+    std::vector<float> ao_s(4), js_s(static_cast<size_t>(6 * nd)), qdw_s(static_cast<size_t>(nd));
+    std::vector<float> tau_s(static_cast<size_t>(nd)), hnz_s(staged.h_l_indices.size());
+    std::vector<float> sp_s(static_cast<size_t>(nb)), mo_s(static_cast<size_t>(6 * nb));
+    float* outs_s0[9] = {bq_s.data(), bc_s.data(), ao_s.data(), js_s.data(), qdw_s.data(),
+                         tau_s.data(), hnz_s.data(), sp_s.data(), mo_s.data()};
+    staged.stage0_fk_id_crba.evaluate(ins8, outs_s0);
+
+    const float* ins_s1[5] = {hnz_s.data(), tau_s.data(), qdw_s.data(), bq_s.data(), dt_arr};
+    std::vector<float> lnz_s(staged.h_l_indices.size()), vh_s(static_cast<size_t>(nd));
+    float* outs_s1[2] = {lnz_s.data(), vh_s.data()};
+    staged.stage1_cholesky_predict.evaluate(ins_s1, outs_s1);
+
+    for (int32_t d = 0; d < nd; ++d) {
+        CHECK_NEAR(vh_s[static_cast<size_t>(d)], vh_a[static_cast<size_t>(d)], 1e-5);
+    }
+    for (size_t k = 0; k < staged.h_l_indices.size(); ++k) {
+        CHECK_NEAR(lnz_s[k], l_a[staged.h_l_indices[k]], 1e-5);
+    }
+
+    // 3. Static ancestor-tree sparse steel_response helper generation.
+    const std::string resp_hdr = emit_metal_sparse_response_helpers(tree, 0);
+    CHECK(resp_hdr.find("STEEL_COMPILED_SPARSE_RESPONSE 1") != std::string::npos);
+    CHECK(resp_hdr.find("steel_compiled_sparse_backsolve") != std::string::npos);
+    CHECK(resp_hdr.find("steel_compiled_sparse_fwsolve") != std::string::npos);
+    CHECK(resp_hdr.find("steel_compiled_sparse_backsolve_pair") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -2967,6 +3051,7 @@ int main() {
     test_tier3_live_range_scheduler_fission_and_cost_model();
     test_compiler_hardening_regressions();
     test_mimic_and_closure_compilation();
+    test_articulation_class_staged_and_sparse_response_codegen();
 
     std::printf("test_tracing_and_specialization: %d checks passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

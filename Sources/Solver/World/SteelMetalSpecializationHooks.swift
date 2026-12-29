@@ -30,6 +30,49 @@ public struct SteelMetalDynamicsOptionsStamp: Equatable, Sendable {
     }
 }
 
+/// Snapshot of the `SteelOptions` fields that affect compiled constraint-stage pipelines
+/// (`steel_response` and `steel_gs_solve`).
+public struct SteelMetalConstraintOptionsStamp: Equatable, Sendable {
+    public let frictionCoupledMode: UInt32
+    public let nesterovMomentum: Bool
+    public let pinchBlocks: Bool
+    public let contactWarmStart: Bool
+    public let closureWarmStart: Bool
+    public let sleepEnabled: Bool
+    public let predictsContacts: Bool
+
+    public init(options: SteelOptions) {
+        frictionCoupledMode = options.frictionModel.coupledMode
+        nesterovMomentum = options.nesterovMomentum
+        pinchBlocks = options.pinchBlocks
+        contactWarmStart = options.contactWarmStart
+        closureWarmStart = options.closureWarmStart
+        sleepEnabled = options.sleepEnabled
+        predictsContacts = options.speculativeContactGapMax != nil
+    }
+}
+
+/// Compiled `steel_gs_solve` pipeline paired with the optimal SIMD lane width (`8`, `16`, or `32`)
+/// and threadgroup lambda cache sizing selected for the model's static factor-row width.
+public struct SteelMetalCompiledGsSolve {
+    public let label: String
+    public let pipeline: MTLComputePipelineState
+    public let worldLanes: Int
+    public let cooperativeLambdaBytes: Int
+
+    public init(
+        label: String,
+        pipeline: MTLComputePipelineState,
+        worldLanes: Int,
+        cooperativeLambdaBytes: Int
+    ) {
+        self.label = label
+        self.pipeline = pipeline
+        self.worldLanes = worldLanes
+        self.cooperativeLambdaBytes = cooperativeLambdaBytes
+    }
+}
+
 /// Snapshot of every `SteelOptions` field baked into a compiled full-step Metal kernel.
 /// Used by `compiledFullStepHook` to invalidate stale kernels automatically when runtime
 /// options change.
@@ -177,25 +220,48 @@ public protocol SteelMetalFullStepEncoder: AnyObject {
 public struct SteelMetalSpecializationHooks {
     public var dynamicsEncoder: (any SteelMetalDynamicsEncoder)?
     public var fullStepEncoder: (any SteelMetalFullStepEncoder)?
+    /// Optional compiler-specialized `steel_response` pipeline using static ancestor-tree sparsity.
+    public var responsePipeline: MTLComputePipelineState?
+    /// Optional compiler-specialized `steel_gs_solve` pipeline with model-tuned `STEEL_WORLD_LANES`.
+    public var gsSolveSpecialization: SteelMetalCompiledGsSolve?
     /// When non-nil, hooks are skipped if `solver.modelRevision != expectedModelRevision`.
     public var expectedModelRevision: Int?
     /// When non-nil, hooks are skipped if dynamics-affecting `SteelOptions` differ.
     public var expectedDynamicsOptions: SteelMetalDynamicsOptionsStamp?
     /// When non-nil, `fullStepEncoder` is skipped if full-step-affecting `SteelOptions` differ.
     public var expectedFullStepOptions: SteelMetalFullStepOptionsStamp?
+    /// When non-nil, `responsePipeline` and `gsSolveSpecialization` are skipped if constraint options differ.
+    public var expectedConstraintOptions: SteelMetalConstraintOptionsStamp?
 
     public init(
         dynamicsEncoder: (any SteelMetalDynamicsEncoder)? = nil,
         fullStepEncoder: (any SteelMetalFullStepEncoder)? = nil,
+        responsePipeline: MTLComputePipelineState? = nil,
+        gsSolveSpecialization: SteelMetalCompiledGsSolve? = nil,
         expectedModelRevision: Int? = nil,
         expectedDynamicsOptions: SteelMetalDynamicsOptionsStamp? = nil,
-        expectedFullStepOptions: SteelMetalFullStepOptionsStamp? = nil
+        expectedFullStepOptions: SteelMetalFullStepOptionsStamp? = nil,
+        expectedConstraintOptions: SteelMetalConstraintOptionsStamp? = nil
     ) {
         self.dynamicsEncoder = dynamicsEncoder
         self.fullStepEncoder = fullStepEncoder
+        self.responsePipeline = responsePipeline
+        self.gsSolveSpecialization = gsSolveSpecialization
         self.expectedModelRevision = expectedModelRevision
         self.expectedDynamicsOptions = expectedDynamicsOptions
         self.expectedFullStepOptions = expectedFullStepOptions
+        self.expectedConstraintOptions = expectedConstraintOptions
+    }
+
+    func matchesConstraint(modelRevision: Int, options: SteelOptions) -> Bool {
+        if let expectedRev = expectedModelRevision, expectedRev != modelRevision {
+            return false
+        }
+        if let expectedC = expectedConstraintOptions,
+           expectedC != SteelMetalConstraintOptionsStamp(options: options) {
+            return false
+        }
+        return true
     }
 
     func matches(modelRevision: Int, options: SteelOptions) -> Bool {
@@ -231,6 +297,16 @@ public struct SteelMetalSpecializationHooks {
     func activeFullStepEncoder(modelRevision: Int, options: SteelOptions) -> (any SteelMetalFullStepEncoder)? {
         guard matchesFullStep(modelRevision: modelRevision, options: options) else { return nil }
         return fullStepEncoder
+    }
+
+    func activeResponsePipeline(modelRevision: Int, options: SteelOptions) -> MTLComputePipelineState? {
+        guard matchesConstraint(modelRevision: modelRevision, options: options) else { return nil }
+        return responsePipeline
+    }
+
+    func activeGsSolveSpecialization(modelRevision: Int, options: SteelOptions) -> SteelMetalCompiledGsSolve? {
+        guard matchesConstraint(modelRevision: modelRevision, options: options) else { return nil }
+        return gsSolveSpecialization
     }
 }
 

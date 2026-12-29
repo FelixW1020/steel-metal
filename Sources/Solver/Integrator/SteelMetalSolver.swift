@@ -94,8 +94,27 @@ public final class SteelMetalSolver {
     package var specializationHooks: SteelMetalSpecializationHooks?
     /// True when the most recent `encodeStep` executed an injected `SteelMetalDynamicsEncoder`.
     public internal(set) var lastStepUsedSpecializedDynamics = false
+    /// True when the most recent substep executed an injected specialized `steel_response` pipeline.
+    public internal(set) var lastStepUsedSpecializedResponse = false
+    /// True when the most recent substep executed an injected specialized `steel_gs_solve` pipeline.
+    public internal(set) var lastStepUsedSpecializedGsSolve = false
     /// True when the most recent `run(...)` executed an installed `compiledFullStepHook`.
     public internal(set) var lastRunUsedSpecializedFullStep = false
+    package var makeSpecializedConstraintLibrary: ((String, Int?, Bool?) throws -> MTLLibrary)?
+    package var currentWorldLanes: Int { worldLanes }
+    package var currentSerialWorldDofs: Int { serialWorldDofs }
+    package var currentColorGroups: Int { colorGroups }
+    package var currentLongestFactorRow: Int { longestFactorRow }
+    package var currentFactorRows: Bool { factorRows }
+    package var currentClosureScratchBytes: Int { closureScratchBytes }
+    package var currentMaxWorldDofs: Int { maxWorldDofs }
+    package var currentUsesCompactRows: Bool { usesCompactRows }
+    package var currentHasClosureDirect: Bool { closureDirect != nil }
+    package func zeroFactorBuffer() {
+        if bL.storageMode == .shared {
+            memset(bL.contents(), 0, bL.length)
+        }
+    }
     /// Counts changes to `model`.
     public internal(set) var modelRevision = 0
     /// Read-only revision token for external compiled-kernel caches and invalidation hooks.
@@ -1210,6 +1229,7 @@ public final class SteelMetalSolver {
         let compounds = hasExternalCompoundShapes && options.frictionModel.usesPersistentPatches
         var compileObservations: (() throws -> MTLLibrary)?
         var compileConstraintPullback: ((Bool) throws -> MTLLibrary)?
+        var compileSpecializedConstraint: ((String, Int?, Bool?) throws -> MTLLibrary)?
         let warmClosures = options.closureWarmStart && !model.closureBodyA.isEmpty
         let deferSingleWorldClosures = model.worldCount == 1 && model.closureBodyA.count > 1
         let groupedSet = Set(groupedArticulations)
@@ -1301,8 +1321,10 @@ public final class SteelMetalSolver {
             hasVelocityLimits: hasVelocityLimits, hasLimitedDrive: hasCompiledLimitedDrive, observables: observables,
             coupledFrictionMode: options.frictionModel.coupledMode, factorRows: factorRows,
             worldLanes: worldLanes, colorGroups: colorGroups, deviceSolveLambdas: serialWorldDofs == 0 && cooperativeLambdaBytes == 0,
-            longestFactorRow: longestFactorRow, capture: { compileObservations = $0 }, captureConstraintPullback: { compileConstraintPullback = $0 })
+            longestFactorRow: longestFactorRow, capture: { compileObservations = $0 }, captureConstraintPullback: { compileConstraintPullback = $0 },
+            captureSpecializedConstraint: { compileSpecializedConstraint = $0 })
         self.makeConstraintPullbackLibrary = compileConstraintPullback
+        self.makeSpecializedConstraintLibrary = compileSpecializedConstraint
         observationLibrary = observables.isEmpty ? compileObservations : nil
         // Compile every required compute pipeline in parallel across CPU cores so warm and cold
         // startup overlap XPC/compiler work instead of serializing ~35-45 pipeline creations.
@@ -2315,7 +2337,8 @@ public final class SteelMetalSolver {
         factorRows: Bool = false,
         worldLanes: Int = 32, colorGroups: Int = 1, deviceSolveLambdas: Bool = false,
         longestFactorRow: Int = Int.max, capture: ((@escaping () throws -> MTLLibrary) -> Void)? = nil,
-        captureConstraintPullback: ((@escaping (Bool) throws -> MTLLibrary) -> Void)? = nil
+        captureConstraintPullback: ((@escaping (Bool) throws -> MTLLibrary) -> Void)? = nil,
+        captureSpecializedConstraint: ((@escaping (String, Int?, Bool?) throws -> MTLLibrary) -> Void)? = nil
     ) throws -> MTLLibrary {
         // Compile the production entry point explicitly. Standalone research
         // kernels in the resource bundle have their own function constants
@@ -2408,6 +2431,25 @@ public final class SteelMetalSolver {
                     + source + "\n" + adjoint, options: options)
         }
         captureConstraintPullback?({ physical in try compile(true, withPullback: true, physicalRows: physical) })
+        captureSpecializedConstraint?({ extraHeader, lanesOverride, devLambdasOverride in
+            var patched = source
+            if let lanesOverride, lanesOverride != worldLanes {
+                patched = patched.replacingOccurrences(
+                    of: "#define STEEL_WORLD_LANES \(worldLanes)\n",
+                    with: "#define STEEL_WORLD_LANES \(lanesOverride)\n")
+            }
+            if let devLambdasOverride, devLambdasOverride != deviceSolveLambdas {
+                patched = patched.replacingOccurrences(
+                    of: "#define STEEL_DEVICE_SOLVE_LAMBDAS \(deviceSolveLambdas ? 1 : 0)\n",
+                    with: "#define STEEL_DEVICE_SOLVE_LAMBDAS \(devLambdasOverride ? 1 : 0)\n")
+            }
+            let prefix =
+                (extraHeader.isEmpty ? "" : extraHeader + "\n")
+                + "#define STEEL_FACTOR_ROWS \(factorRows ? 1 : 0)\n"
+                + "#define STEEL_OBSERVE \(!observables.isEmpty ? 1 : 0)\n"
+                + "#define STEEL_RECORD_PULLBACK 0\n"
+            return try SteelShaderResources.library(device: device, source: prefix + patched, options: options)
+        })
         if observables.isEmpty { capture?({ try compile(true) }) }
         return try compile(!observables.isEmpty)
     }
@@ -4156,6 +4198,8 @@ public final class SteelMetalSolver {
 
         // K1 dynamics (fused per-articulation pipeline — or injected specialized dynamics encoder)
         lastStepUsedSpecializedDynamics = false
+        lastStepUsedSpecializedResponse = false
+        lastStepUsedSpecializedGsSolve = false
         let canUseSpecializedDynamics =
             recordingTape == nil
             && bParentWrenchBodies == nil
@@ -4599,7 +4643,14 @@ public final class SteelMetalSolver {
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         } else {
             physicalResponse = nil
-            enc.setComputePipelineState(response)
+            if let specResp = specializationHooks?.activeResponsePipeline(
+                modelRevision: modelRevision, options: options)
+            {
+                enc.setComputePipelineState(specResp)
+                lastStepUsedSpecializedResponse = true
+            } else {
+                enc.setComputePipelineState(response)
+            }
             enc.dispatchThreadgroups(
                 indirectBuffer: bRowDispatchArgs, indirectBufferOffset: 36,
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
@@ -4733,8 +4784,8 @@ public final class SteelMetalSolver {
             }
         }
         func dispatchSolve(_ gsSolve: MTLComputePipelineState) {
-            enc.setComputePipelineState(gsSolve)
             if serialWorldDofs > 0 {
+                enc.setComputePipelineState(gsSolve)
                 // World-minor lanes keep their velocity on chip, dof-major (steel_gs_solve).
                 let laneVelocity = packRows != nil && serialWorldDofs <= 64
                 var threads = min(128, gsSolve.maxTotalThreadsPerThreadgroup)
@@ -4752,6 +4803,23 @@ public final class SteelMetalSolver {
                     threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
                 return
             }
+            let activeSolve: MTLComputePipelineState
+            let activeLanes: Int
+            let activeLambdaBytes: Int
+            if constraintSolutionTape == nil && colorGroups == 1,
+               let specGs = specializationHooks?.activeGsSolveSpecialization(
+                   modelRevision: modelRevision, options: options)
+            {
+                activeSolve = specGs.pipeline
+                activeLanes = specGs.worldLanes
+                activeLambdaBytes = specGs.cooperativeLambdaBytes
+                lastStepUsedSpecializedGsSolve = true
+            } else {
+                activeSolve = gsSolve
+                activeLanes = worldLanes
+                activeLambdaBytes = cooperativeLambdaBytes
+            }
+            enc.setComputePipelineState(activeSolve)
             // Compact baseline: up to four independent worlds share a
             // threadgroup, one simdgroup and one velocity slice per world.
             let worldDofs = maxWorldDofs
@@ -4760,29 +4828,29 @@ public final class SteelMetalSolver {
             if colorGroups > 1 {
                 enc.setThreadgroupMemoryLength(perWorldBytes, index: 0)
                 enc.setThreadgroupMemoryLength(closureScratchBytes, index: 1)
-                if cooperativeLambdaBytes > 0 {
-                    enc.setThreadgroupMemoryLength(cooperativeLambdaBytes, index: 2)
+                if activeLambdaBytes > 0 {
+                    enc.setThreadgroupMemoryLength(activeLambdaBytes, index: 2)
                 }
                 enc.dispatchThreadgroups(
                     MTLSize(width: model.worldCount, height: 1, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 32 * colorGroups, height: 1, depth: 1))
                 return
             }
-            let perWorldScratch = perWorldBytes + closureScratchBytes + cooperativeLambdaBytes
-            let worldsPerSimd = 32 / worldLanes
-            let availableTG = max(device.maxThreadgroupMemoryLength - gsSolve.staticThreadgroupMemoryLength, 0)
+            let perWorldScratch = perWorldBytes + closureScratchBytes + activeLambdaBytes
+            let worldsPerSimd = 32 / activeLanes
+            let availableTG = max(device.maxThreadgroupMemoryLength - activeSolve.staticThreadgroupMemoryLength, 0)
             let simdGroups = max(1, min(4, availableTG / max(perWorldScratch * worldsPerSimd, 1)))
             let worldsPerTg = min(simdGroups * worldsPerSimd, max(1, availableTG / max(perWorldScratch, 1)))
             enc.setThreadgroupMemoryLength(worldsPerTg * perWorldBytes, index: 0)
             enc.setThreadgroupMemoryLength(
                 worldsPerTg * closureScratchBytes, index: 1)
-            if cooperativeLambdaBytes > 0 {
-                enc.setThreadgroupMemoryLength(worldsPerTg * cooperativeLambdaBytes, index: 2)
+            if activeLambdaBytes > 0 {
+                enc.setThreadgroupMemoryLength(worldsPerTg * activeLambdaBytes, index: 2)
             }
             let tgs = (model.worldCount + worldsPerTg - 1) / worldsPerTg
             enc.dispatchThreadgroups(
                 MTLSize(width: tgs, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: worldLanes * worldsPerTg, height: 1, depth: 1))
+                threadsPerThreadgroup: MTLSize(width: activeLanes * worldsPerTg, height: 1, depth: 1))
         }
         copyDofsInto(bVOut, from: bVHat)
         // Warm start: seed row impulses by contact identity and realize
