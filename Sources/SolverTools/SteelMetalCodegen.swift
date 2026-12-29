@@ -352,9 +352,6 @@ public enum SteelMetalCodegen {
         guard !model.jointDahlTau.contains(where: { $0 > 0 }) && !model.jointDahlEpsMax.contains(where: { $0 > 0 }) else {
             throw SteelConfigurationError.unsupported("Metal world codegen does not support Dahl joint hysteresis")
         }
-        guard model.closureBodyA.isEmpty else {
-            throw SteelConfigurationError.unsupported("Metal world codegen does not support loop closures")
-        }
         guard !model.bodyMotionParameters.contains(where: { $0.w != 0 }) else {
             throw SteelConfigurationError.unsupported("Metal world codegen does not support prescribed kinematic bodies")
         }
@@ -477,6 +474,9 @@ public enum SteelMetalCodegen {
         world: Int
     ) throws {
         _ = world
+        guard model.closureBodyA.isEmpty else {
+            throw SteelConfigurationError.unsupported("Metal full-step codegen does not support loop closures")
+        }
         guard model.mimicConstraints.isEmpty else {
             throw SteelConfigurationError.unsupported("Metal full-step codegen does not support mimic constraints")
         }

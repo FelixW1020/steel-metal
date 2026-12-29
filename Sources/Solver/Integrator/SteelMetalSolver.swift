@@ -3600,7 +3600,6 @@ public final class SteelMetalSolver {
                constraintSolutionTape == nil,
                rodTree == nil,
                model.closureBodyA.isEmpty,
-               model.mimicConstraints.isEmpty,
                !model.groundEnabled,
                model.staticShapes.isEmpty,
                pairCount == 0,

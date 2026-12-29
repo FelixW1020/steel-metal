@@ -2880,6 +2880,77 @@ void test_compiler_hardening_regressions() {
     }
 }
 
+void test_mimic_and_closure_compilation() {
+    std::printf("Running test_mimic_and_closure_compilation...\n");
+    ModelData m = build_constrained_4dof_chain();
+    Options opt;
+    opt.iterations = 12;
+
+    const uint64_t hash_no_mimic = compute_world_compilation_hash(m, opt, 0);
+
+    MimicConstraint mc;
+    mc.follower_dof = 3;
+    mc.leader_dof = 2;
+    mc.follower_coord = 3;
+    mc.leader_coord = 2;
+    mc.offset = 0.1f;
+    mc.scale = -0.75f;
+    mc.enabled = true;
+    m.mimics.push_back(mc);
+
+    const uint64_t hash_with_mimic = compute_world_compilation_hash(m, opt, 0);
+    CHECK(hash_with_mimic != hash_no_mimic);
+
+    // 1. Auto cost model picks FullStep1TPerWorld for contact-free same-articulation mimic.
+    const CompilationDecision dec = choose_compilation_plan(m, opt, 64, /*has_dynamic_contacts=*/false);
+    CHECK(dec.strategy == CompilationStrategy::FullStep1TPerWorld);
+
+    // 2. Differential parity: rolled and unrolled full-step tapes match RefSolver::step().
+    const float dt = 1.0f / 240.0f;
+    RefSolver solver(m, opt);
+    OwnedState s(solver.model());
+    s.q = {0.35f, -0.4f, 0.25f, -0.2f};
+    s.qd = {0.8f, -1.2f, 0.6f, -0.5f};
+    s.target_pos = {-0.2f, 0.3f, -0.15f, 0.25f};
+    s.target_vel = {0.0f, 0.0f, 0.0f, 0.0f};
+    s.applied_tau = {0.1f, -0.2f, 0.3f, -0.15f};
+    OwnedState ref_s = s;
+    StateView ref_v = ref_s.view();
+    CHECK(solver.step(ref_v, dt) == Status::Ok);
+
+    for (bool rolled : {false, true}) {
+        BakeConfig cfg;
+        cfg.loop_rolled_pgs = rolled;
+        const TraceTape tape = trace_world_full_step(m, opt, 0, cfg);
+        CHECK(!tape.outputs().empty());
+        if (rolled) CHECK(!tape.loops().empty());
+
+        const float grav[3] = {m.gravity.x, m.gravity.y, m.gravity.z};
+        const float dt_arr[1] = {dt};
+        const float* ins[7] = {
+            s.q.data(), s.qd.data(), s.target_pos.data(),
+            s.target_vel.data(), s.applied_tau.data(), grav, dt_arr,
+        };
+        std::vector<float> q_out(4, 0.0f), qd_out(4, 0.0f);
+        float* outs[2] = {q_out.data(), qd_out.data()};
+        tape.evaluate(ins, outs);
+
+        for (int i = 0; i < 4; ++i) {
+            CHECK_NEAR(q_out[static_cast<size_t>(i)], ref_s.q[static_cast<size_t>(i)], 1e-4);
+            CHECK_NEAR(qd_out[static_cast<size_t>(i)], ref_s.qd[static_cast<size_t>(i)], 2e-4);
+        }
+    }
+
+    // 3. Loop closures disable full-step but allow DynamicsStage1TPerWorld and trace_world_metal_dynamics.
+    ModelData m_cl = build_constrained_4dof_chain();
+    m_cl.closure_body_a = {0};
+    m_cl.closure_body_b = {3};
+    const CompilationDecision dec_cl = choose_compilation_plan(m_cl, opt, 64, /*has_dynamic_contacts=*/false);
+    CHECK(dec_cl.strategy == CompilationStrategy::DynamicsStage1TPerWorld);
+    const TraceTape dyn_tape = trace_world_metal_dynamics(m_cl, opt, 0);
+    CHECK(!dyn_tape.outputs().empty());
+}
+
 }  // namespace
 
 int main() {
@@ -2895,6 +2966,7 @@ int main() {
     test_tier2_structured_loop_rolled_pgs_and_opaque_calls();
     test_tier3_live_range_scheduler_fission_and_cost_model();
     test_compiler_hardening_regressions();
+    test_mimic_and_closure_compilation();
 
     std::printf("test_tracing_and_specialization: %d checks passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

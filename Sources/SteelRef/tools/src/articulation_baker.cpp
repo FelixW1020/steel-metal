@@ -648,10 +648,12 @@ void apply_free_gyro_staged_traced(
 }
 
 struct TracedJointRow {
-    enum class Kind : uint8_t { JointLimit = 0, Drive = 1, VelocityLimit = 2 };
+    enum class Kind : uint8_t { JointLimit = 0, Drive = 1, VelocityLimit = 2, Mimic = 3 };
     Kind kind = Kind::JointLimit;
     int32_t local_dof = 0;
+    int32_t leader_dof = -1;
     TraceScalar sign;
+    TraceScalar scale;     // Mimic scale (0 for non-mimic rows)
     TraceScalar diag;
     TraceScalar rhs;
     TraceScalar mu;        // Drive compliance 1 / (dt * gain)
@@ -659,7 +661,7 @@ struct TracedJointRow {
     TraceScalar vlim;      // Fused drive velocity limit (0 if unused)
     bool has_fused_vlim = false;
     TraceBool active;
-    std::vector<TraceScalar> y;  // H^-1 (sign * e_d), length nd
+    std::vector<TraceScalar> y;  // H^-1 (J^T), length nd
 };
 
 void solve_art_joint_constraints_traced(
@@ -706,6 +708,43 @@ void solve_art_joint_constraints_traced(
     };
 
     std::vector<TracedJointRow> rows;
+
+    // 1. Mimics (same-articulation bilateral rows; emitted before joint limits to match PGS order)
+    for (const auto& mimic : m.mimics) {
+        if (!mimic.enabled) continue;
+        const int32_t follower = mimic.follower_dof;
+        const int32_t leader = mimic.leader_dof;
+        if (follower < 0 || follower >= m.dof_count || leader < 0 || leader >= m.dof_count) continue;
+        if (m.art_of_dof[static_cast<size_t>(follower)] != art ||
+            m.art_of_dof[static_cast<size_t>(leader)] != art) {
+            continue;
+        }
+        if (follower == leader) continue;
+        const int32_t lf = follower - d0;
+        const int32_t ll = leader - d0;
+        const int32_t cf = mimic.follower_coord - q0;
+        const int32_t cl = mimic.leader_coord - q0;
+        const TraceScalar sc = ops::constant<TraceScalar>(mimic.scale);
+        const TraceScalar off = ops::constant<TraceScalar>(mimic.offset);
+        const auto& col_f = get_inv_h_col(lf);
+        const auto& col_l = get_inv_h_col(ll);
+
+        TracedJointRow row;
+        row.kind = TracedJointRow::Kind::Mimic;
+        row.local_dof = lf;
+        row.leader_dof = ll;
+        row.sign = one;
+        row.scale = sc;
+        row.y.resize(static_cast<size_t>(nd));
+        for (int32_t k = 0; k < nd; ++k) {
+            row.y[static_cast<size_t>(k)] = col_f[static_cast<size_t>(k)] - sc * col_l[static_cast<size_t>(k)];
+        }
+        row.diag = row.y[static_cast<size_t>(lf)] - sc * row.y[static_cast<size_t>(ll)] + cfm;
+        const TraceScalar phi = q_art[cf] - off - sc * q_art[cl];
+        row.rhs = beta * phi / dt;
+        row.active = TraceBool(true);
+        rows.push_back(std::move(row));
+    }
 
     // 1a. Joint position limits
     for (int32_t j = j0; j < j1; ++j) {
@@ -915,8 +954,9 @@ void solve_art_joint_constraints_traced(
         struct CapturedRow {
             TracedJointRow::Kind kind;
             int32_t local_dof;
+            int32_t leader_dof;
             bool has_fused_vlim;
-            CapturedVal sign, diag, rhs, mu, cap, vlim, run;
+            CapturedVal sign, scale, diag, rhs, mu, cap, vlim, run;
             std::vector<CapturedVal> y;
         };
         std::vector<CapturedRow> crows(n_rows);
@@ -926,8 +966,10 @@ void solve_art_joint_constraints_traced(
             const TraceScalar run_f = ops::select(run, one, zero);
             crows[r].kind = row.kind;
             crows[r].local_dof = row.local_dof;
+            crows[r].leader_dof = row.leader_dof;
             crows[r].has_fused_vlim = row.has_fused_vlim;
             crows[r].sign = capture(row.sign.id);
+            crows[r].scale = capture(row.scale.id);
             crows[r].diag = capture(row.diag.id);
             crows[r].rhs  = capture(row.rhs.id);
             crows[r].mu   = capture(row.mu.id);
@@ -972,7 +1014,9 @@ void solve_art_joint_constraints_traced(
                 const TraceBool r_run = ops::ne(r_run_f, b_zero);
                 const TraceScalar old = blam[r];
                 TraceScalar res = r_sign * bv[static_cast<size_t>(cr.local_dof)] + r_rhs;
-                if (cr.kind == TracedJointRow::Kind::Drive) {
+                if (cr.kind == TracedJointRow::Kind::Mimic) {
+                    res = res - load_c(cr.scale) * bv[static_cast<size_t>(cr.leader_dof)];
+                } else if (cr.kind == TracedJointRow::Kind::Drive) {
                     res = res + load_c(cr.mu) * old;
                 }
                 const TraceScalar delta_raw = -res / r_diag;
@@ -981,7 +1025,7 @@ void solve_art_joint_constraints_traced(
                 if (cr.kind == TracedJointRow::Kind::Drive) {
                     const TraceScalar r_cap = load_c(cr.cap);
                     neu = ops::min(ops::max(neu, -r_cap), r_cap);
-                } else {
+                } else if (cr.kind != TracedJointRow::Kind::Mimic) {
                     neu = ops::max(neu, b_zero);
                 }
                 neu = ops::select(r_run, neu, old);
@@ -1038,7 +1082,9 @@ void solve_art_joint_constraints_traced(
             const TraceBool run = row.active && ok_diag;
             const TraceScalar old = lam[r];
             TraceScalar res = row.sign * v_out[row.local_dof] + row.rhs;
-            if (row.kind == TracedJointRow::Kind::Drive) {
+            if (row.kind == TracedJointRow::Kind::Mimic) {
+                res = res - row.scale * v_out[row.leader_dof];
+            } else if (row.kind == TracedJointRow::Kind::Drive) {
                 res = res + row.mu * old;
             }
             const TraceScalar delta_raw = -res / row.diag;
@@ -1046,7 +1092,7 @@ void solve_art_joint_constraints_traced(
             TraceScalar neu = old + relax * delta_raw;
             if (row.kind == TracedJointRow::Kind::Drive) {
                 neu = ops::min(ops::max(neu, -row.cap), row.cap);
-            } else {
+            } else if (row.kind != TracedJointRow::Kind::Mimic) {
                 neu = ops::max(neu, zero);
             }
             neu = ops::select(run, neu, old);
@@ -1554,6 +1600,22 @@ uint64_t compute_world_compilation_hash(
             }
         }
     }
+
+    // Mix world-local mimic constraints into the compilation hash.
+    const int32_t q0_w = m.world_coord_start[static_cast<size_t>(world)];
+    const int32_t d0_w = m.world_dof_start[static_cast<size_t>(world)];
+    const int32_t d1_w = m.world_dof_start[static_cast<size_t>(world + 1)];
+    for (const auto& mimic : m.mimics) {
+        if (mimic.follower_dof >= d0_w && mimic.follower_dof < d1_w) {
+            fnv1a_mix_i32(h, mimic.follower_dof - d0_w);
+            fnv1a_mix_i32(h, mimic.leader_dof - d0_w);
+            fnv1a_mix_i32(h, mimic.follower_coord - q0_w);
+            fnv1a_mix_i32(h, mimic.leader_coord - q0_w);
+            fnv1a_mix_f32(h, mimic.offset);
+            fnv1a_mix_f32(h, mimic.scale);
+            fnv1a_mix_u64(h, mimic.enabled ? 1ULL : 0ULL);
+        }
+    }
     return h == 0ULL ? 1ULL : h;
 }
 
@@ -1576,9 +1638,9 @@ CompilationDecision choose_compilation_plan(
         dec.rationale = "heterogeneous per-world topologies require general CSR solver";
         return dec;
     }
-    if (m.has_cable_joints || m.has_dahl_hysteresis || !m.closure_body_a.empty() || !m.mimics.empty()) {
+    if (m.has_cable_joints || m.has_dahl_hysteresis) {
         dec.strategy = CompilationStrategy::FallbackGeneral;
-        dec.rationale = "cables, Dahl hysteresis, closures, or mimics use general solver pipeline";
+        dec.rationale = "cables or Dahl hysteresis use general solver pipeline";
         return dec;
     }
     if (opt.sleep_enabled || opt.mass_matrix_interval > 1) {
@@ -1626,8 +1688,23 @@ CompilationDecision choose_compilation_plan(
             break;
         }
     }
+    bool mimics_same_articulation = true;
+    for (const auto& mimic : m.mimics) {
+        if (!mimic.enabled) continue;
+        if (mimic.follower_dof < 0 || mimic.follower_dof >= m.dof_count ||
+            mimic.leader_dof < 0 || mimic.leader_dof >= m.dof_count ||
+            mimic.follower_dof == mimic.leader_dof ||
+            m.art_of_dof[static_cast<size_t>(mimic.follower_dof)] !=
+                m.art_of_dof[static_cast<size_t>(mimic.leader_dof)]) {
+            mimics_same_articulation = false;
+            break;
+        }
+    }
+
     const bool full_step_eligible =
         !has_dynamic_contacts &&
+        m.closure_body_a.empty() &&
+        mimics_same_articulation &&
         !has_joint_friction &&
         opt.velocity_iterations == 0 &&
         !opt.nesterov_momentum &&
@@ -1641,9 +1718,14 @@ CompilationDecision choose_compilation_plan(
             const TraceTapeStats st = compute_tape_stats(probe);
             dec.estimated_nodes = st.total_nodes + st.loop_body_nodes;
             dec.estimated_peak_live = st.scheduled_peak_live_values;
+            // Rolled PGS loops keep read-only invariants live across iterations; allow a higher
+            // live-value budget for contact-free constrained arms where 1T/W wins by 2-4x.
+            const int32_t full_step_live_limit = cfg.loop_rolled_pgs
+                ? std::max(cfg.fission_live_threshold, 768)
+                : cfg.fission_live_threshold;
             if (!probe.outputs().empty() &&
                 dec.estimated_nodes <= 12000u &&
-                static_cast<int32_t>(dec.estimated_peak_live) <= cfg.fission_live_threshold) {
+                static_cast<int32_t>(dec.estimated_peak_live) <= full_step_live_limit) {
                 dec.strategy = CompilationStrategy::FullStep1TPerWorld;
                 dec.rationale = "contact-free uniform batch fits in 1T/W register full-step kernel";
                 return dec;

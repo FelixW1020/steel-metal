@@ -577,6 +577,15 @@ func steelExtractWorldZeroModel(from model: SteelModel) -> SteelModel? {
     })
     single.collisionExcludedIsGlobal = false
 
+    if !model.mimicConstraints.isEmpty {
+        single.mimicConstraints = model.mimicConstraints.filter { m in
+            m.followerDof >= 0 && m.followerDof < nd0
+                && m.leaderDof >= 0 && m.leaderDof < nd0
+                && m.followerCoordinate >= 0 && m.followerCoordinate < nq0
+                && m.leaderCoordinate >= 0 && m.leaderCoordinate < nq0
+        }
+    }
+
     let initArtGrav = model.initialArticulationGravities
     if initArtGrav.count >= artsPerWorld {
         single.gravity = initArtGrav[0]
@@ -594,12 +603,6 @@ extension SteelMetalSolver {
     private func commonCompilationIneligibilityReason() -> String? {
         if isHeterogeneousWorlds {
             return "heterogeneous worlds use the general solver"
-        }
-        if !model.closureBodyA.isEmpty {
-            return "loop closures use the general solver"
-        }
-        if !model.mimicConstraints.isEmpty {
-            return "mimic constraints use the general solver"
         }
         if model.hasCableJoints {
             return "cable joints use the general solver"
@@ -643,6 +646,62 @@ extension SteelMetalSolver {
         }
         if hasContacts {
             return "full-step compilation requires a contact-free model"
+        }
+        if !model.closureBodyA.isEmpty {
+            return "full-step compilation does not support loop closures"
+        }
+        if !model.mimicConstraints.isEmpty {
+            var dofToArt = [Int](repeating: -1, count: model.dofCount)
+            for a in 0..<model.articulationCount {
+                let d0 = Int(model.articulationDofStart[a])
+                let ndA = Int(model.articulationDofCount[a])
+                for d in d0..<(d0 + ndA) where d >= 0 && d < model.dofCount {
+                    dofToArt[d] = a
+                }
+            }
+            for mimic in model.mimicConstraints where mimic.enabled {
+                guard mimic.followerDof >= 0, mimic.followerDof < model.dofCount,
+                      mimic.leaderDof >= 0, mimic.leaderDof < model.dofCount,
+                      mimic.followerDof != mimic.leaderDof,
+                      dofToArt[mimic.followerDof] >= 0,
+                      dofToArt[mimic.followerDof] == dofToArt[mimic.leaderDof]
+                else {
+                    return "full-step compilation only supports same-articulation mimic constraints"
+                }
+            }
+            if model.worldCount > 1 {
+                let worlds = model.worldCount
+                let ndPerW = model.dofCount / worlds
+                let nqPerW = model.coordCount / worlds
+                let w0Mimics = model.mimicConstraints.filter {
+                    $0.followerDof >= 0 && $0.followerDof < ndPerW
+                }
+                guard model.mimicConstraints.count == w0Mimics.count * worlds else {
+                    return "full-step compilation requires uniform mimic constraints across worlds"
+                }
+                for w in 1..<worlds {
+                    let wMimics = model.mimicConstraints.filter {
+                        $0.followerDof >= w * ndPerW && $0.followerDof < (w + 1) * ndPerW
+                    }
+                    guard wMimics.count == w0Mimics.count else {
+                        return "full-step compilation requires uniform mimic constraints across worlds"
+                    }
+                    for i in 0..<w0Mimics.count {
+                        let a = w0Mimics[i]
+                        let b = wMimics[i]
+                        guard b.followerDof == a.followerDof + w * ndPerW,
+                              b.leaderDof == a.leaderDof + w * ndPerW,
+                              b.followerCoordinate == a.followerCoordinate + w * nqPerW,
+                              b.leaderCoordinate == a.leaderCoordinate + w * nqPerW,
+                              b.offset == a.offset,
+                              b.scale == a.scale,
+                              b.enabled == a.enabled
+                        else {
+                            return "full-step compilation requires uniform mimic constraints across worlds"
+                        }
+                    }
+                }
+            }
         }
         if !observables.isEmpty {
             return "full-step compilation does not support solver observables"
@@ -819,17 +878,23 @@ extension SteelMetalSolver {
         case .automatic:
             let decision = cpuRef.chooseCompilationPlan(
                 worldCount: model.worldCount,
-                hasDynamicContacts: hasContacts,
+                hasDynamicContacts: hasContacts || !model.closureBodyA.isEmpty,
                 config: opts.bakeConfig)
             switch decision.strategy {
             case .fullStep1TPerWorld:
                 if let reason = fullStepIneligibilityReason(
                     hasContacts: hasContacts, hasExternalProducer: hasExternalProducer)
                 {
-                    return try makeFallbackReport(cacheHash: cacheHash, rationale: "\(reason); falling back to general solver")
+                    if dynamicsStageIneligibilityReason() == nil {
+                        chosenStrategy = .dynamicsStage1TPerWorld
+                        rationale = "\(reason); fell back to dynamicsStage1TPerWorld"
+                    } else {
+                        return try makeFallbackReport(cacheHash: cacheHash, rationale: "\(reason); falling back to general solver")
+                    }
+                } else {
+                    chosenStrategy = .fullStep1TPerWorld
+                    rationale = "automatic profitability model selected \(decision.strategy)"
                 }
-                chosenStrategy = .fullStep1TPerWorld
-                rationale = "automatic profitability model selected \(decision.strategy)"
             case .dynamicsStage1TPerWorld:
                 if let reason = dynamicsStageIneligibilityReason() {
                     return try makeFallbackReport(cacheHash: cacheHash, rationale: "\(reason); falling back to general solver")
@@ -837,9 +902,17 @@ extension SteelMetalSolver {
                 chosenStrategy = .dynamicsStage1TPerWorld
                 rationale = "automatic profitability model selected \(decision.strategy)"
             case .stagedDynamics:
-                return try makeFallbackReport(
-                    cacheHash: cacheHash,
-                    rationale: "high-DOF model exceeds single-kernel register threshold; falling back to general cooperative Metal solver")
+                if singleModel.dofCount <= opts.bakeConfig.fissionDofThreshold,
+                   model.worldCount >= 16,
+                   dynamicsStageIneligibilityReason() == nil
+                {
+                    chosenStrategy = .dynamicsStage1TPerWorld
+                    rationale = "automatic profitability model promoted \(singleModel.dofCount)-DOF model to dynamicsStage1TPerWorld"
+                } else {
+                    return try makeFallbackReport(
+                        cacheHash: cacheHash,
+                        rationale: "high-DOF model exceeds single-kernel register threshold; falling back to general cooperative Metal solver")
+                }
             case .fallbackGeneral:
                 return try makeFallbackReport(
                     cacheHash: cacheHash,

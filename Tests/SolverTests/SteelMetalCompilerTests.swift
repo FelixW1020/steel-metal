@@ -1250,4 +1250,108 @@ final class SteelMetalCompilerTests: XCTestCase {
                          worlds, totalWorldSteps / baseSec / 1e6, totalWorldSteps / compSec / 1e6, baseSec / compSec))
         }
     }
+
+    func testMimicFullStepAndLoopClosureDynamicsParity() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("No Metal device") }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("steel-compiler-mimic-closure-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cache = SteelMetalBinaryCache()
+        let dt: Float = 1.0 / 240.0
+
+        // 1. Multi-world contact-free chain with same-articulation mimic compiles to full-step.
+        var mimicModel = makeConstrainedChainModel(worlds: 4, groundEnabled: false)
+        let ndPerW = mimicModel.dofCount / mimicModel.worldCount
+        let nqPerW = mimicModel.coordCount / mimicModel.worldCount
+        for w in 0..<mimicModel.worldCount {
+            mimicModel.mimicConstraints.append(SteelMimicConstraint(
+                followerDof: w * ndPerW + 3,
+                leaderDof: w * ndPerW + 2,
+                followerCoordinate: w * nqPerW + 3,
+                leaderCoordinate: w * nqPerW + 2,
+                offset: 0.05,
+                scale: -0.8,
+                enabled: true))
+        }
+        var opt = SteelOptions()
+        opt.iterations = 12
+        let refMimic = try SteelMetalSolver(model: mimicModel, options: opt)
+        let compMimic = try SteelMetalSolver(model: mimicModel, options: opt)
+        let repMimic = try compMimic.compile(options: SteelCompilationOptions(
+            mode: .automatic,
+            verifyOnFirstBake: true,
+            verifyTolerance: 2e-3,
+            cacheDirectory: tempDir,
+            allowFallbackOnVerificationFailure: false,
+            binaryCache: cache))
+        XCTAssertEqual(repMimic.strategy, .fullStep1TPerWorld)
+        XCTAssertTrue(repMimic.injected)
+        XCTAssertEqual(repMimic.verificationPassed, true)
+
+        let stMimic = SteelState(model: mimicModel)
+        refMimic.upload(stMimic, resetSolverHistory: true)
+        compMimic.upload(stMimic, resetSolverHistory: true)
+        for _ in 0..<5 {
+            try refMimic.run(steps: 4, dt: dt)
+            try compMimic.run(steps: 4, dt: dt)
+            XCTAssertTrue(compMimic.lastRunUsedSpecializedFullStep)
+        }
+        var refMimicOut = SteelState(model: mimicModel)
+        var compMimicOut = SteelState(model: mimicModel)
+        refMimic.download(into: &refMimicOut)
+        compMimic.download(into: &compMimicOut)
+        XCTAssertLessThan(maxDiff(compMimicOut.q, refMimicOut.q), 2e-4)
+        XCTAssertLessThan(maxDiff(compMimicOut.qd, refMimicOut.qd), 5e-4)
+
+        // 2. Multi-world model with loop closure compiles to dynamics-stage and rejects explicit full-step.
+        var closureModel = makeConstrainedChainModel(worlds: 8, groundEnabled: false)
+        let nbPerW = closureModel.bodyCount / closureModel.worldCount
+        closureModel.closureWorldStart = [0]
+        for w in 0..<closureModel.worldCount {
+            closureModel.closureBodyA.append(Int32(w * nbPerW + 0))
+            closureModel.closureBodyB.append(Int32(w * nbPerW + 3))
+            closureModel.closureRA.append(F3(0, 0, -0.1))
+            closureModel.closureRB.append(F3(0, 0, 0.1))
+            closureModel.closureRestRotation.append(Quat(ix: 0, iy: 0, iz: 0, r: 1))
+            closureModel.closureLockRotation.append(0)
+            closureModel.closureEnabled.append(true)
+            closureModel.closureHingeAxisA.append(F3(0, 0, 0))
+            closureModel.closureHingeAxisB.append(F3(0, 0, 0))
+            closureModel.closureArmature.append(0)
+            closureModel.closureDamping.append(0)
+            closureModel.closureFracture.append(0)
+            closureModel.closureFractureLinear.append(0)
+            closureModel.closureStartsReleased.append(0)
+            closureModel.closureWorldStart.append(Int32(w + 1))
+        }
+        let refClosure = try SteelMetalSolver(model: closureModel, options: opt)
+        let compClosure = try SteelMetalSolver(model: closureModel, options: opt)
+        XCTAssertThrowsError(try compClosure.compile(options: SteelCompilationOptions(
+            mode: .fullStep, cacheDirectory: tempDir, binaryCache: cache)))
+        let repClosure = try compClosure.compile(options: SteelCompilationOptions(
+            mode: .automatic,
+            verifyOnFirstBake: true,
+            verifyTolerance: 2e-3,
+            cacheDirectory: tempDir,
+            allowFallbackOnVerificationFailure: false,
+            binaryCache: cache))
+        XCTAssertEqual(repClosure.strategy, .dynamicsStage1TPerWorld)
+        XCTAssertTrue(repClosure.injected)
+        XCTAssertEqual(repClosure.verificationPassed, true)
+
+        let stClosure = SteelState(model: closureModel)
+        refClosure.upload(stClosure, resetSolverHistory: true)
+        compClosure.upload(stClosure, resetSolverHistory: true)
+        for _ in 0..<4 {
+            try refClosure.run(steps: 4, dt: dt)
+            try compClosure.run(steps: 4, dt: dt)
+            XCTAssertTrue(compClosure.lastStepUsedSpecializedDynamics)
+        }
+        var refClosureOut = SteelState(model: closureModel)
+        var compClosureOut = SteelState(model: closureModel)
+        refClosure.download(into: &refClosureOut)
+        compClosure.download(into: &compClosureOut)
+        XCTAssertLessThan(maxDiff(compClosureOut.q, refClosureOut.q), 5e-4)
+        XCTAssertLessThan(maxDiff(compClosureOut.qd, refClosureOut.qd), 2e-3)
+    }
 }

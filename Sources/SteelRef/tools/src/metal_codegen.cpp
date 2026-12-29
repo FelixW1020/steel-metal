@@ -734,9 +734,9 @@ bool metal_tape_inputs_fit(const TraceTape& tape, size_t expected_slots) noexcep
     return true;
 }
 
-bool world_metal_trace_eligible(const ModelData& m, const Options& opt, const WorldSpan& span) noexcept {
+bool world_metal_dynamics_eligible(const ModelData& m, const Options& opt, const WorldSpan& span) noexcept {
     if (!span.valid || m.has_cable_joints || m.has_dahl_hysteresis ||
-        !m.closure_body_a.empty() || opt.sleep_enabled || opt.mass_matrix_interval > 1) {
+        opt.sleep_enabled || opt.mass_matrix_interval > 1) {
         return false;
     }
     if (span.art_end <= span.art_start || span.body_end <= span.body_start || span.dof_end <= span.dof_start) {
@@ -756,6 +756,13 @@ bool world_metal_trace_eligible(const ModelData& m, const Options& opt, const Wo
     return true;
 }
 
+bool world_metal_full_step_eligible(const ModelData& m, const Options& opt, const WorldSpan& span) noexcept {
+    if (!world_metal_dynamics_eligible(m, opt, span)) {
+        return false;
+    }
+    return m.closure_body_a.empty() && m.mimics.empty();
+}
+
 }  // namespace
 
 TraceTape trace_world_metal_dynamics(
@@ -764,7 +771,7 @@ TraceTape trace_world_metal_dynamics(
     int32_t world
 ) {
     const WorldSpan span = compute_world_span(m, world);
-    if (!world_metal_trace_eligible(m, opt, span)) {
+    if (!world_metal_dynamics_eligible(m, opt, span)) {
         return TraceTape{};
     }
     const int32_t na = span.art_end - span.art_start;
@@ -957,7 +964,7 @@ TraceTape trace_world_metal_full_step(
     int32_t world
 ) {
     const WorldSpan span = compute_world_span(m, world);
-    if (!world_metal_trace_eligible(m, opt, span)) {
+    if (!world_metal_full_step_eligible(m, opt, span)) {
         return TraceTape{};
     }
     const int32_t na = span.art_end - span.art_start;

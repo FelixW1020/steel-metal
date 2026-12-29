@@ -334,3 +334,44 @@ def test_invalid_backend_and_compile_mode():
             sim.compile(verify_tolerance=-1.0)
         with pytest.raises(sm.InvalidArgumentError, match="verify_steps"):
             sim.compile(verify=True, verify_steps=0)
+
+
+def test_7dof_constrained_arm_auto_selects_full_step():
+    m = sm.Model()
+    links = []
+    for i in range(7):
+        axis = (0, 0, 1) if i % 2 == 0 else (0, 1, 0)
+        links.append(sm.Link(
+            joint="revolute",
+            parent=i - 1,
+            axis=axis,
+            parent_anchor=sm.Pose((0.0, 0.0, 0.25 if i > 0 else 0.0)),
+            child_anchor=sm.Pose((0.0, 0.0, -0.12)),
+            mass=1.5 - 0.1 * i,
+            inertia=(0.015, 0.015, 0.008),
+            limits=(-2.2, 2.2),
+            stiffness=80.0,
+            damping=8.0,
+            effort_limit=40.0,
+            velocity_limit=4.0,
+        ))
+    m.add_articulation(links)
+
+    with (
+        sm.Sim(m, worlds=16, dt=1.0 / 240.0, substeps=4, iterations=12, backend="metal", compile=True) as comp,
+        sm.Sim(m, worlds=16, dt=1.0 / 240.0, substeps=4, iterations=12, backend="metal", compile=False) as base,
+    ):
+        rep = comp.compile_report
+        assert rep is not None
+        assert rep.strategy == "full_step"
+        assert rep.injected is True
+        assert rep.rolled_pgs is True
+        assert rep.verification_passed is True
+
+        for _ in range(10):
+            comp.step()
+            base.step()
+
+        assert comp.last_step_used_compiled is True
+        np.testing.assert_allclose(comp.joint_q.numpy(), base.joint_q.numpy(), rtol=0.0, atol=1e-3)
+        np.testing.assert_allclose(comp.joint_qd.numpy(), base.joint_qd.numpy(), rtol=0.0, atol=5e-3)
