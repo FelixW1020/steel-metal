@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -165,9 +167,18 @@ const steel_ref_transform* steel_ref_get_body_q(const steel_ref_solver* solver, 
         if (out_count != nullptr) *out_count = 0;
         return nullptr;
     }
-    const auto& v = solver->impl->workspace().body_q;
-    if (out_count != nullptr) *out_count = static_cast<int32_t>(v.size());
-    return reinterpret_cast<const steel_ref_transform*>(v.data());
+    try {
+        const auto& v = solver->impl->workspace().body_q;
+        solver->c_body_q.resize(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            solver->c_body_q[i] = to_c_transform(v[i]);
+        }
+        if (out_count != nullptr) *out_count = static_cast<int32_t>(solver->c_body_q.size());
+        return solver->c_body_q.empty() ? nullptr : solver->c_body_q.data();
+    } catch (...) {
+        if (out_count != nullptr) *out_count = 0;
+        return nullptr;
+    }
 }
 
 const steel_ref_vec3* steel_ref_get_body_com_world(const steel_ref_solver* solver, int32_t* out_count) {
@@ -175,9 +186,18 @@ const steel_ref_vec3* steel_ref_get_body_com_world(const steel_ref_solver* solve
         if (out_count != nullptr) *out_count = 0;
         return nullptr;
     }
-    const auto& v = solver->impl->workspace().body_com_world;
-    if (out_count != nullptr) *out_count = static_cast<int32_t>(v.size());
-    return reinterpret_cast<const steel_ref_vec3*>(v.data());
+    try {
+        const auto& v = solver->impl->workspace().body_com_world;
+        solver->c_body_com_world.resize(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            solver->c_body_com_world[i] = to_c_vec3(v[i]);
+        }
+        if (out_count != nullptr) *out_count = static_cast<int32_t>(solver->c_body_com_world.size());
+        return solver->c_body_com_world.empty() ? nullptr : solver->c_body_com_world.data();
+    } catch (...) {
+        if (out_count != nullptr) *out_count = 0;
+        return nullptr;
+    }
 }
 
 const float* steel_ref_get_body_v(const steel_ref_solver* solver, int32_t* out_body_count) {
@@ -185,9 +205,23 @@ const float* steel_ref_get_body_v(const steel_ref_solver* solver, int32_t* out_b
         if (out_body_count != nullptr) *out_body_count = 0;
         return nullptr;
     }
-    const auto& v = solver->impl->workspace().body_v;
-    if (out_body_count != nullptr) *out_body_count = static_cast<int32_t>(v.size());
-    return reinterpret_cast<const float*>(v.data());
+    try {
+        const auto& v = solver->impl->workspace().body_v;
+        solver->c_body_v.resize(v.size() * 6u);
+        for (size_t i = 0; i < v.size(); ++i) {
+            solver->c_body_v[i * 6u + 0] = v[i].lin.x;
+            solver->c_body_v[i * 6u + 1] = v[i].lin.y;
+            solver->c_body_v[i * 6u + 2] = v[i].lin.z;
+            solver->c_body_v[i * 6u + 3] = v[i].ang.x;
+            solver->c_body_v[i * 6u + 4] = v[i].ang.y;
+            solver->c_body_v[i * 6u + 5] = v[i].ang.z;
+        }
+        if (out_body_count != nullptr) *out_body_count = static_cast<int32_t>(v.size());
+        return solver->c_body_v.empty() ? nullptr : solver->c_body_v.data();
+    } catch (...) {
+        if (out_body_count != nullptr) *out_body_count = 0;
+        return nullptr;
+    }
 }
 
 const float* steel_ref_get_body_a(const steel_ref_solver* solver, int32_t* out_body_count) {
@@ -195,9 +229,23 @@ const float* steel_ref_get_body_a(const steel_ref_solver* solver, int32_t* out_b
         if (out_body_count != nullptr) *out_body_count = 0;
         return nullptr;
     }
-    const auto& v = solver->impl->workspace().body_a;
-    if (out_body_count != nullptr) *out_body_count = static_cast<int32_t>(v.size());
-    return reinterpret_cast<const float*>(v.data());
+    try {
+        const auto& v = solver->impl->workspace().body_a;
+        solver->c_body_a.resize(v.size() * 6u);
+        for (size_t i = 0; i < v.size(); ++i) {
+            solver->c_body_a[i * 6u + 0] = v[i].lin.x;
+            solver->c_body_a[i * 6u + 1] = v[i].lin.y;
+            solver->c_body_a[i * 6u + 2] = v[i].lin.z;
+            solver->c_body_a[i * 6u + 3] = v[i].ang.x;
+            solver->c_body_a[i * 6u + 4] = v[i].ang.y;
+            solver->c_body_a[i * 6u + 5] = v[i].ang.z;
+        }
+        if (out_body_count != nullptr) *out_body_count = static_cast<int32_t>(v.size());
+        return solver->c_body_a.empty() ? nullptr : solver->c_body_a.data();
+    } catch (...) {
+        if (out_body_count != nullptr) *out_body_count = 0;
+        return nullptr;
+    }
 }
 
 const steel_ref_vec3* steel_ref_get_art_origin(const steel_ref_solver* solver, int32_t* out_count) {
@@ -205,9 +253,18 @@ const steel_ref_vec3* steel_ref_get_art_origin(const steel_ref_solver* solver, i
         if (out_count != nullptr) *out_count = 0;
         return nullptr;
     }
-    const auto& v = solver->impl->workspace().art_origin;
-    if (out_count != nullptr) *out_count = static_cast<int32_t>(v.size());
-    return reinterpret_cast<const steel_ref_vec3*>(v.data());
+    try {
+        const auto& v = solver->impl->workspace().art_origin;
+        solver->c_art_origin.resize(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            solver->c_art_origin[i] = to_c_vec3(v[i]);
+        }
+        if (out_count != nullptr) *out_count = static_cast<int32_t>(solver->c_art_origin.size());
+        return solver->c_art_origin.empty() ? nullptr : solver->c_art_origin.data();
+    } catch (...) {
+        if (out_count != nullptr) *out_count = 0;
+        return nullptr;
+    }
 }
 
 const float* steel_ref_get_qd_work(const steel_ref_solver* solver, int32_t* out_count) {
@@ -338,43 +395,6 @@ const uint8_t* steel_ref_get_closure_broken(const steel_ref_solver* solver, int3
     return v.data();
 }
 
-int32_t steel_ref_get_row_view(const steel_ref_solver* solver, int32_t world, steel_ref_row_view* out_view) {
-    if (solver == nullptr || out_view == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    const auto& worlds = solver->impl->rows().worlds;
-    if (world < 0 || static_cast<size_t>(world) >= worlds.size()) return STEEL_REF_INVALID_ARGUMENT;
-    const WorldRows& wr = worlds[static_cast<size_t>(world)];
-    out_view->max_rows = wr.max_rows;
-    out_view->block_dofs = wr.block_dofs;
-    out_view->stride = wr.stride;
-    out_view->count = wr.count;
-    out_view->limit_end = wr.limit_end;
-    out_view->closure_end = wr.closure_end;
-    out_view->contact_end = wr.contact_end;
-    out_view->block_start = wr.block_start.data();
-    out_view->block_width = wr.block_width.data();
-    out_view->slot_body = wr.slot_body.data();
-    out_view->J = wr.J.data();
-    out_view->Y = wr.Y.data();
-    out_view->Y_split = wr.Y_split.data();
-    out_view->diag = wr.diag.data();
-    out_view->diag_split = wr.diag_split.data();
-    out_view->rhs = wr.rhs.data();
-    out_view->rhs_unbiased = wr.rhs_unbiased.data();
-    out_view->lambda = wr.lambda.data();
-    out_view->type = reinterpret_cast<const int32_t*>(wr.type.data());
-    out_view->parent = wr.parent.data();
-    out_view->mu = wr.mu.data();
-    out_view->phi = wr.phi.data();
-    out_view->restitution = wr.restitution.data();
-    out_view->depenetration = wr.depenetration.data();
-    out_view->target_velocity = wr.target_velocity.data();
-    out_view->contact_flags = wr.contact_flags.data();
-    out_view->is_propagation = wr.is_propagation.data();
-    out_view->friction_load = wr.friction_load.data();
-    out_view->row_identity = wr.row_identity.data();
-    return STEEL_REF_OK;
-}
-
 int32_t steel_ref_get_row_view_mut(steel_ref_solver* solver, int32_t world, steel_ref_row_view_mut* out_view) {
     if (solver == nullptr || out_view == nullptr) return STEEL_REF_INVALID_ARGUMENT;
     auto& worlds = solver->impl->rows().worlds;
@@ -398,7 +418,7 @@ int32_t steel_ref_get_row_view_mut(steel_ref_solver* solver, int32_t world, stee
     out_view->rhs = wr.rhs.data();
     out_view->rhs_unbiased = wr.rhs_unbiased.data();
     out_view->lambda = wr.lambda.data();
-    out_view->type = reinterpret_cast<int32_t*>(wr.type.data());
+    out_view->type = wr.type.data();
     out_view->parent = wr.parent.data();
     out_view->mu = wr.mu.data();
     out_view->phi = wr.phi.data();
@@ -523,47 +543,53 @@ int32_t steel_ref_set_step_contacts(
     if (solver == nullptr || count < 0 || (count > 0 && pts == nullptr)) {
         return STEEL_REF_INVALID_ARGUMENT;
     }
-    auto& dst_vec = solver->impl->workspace().step_contacts;
-    dst_vec.resize(static_cast<size_t>(count));
-    const ModelData& m = solver->impl->model();
-    for (int32_t i = 0; i < count; ++i) {
-        const steel_ref_contact_point& src = pts[i];
-        ContactPoint& dst = dst_vec[static_cast<size_t>(i)];
-        dst.world = src.world;
-        dst.body_a = src.body_a;
-        dst.body_b = src.body_b;
-        dst.shape_a = src.shape_a;
-        dst.shape_b = src.shape_b;
-        dst.feature = src.feature;
-        dst.point_a = from_c_vec3(src.point_a);
-        dst.point_b = from_c_vec3(src.point_b);
-        dst.normal = from_c_vec3(src.normal);
-        if (src.has_grouping_gap) {
-            dst.grouping_gap = src.grouping_gap;
-        } else {
-            const Vec3f diff = dst.point_b - dst.point_a;
-            dst.grouping_gap = static_cast<double>(dot(dst.normal, diff));
+    try {
+        auto& dst_vec = solver->impl->workspace().step_contacts;
+        dst_vec.resize(static_cast<size_t>(count));
+        const ModelData& m = solver->impl->model();
+        for (int32_t i = 0; i < count; ++i) {
+            const steel_ref_contact_point& src = pts[i];
+            ContactPoint& dst = dst_vec[static_cast<size_t>(i)];
+            dst.world = src.world;
+            dst.body_a = src.body_a;
+            dst.body_b = src.body_b;
+            dst.shape_a = src.shape_a;
+            dst.shape_b = src.shape_b;
+            dst.feature = src.feature;
+            dst.point_a = from_c_vec3(src.point_a);
+            dst.point_b = from_c_vec3(src.point_b);
+            dst.normal = from_c_vec3(src.normal);
+            if (src.has_grouping_gap) {
+                dst.grouping_gap = src.grouping_gap;
+            } else {
+                const Vec3f diff = dst.point_b - dst.point_a;
+                dst.grouping_gap = static_cast<double>(dot(dst.normal, diff));
+            }
+            dst.mu = src.mu;
+            dst.static_mu = (std::isfinite(src.static_mu) && src.static_mu >= 0.0f) ? src.static_mu : src.mu;
+            dst.restitution = src.restitution;
+            dst.adhesion = src.adhesion;
+            dst.adhesive_gap = src.adhesive_gap;
+            dst.torsion_radius = src.torsion_radius;
+            dst.angular_friction = from_c_vec2(src.angular_friction);
+            dst.compliance_ke = src.compliance_ke;
+            dst.compliance_kd = src.compliance_kd;
+            dst.identity = src.identity;
+            dst.reduction_group_a = src.reduction_group_a;
+            dst.reduction_group_b = src.reduction_group_b;
+            dst.motion_a = SurfaceRotation{from_c_vec3(src.motion_a_origin), from_c_vec3(src.motion_a_angular)};
+            dst.motion_b = SurfaceRotation{from_c_vec3(src.motion_b_origin), from_c_vec3(src.motion_b_angular)};
+            dst.external = src.external;
+            if (dst.angular_friction.x == 0.0f && dst.angular_friction.y == 0.0f) {
+                dst.angular_friction = free_rigid_angular_friction(m, dst);
+            }
         }
-        dst.mu = src.mu;
-        dst.static_mu = (std::isfinite(src.static_mu) && src.static_mu >= 0.0f) ? src.static_mu : src.mu;
-        dst.restitution = src.restitution;
-        dst.adhesion = src.adhesion;
-        dst.adhesive_gap = src.adhesive_gap;
-        dst.torsion_radius = src.torsion_radius;
-        dst.angular_friction = from_c_vec2(src.angular_friction);
-        dst.compliance_ke = src.compliance_ke;
-        dst.compliance_kd = src.compliance_kd;
-        dst.identity = src.identity;
-        dst.reduction_group_a = src.reduction_group_a;
-        dst.reduction_group_b = src.reduction_group_b;
-        dst.motion_a = SurfaceRotation{from_c_vec3(src.motion_a_origin), from_c_vec3(src.motion_a_angular)};
-        dst.motion_b = SurfaceRotation{from_c_vec3(src.motion_b_origin), from_c_vec3(src.motion_b_angular)};
-        dst.external = src.external;
-        if (dst.angular_friction.x == 0.0f && dst.angular_friction.y == 0.0f) {
-            dst.angular_friction = free_rigid_angular_friction(m, dst);
-        }
+        return STEEL_REF_OK;
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
     }
-    return STEEL_REF_OK;
 }
 
 int32_t steel_ref_validate_external_runs(
@@ -578,31 +604,42 @@ int32_t steel_ref_validate_external_runs(
         write_c_error(err, Status::InvalidArgument, "invalidStorage:0|solver or stream is null");
         return -static_cast<int32_t>(STEEL_REF_INVALID_ARGUMENT);
     }
-    std::vector<ExternalContactRun> runs;
-    std::string msg;
-    const Status st = validate_external_contact_runs(
-        solver->impl->model(), solver->impl->capacity(), solver->impl->workspace(),
-        from_c_stream(stream), runs, &msg);
-    if (st != Status::Ok) {
-        write_c_error(err, st, msg);
-        return -static_cast<int32_t>(st);
-    }
-    const int32_t total = static_cast<int32_t>(runs.size());
-    if (out_runs_start_end_page_3i32 != nullptr && max_runs > 0) {
-        const int32_t n = std::min(total, max_runs);
-        for (int32_t i = 0; i < n; ++i) {
-            out_runs_start_end_page_3i32[i * 3 + 0] = runs[static_cast<size_t>(i)].start;
-            out_runs_start_end_page_3i32[i * 3 + 1] = runs[static_cast<size_t>(i)].end;
-            out_runs_start_end_page_3i32[i * 3 + 2] = runs[static_cast<size_t>(i)].key.page;
+    try {
+        std::vector<ExternalContactRun> runs;
+        std::string msg;
+        const Status st = validate_external_contact_runs(
+            solver->impl->model(), solver->impl->capacity(), solver->impl->workspace(),
+            from_c_stream(stream), runs, &msg);
+        if (st != Status::Ok) {
+            write_c_error(err, st, msg);
+            return -static_cast<int32_t>(st);
         }
+        const int32_t total = static_cast<int32_t>(runs.size());
+        if (out_runs_start_end_page_3i32 != nullptr && max_runs > 0) {
+            const int32_t n = std::min(total, max_runs);
+            for (int32_t i = 0; i < n; ++i) {
+                out_runs_start_end_page_3i32[i * 3 + 0] = runs[static_cast<size_t>(i)].start;
+                out_runs_start_end_page_3i32[i * 3 + 1] = runs[static_cast<size_t>(i)].end;
+                out_runs_start_end_page_3i32[i * 3 + 2] = runs[static_cast<size_t>(i)].key.page;
+            }
+        }
+        return total;
+    } catch (const std::bad_alloc&) {
+        write_c_error(err, Status::CapacityExceeded, "out of memory validating external runs");
+        return -static_cast<int32_t>(STEEL_REF_CAPACITY_EXCEEDED);
+    } catch (...) {
+        write_c_error(err, Status::InternalError, "internal error validating external runs");
+        return -static_cast<int32_t>(STEEL_REF_INTERNAL_ERROR);
     }
-    return total;
 }
 
 void steel_ref_cholesky_in_place(const float* A, float* L, int32_t n, float relative_load) {
     if (A == nullptr || L == nullptr || n <= 0) return;
-    std::vector<float> scale(static_cast<size_t>(n), 1.0f);
-    equilibrated_cholesky<float>(A, L, scale.data(), n, relative_load);
+    try {
+        std::vector<float> scale(static_cast<size_t>(n), 1.0f);
+        equilibrated_cholesky<float>(A, L, scale.data(), n, relative_load);
+    } catch (...) {
+    }
 }
 
 int32_t steel_ref_get_friction_patch_rows(
@@ -644,25 +681,29 @@ steel_ref_debug_snapshot* steel_ref_debug_snapshot_capture(
     steel_ref_debug_snapshot_view* out_view
 ) {
     if (solver == nullptr || state == nullptr) return nullptr;
-    auto* handle = new steel_ref_debug_snapshot();
-    handle->data = solver->impl->debug_snapshot(from_c_state(state), world);
-    if (out_view != nullptr) {
-        const DebugSnapshot& d = handle->data;
-        out_view->row_count = d.row_count;
-        out_view->dof_count = d.dof_count;
-        out_view->row_types = d.row_types.data();
-        out_view->row_block_starts = d.row_block_starts.data();
-        out_view->row_block_widths = d.row_block_widths.data();
-        out_view->jacobian = d.jacobian.data();
-        out_view->response = d.response.data();
-        out_view->diagonal = d.diagonal.data();
-        out_view->position_rhs = d.position_rhs.data();
-        out_view->velocity_rhs = d.velocity_rhs.data();
-        out_view->position_impulses = d.position_impulses.data();
-        out_view->constraint_velocities = d.constraint_velocities.data();
-        out_view->final_velocities = d.final_velocities.data();
+    try {
+        auto handle = std::make_unique<steel_ref_debug_snapshot>();
+        handle->data = solver->impl->debug_snapshot(from_c_state(state), world);
+        if (out_view != nullptr) {
+            const DebugSnapshot& d = handle->data;
+            out_view->row_count = d.row_count;
+            out_view->dof_count = d.dof_count;
+            out_view->row_types = d.row_types.data();
+            out_view->row_block_starts = d.row_block_starts.data();
+            out_view->row_block_widths = d.row_block_widths.data();
+            out_view->jacobian = d.jacobian.data();
+            out_view->response = d.response.data();
+            out_view->diagonal = d.diagonal.data();
+            out_view->position_rhs = d.position_rhs.data();
+            out_view->velocity_rhs = d.velocity_rhs.data();
+            out_view->position_impulses = d.position_impulses.data();
+            out_view->constraint_velocities = d.constraint_velocities.data();
+            out_view->final_velocities = d.final_velocities.data();
+        }
+        return handle.release();
+    } catch (...) {
+        return nullptr;
     }
-    return handle;
 }
 
 void steel_ref_debug_snapshot_destroy(steel_ref_debug_snapshot* snap) {

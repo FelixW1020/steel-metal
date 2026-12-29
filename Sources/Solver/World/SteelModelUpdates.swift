@@ -512,9 +512,7 @@ extension SteelCPUSolver {
                 }
             }
         }
-        guard rc == Int32(STEEL_REF_OK.rawValue) else {
-            throw SteelConfigurationError.unsupported("updateLinkFrames failed (status \(rc))")
-        }
+        try checkSteelRefStatus(rc, "updateLinkFrames")
         model = updated
     }
 
@@ -532,9 +530,7 @@ extension SteelCPUSolver {
                     restitution != nil ? pR : nil)
             }
         }
-        guard rc == Int32(STEEL_REF_OK.rawValue) else {
-            throw SteelConfigurationError.unsupported("updateShapeMaterial failed (status \(rc))")
-        }
+        try checkSteelRefStatus(rc, "updateShapeMaterial")
         model = updated
     }
 
@@ -565,9 +561,7 @@ extension SteelCPUSolver {
                 }
             }
         }
-        guard rc == Int32(STEEL_REF_OK.rawValue) else {
-            throw SteelConfigurationError.unsupported("updateJointDOFs failed (status \(rc))")
-        }
+        try checkSteelRefStatus(rc, "updateJointDOFs")
         model = updated
     }
 
@@ -577,9 +571,7 @@ extension SteelCPUSolver {
         let rc = b32.withUnsafeBufferPointer { pB in
             steel_ref_set_body_inertia(refSolver, pB.baseAddress, Int32(b32.count), mass, toCRef(inertia))
         }
-        guard rc == Int32(STEEL_REF_OK.rawValue) else {
-            throw SteelConfigurationError.unsupported("setBodyInertia failed (status \(rc))")
-        }
+        try checkSteelRefStatus(rc, "setBodyInertia")
         model = updated
     }
 }

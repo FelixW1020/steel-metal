@@ -4,8 +4,8 @@
 import Foundation
 import Metal
 import Scene
-import Solver
-import SolverTools
+@testable import Solver
+@testable import SolverTools
 import XCTest
 import simd
 
@@ -167,11 +167,12 @@ final class SteelMetalCompilerTests: XCTestCase {
         let cache = SteelMetalBinaryCache()
         let report = try compiledSolver.compile(options: SteelCompilationOptions(
             mode: .automatic,
-            bakeConfig: SteelBakeConfig(useReverseCholesky: true, loopRolledPGS: true, scheduleLiveRange: true),
             verifyOnFirstBake: true,
             verifyTolerance: 1e-3,
+            verifySteps: 2,
             cacheDirectory: tempDir,
             allowFallbackOnVerificationFailure: false,
+            useLoopRolledPGS: true,
             binaryCache: cache))
 
         XCTAssertEqual(report.strategy, .fullStep1TPerWorld)
@@ -387,19 +388,37 @@ final class SteelMetalCompilerTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let model = makeConstrainedChainModel(worlds: 4, groundEnabled: false)
-        var opt = SteelOptions()
-        opt.iterations = 10
-        opt.massMatrixInterval = 4
-
-        let refSolver = try SteelMetalSolver(model: model, options: opt)
-        let compiledSolver = try SteelMetalSolver(model: model, options: opt)
         let cache = SteelMetalBinaryCache()
 
-        // Verification must pass when massMatrixInterval > 1 (exercises cpuRef.resetHistory()).
+        // 1. Models constructed with massMatrixInterval > 1 are rejected uniformly across both
+        //    .fullStep and .dynamicsStage (falling back cleanly in .automatic).
+        var deferredOpt = SteelOptions()
+        deferredOpt.iterations = 10
+        deferredOpt.massMatrixInterval = 4
+        let deferredSolver = try SteelMetalSolver(model: model, options: deferredOpt)
+        let deferredAuto = try deferredSolver.compile(options: SteelCompilationOptions(
+            mode: .automatic, cacheDirectory: tempDir, binaryCache: cache))
+        XCTAssertEqual(deferredAuto.strategy, .fallbackGeneral)
+        XCTAssertFalse(deferredAuto.injected)
+        XCTAssertThrowsError(try deferredSolver.compile(options: SteelCompilationOptions(
+            mode: .fullStep, cacheDirectory: tempDir, binaryCache: cache)))
+        XCTAssertThrowsError(try deferredSolver.compile(options: SteelCompilationOptions(
+            mode: .dynamicsStage, cacheDirectory: tempDir, binaryCache: cache)))
+
+        // 2. Compiling with massMatrixInterval == 1, running 1 compiled full-step, then mutating
+        //    massMatrixInterval = 4 invalidates the hook; massFactorTimeStep = nil ensures the
+        //    general solver refreshes bL cleanly instead of dividing by zero on uninitialized bL.
+        var opt = SteelOptions()
+        opt.iterations = 10
+        opt.massMatrixInterval = 1
+        let refSolver = try SteelMetalSolver(model: model, options: opt)
+        let compiledSolver = try SteelMetalSolver(model: model, options: opt)
+
         let report = try compiledSolver.compile(options: SteelCompilationOptions(
             mode: .fullStep,
             verifyOnFirstBake: true,
             verifyTolerance: 1e-3,
+            verifySteps: 2,
             cacheDirectory: tempDir,
             allowFallbackOnVerificationFailure: false,
             binaryCache: cache))
@@ -412,15 +431,12 @@ final class SteelMetalCompilerTests: XCTestCase {
         refSolver.upload(st0, resetSolverHistory: true)
         compiledSolver.upload(st0, resetSolverHistory: true)
 
-        // Run 1 step on compiled full-step (leaves stepCounter == 1, which is not a multiple of 4).
         try refSolver.run(steps: 1, dt: dt)
         try compiledSolver.run(steps: 1, dt: dt)
         XCTAssertTrue(compiledSolver.lastRunUsedSpecializedFullStep)
 
-        // Force fallback to general solver on steps 2..4 (stepCounter % 4 != 0).
-        // With massFactorTimeStep = nil after compiled full-step, the general path refreshes bL
-        // cleanly instead of dividing by zero on an uninitialized bL buffer.
-        compiledSolver.clearCompiledHooks()
+        refSolver.options.massMatrixInterval = 4
+        compiledSolver.options.massMatrixInterval = 4
         try refSolver.run(steps: 3, dt: dt)
         try compiledSolver.run(steps: 3, dt: dt)
         XCTAssertFalse(compiledSolver.lastRunUsedSpecializedFullStep)
@@ -629,16 +645,16 @@ final class SteelMetalCompilerTests: XCTestCase {
         let model = makeConstrainedChainModel(worlds: 4, groundEnabled: false)
         let solver = try SteelMetalSolver(model: model, options: SteelOptions())
         let cache = SteelMetalBinaryCache()
-        let dynCfg = SteelBakeConfig(dynamicMask: .massInertia)
+        let dynMask = SteelBakeDynamicMask.massInertia.rawValue
 
         let rAuto = try solver.compile(options: SteelCompilationOptions(
-            mode: .automatic, bakeConfig: dynCfg, cacheDirectory: tempDir, binaryCache: cache))
+            mode: .automatic, cacheDirectory: tempDir, dynamicParamMask: dynMask, binaryCache: cache))
         XCTAssertEqual(rAuto.strategy, .fallbackGeneral)
         XCTAssertFalse(rAuto.injected)
 
         do {
             _ = try solver.compile(options: SteelCompilationOptions(
-                mode: .fullStep, bakeConfig: dynCfg, cacheDirectory: tempDir, binaryCache: cache))
+                mode: .fullStep, cacheDirectory: tempDir, dynamicParamMask: dynMask, binaryCache: cache))
             XCTFail("Expected SteelCompilationError.unsupportedModel for dynamicMask in .fullStep mode")
         } catch SteelCompilationError.unsupportedModel {
             // expected
@@ -646,7 +662,7 @@ final class SteelMetalCompilerTests: XCTestCase {
 
         do {
             _ = try solver.compile(options: SteelCompilationOptions(
-                mode: .dynamicsStage, bakeConfig: dynCfg, cacheDirectory: tempDir, binaryCache: cache))
+                mode: .dynamicsStage, cacheDirectory: tempDir, dynamicParamMask: dynMask, binaryCache: cache))
             XCTFail("Expected SteelCompilationError.unsupportedModel for dynamicMask in .dynamicsStage mode")
         } catch SteelCompilationError.unsupportedModel {
             // expected
@@ -789,8 +805,12 @@ final class SteelMetalCompilerTests: XCTestCase {
         }
     }
 
-    func testStagedDynamicsFissionCompilesOnMetalGPU() throws {
+    func testStagedArticulationFissionAndMultiKernelBinaryArchive() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("steel-staged-art-archive-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
         let model = make30DofBranchedTreeModel()
         let cpu = SteelCPUSolver(model: model, options: SteelOptions())
 
@@ -800,28 +820,74 @@ final class SteelMetalCompilerTests: XCTestCase {
             config: SteelBakeConfig(fissionDofThreshold: 28))
         XCTAssertEqual(decision.strategy, .stagedDynamics)
 
-        guard let staged = cpu.traceWorldStagedDynamics(world: 0) else {
-            return XCTFail("traceWorldStagedDynamics returned nil")
+        guard let staged = cpu.traceArticulationMetalStagedDynamics(art: 0) else {
+            return XCTFail("traceArticulationMetalStagedDynamics returned nil")
         }
         let summary = staged.summary
         XCTAssertGreaterThan(summary.stage0.totalNodes, 0)
         XCTAssertGreaterThan(summary.stage1.totalNodes, 0)
         XCTAssertGreaterThan(summary.hnzCount, 0)
-        XCTAssertEqual(summary.hnzCount, summary.lnzCount)
 
-        let msl = staged.emitMetal(prefix: "tree30", scheduleLiveRange: true)
-        XCTAssertTrue(msl.contains("kernel void tree30_stage0("))
-        XCTAssertTrue(msl.contains("kernel void tree30_stage1("))
+        let pfx = "tree30_art"
+        let fn0 = "\(pfx)_stage0"
+        let fn1 = "\(pfx)_stage1"
+        let lStride = model.dofCount * model.dofCount
+        let cache1 = SteelMetalBinaryCache()
+        let bundleCold = try cache1.pipelines(
+            device: device,
+            cacheHash: 0x1122_3344_5566_7788,
+            functionNames: [fn0, fn1],
+            source: {
+                staged.emitMetal(
+                    prefix: pfx,
+                    coordCountWorld: model.coordCount,
+                    dofCountWorld: model.dofCount,
+                    bodyCountWorld: model.bodyCount,
+                    artCountWorld: model.articulationCount,
+                    lStrideWorld: lStride)
+            },
+            cacheDirectory: tempDir)
+        let c0 = try XCTUnwrap(bundleCold[fn0])
+        let c1 = try XCTUnwrap(bundleCold[fn1])
+        XCTAssertFalse(c0.fromMemoryCache)
+        XCTAssertFalse(c0.fromBinaryArchive)
+        XCTAssertEqual(c0.archiveURL, c1.archiveURL, "Both staged kernels must share one .metalarchive")
+        XCTAssertTrue(c0.source.contains("kernel void \(fn0)("))
+        XCTAssertTrue(c0.source.contains("kernel void \(fn1)("))
+        XCTAssertGreaterThan(c0.pipeline.maxTotalThreadsPerThreadgroup, 0)
+        XCTAssertGreaterThan(c1.pipeline.maxTotalThreadsPerThreadgroup, 0)
+        XCTAssertEqual(cache1.coldCompiles, 1)
 
-        let opts = MTLCompileOptions()
-        opts.fastMathEnabled = true
-        let lib = try device.makeLibrary(source: msl, options: opts)
-        let fn0 = try XCTUnwrap(lib.makeFunction(name: "tree30_stage0"))
-        let fn1 = try XCTUnwrap(lib.makeFunction(name: "tree30_stage1"))
-        let pso0 = try device.makeComputePipelineState(function: fn0)
-        let pso1 = try device.makeComputePipelineState(function: fn1)
-        XCTAssertGreaterThan(pso0.maxTotalThreadsPerThreadgroup, 0)
-        XCTAssertGreaterThan(pso1.maxTotalThreadsPerThreadgroup, 0)
+        // Verify disk directory contains exactly ONE .metal and ONE .metalarchive for both stages.
+        let diskFiles = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+        XCTAssertEqual(diskFiles.filter { $0.hasSuffix(".metal") }.count, 1)
+        XCTAssertEqual(diskFiles.filter { $0.hasSuffix(".metalarchive") }.count, 1)
+
+        // Memory cache hit serves both stages without re-invoking source emission.
+        let bundleMem = try cache1.pipelines(
+            device: device,
+            cacheHash: 0x1122_3344_5566_7788,
+            functionNames: [fn0, fn1],
+            source: {
+                XCTFail("Memory hit should not re-emit staged MSL")
+                return ""
+            },
+            cacheDirectory: tempDir)
+        XCTAssertEqual(bundleMem[fn0]?.fromMemoryCache, true)
+        XCTAssertEqual(bundleMem[fn1]?.fromMemoryCache, true)
+        XCTAssertEqual(cache1.memoryHits, 1)
+
+        // Fresh cache instance loads both stages from the single shared .metalarchive.
+        let cache2 = SteelMetalBinaryCache()
+        let bundleArchive = try cache2.pipelines(
+            device: device,
+            cacheHash: 0x1122_3344_5566_7788,
+            functionNames: [fn0, fn1],
+            source: { "" },
+            cacheDirectory: tempDir)
+        XCTAssertEqual(bundleArchive[fn0]?.fromBinaryArchive, true)
+        XCTAssertEqual(bundleArchive[fn1]?.fromBinaryArchive, true)
+        XCTAssertEqual(cache2.archiveHits, 1)
     }
 
     func testResidentSolverFullStepCompileResetMaskInvalidationAndClear() throws {
@@ -1066,6 +1132,7 @@ final class SteelMetalCompilerTests: XCTestCase {
         XCTAssertFalse(compCPU.hasCompiledHooks)
 
         let report = try compCPU.compile(
+            dt: 1.0 / 240.0,
             verify: true,
             verifyTolerance: 2e-3,
             verifySteps: 2,
@@ -1074,9 +1141,41 @@ final class SteelMetalCompilerTests: XCTestCase {
         XCTAssertEqual(report.totalArticulations, model.articulationCount)
         XCTAssertGreaterThan(report.bakedArticulations, 0)
         XCTAssertTrue(report.injected)
-        XCTAssertTrue(report.verificationPassed)
+        XCTAssertEqual(report.verificationPassed, true)
         XCTAssertLessThan(report.maxError, 1e-4)
         XCTAssertTrue(compCPU.hasCompiledHooks)
+
+        // verify: false must report verificationPassed == nil (not true).
+        let unverifiedReport = try compCPU.compile(verify: false)
+        XCTAssertTrue(unverifiedReport.injected)
+        XCTAssertNil(unverifiedReport.verificationPassed)
+
+        // Ineligible model (.bodyParentForce) returns nil verificationPassed on fallback and throws
+        // SteelCompilationError.unsupportedModel when allowFallbackOnIneligibility == false.
+        var obsOpt = opt
+        obsOpt.observables = [.bodyParentForce]
+        let ineligibleCPU = SteelCPUSolver(model: model, options: obsOpt)
+        let ineligFallback = try ineligibleCPU.compile(allowFallbackOnIneligibility: true)
+        XCTAssertFalse(ineligFallback.injected)
+        XCTAssertNil(ineligFallback.verificationPassed)
+        XCTAssertThrowsError(try ineligibleCPU.compile(allowFallbackOnIneligibility: false)) { error in
+            guard case SteelCompilationError.unsupportedModel = error else {
+                return XCTFail("Expected SteelCompilationError.unsupportedModel, got \(error)")
+            }
+        }
+
+        // Per-world worldGravities must be preserved during CPU compile verification.
+        var wgModel = makeConstrainedChainModel(worlds: 2, groundEnabled: false)
+        try wgModel.setWorldGravity([F3(0, 0, -9.81), F3(0, 0, -1.62)])
+        let wgCPU = SteelCPUSolver(model: wgModel, options: opt)
+        let wgReport = try wgCPU.compile(
+            dt: 1.0 / 120.0,
+            verify: true,
+            verifyTolerance: 2e-3,
+            verifySteps: 2,
+            allowFallbackOnVerificationFailure: false)
+        XCTAssertTrue(wgReport.injected)
+        XCTAssertEqual(wgReport.verificationPassed, true)
 
         let dt: Float = 1.0 / 240.0
         var refState = SteelState(model: model)
@@ -1103,7 +1202,7 @@ final class SteelMetalCompilerTests: XCTestCase {
             verifySteps: 2,
             allowFallbackOnVerificationFailure: true)
         XCTAssertFalse(fallbackReport.injected)
-        XCTAssertFalse(fallbackReport.verificationPassed)
+        XCTAssertEqual(fallbackReport.verificationPassed, false)
         XCTAssertFalse(compCPU.hasCompiledHooks)
 
         // Re-compile succeeds repeatedly without leaking, and clearCompiledHooks resets state cleanly.
@@ -1113,6 +1212,7 @@ final class SteelMetalCompilerTests: XCTestCase {
             verifySteps: 2,
             allowFallbackOnVerificationFailure: false)
         XCTAssertTrue(recompiled.injected)
+        XCTAssertEqual(recompiled.verificationPassed, true)
         XCTAssertTrue(compCPU.hasCompiledHooks)
 
         compCPU.clearCompiledHooks()
@@ -1155,27 +1255,27 @@ final class SteelMetalCompilerTests: XCTestCase {
             let cacheCold = SteelMetalBinaryCache()
             let rUnrolled = try compSolver.compile(options: SteelCompilationOptions(
                 mode: .fullStep,
-                bakeConfig: SteelBakeConfig(loopRolledPGS: false),
                 verifyOnFirstBake: false,
                 cacheDirectory: tempDir,
+                useLoopRolledPGS: false,
                 binaryCache: SteelMetalBinaryCache()))
             let rRolledCold = try compSolver.compile(options: SteelCompilationOptions(
                 mode: .fullStep,
-                bakeConfig: SteelBakeConfig(loopRolledPGS: true),
                 verifyOnFirstBake: true,
                 cacheDirectory: tempDir,
+                useLoopRolledPGS: true,
                 binaryCache: cacheCold))
             let rRolledArchive = try compSolver.compile(options: SteelCompilationOptions(
                 mode: .fullStep,
-                bakeConfig: SteelBakeConfig(loopRolledPGS: true),
                 verifyOnFirstBake: false,
                 cacheDirectory: tempDir,
+                useLoopRolledPGS: true,
                 binaryCache: SteelMetalBinaryCache()))
             let rRolledMem = try compSolver.compile(options: SteelCompilationOptions(
                 mode: .fullStep,
-                bakeConfig: SteelBakeConfig(loopRolledPGS: true),
                 verifyOnFirstBake: false,
                 cacheDirectory: tempDir,
+                useLoopRolledPGS: true,
                 binaryCache: cacheCold))
 
             let st0 = SteelState(model: model)
@@ -1456,5 +1556,316 @@ final class SteelMetalCompilerTests: XCTestCase {
         compBiped.download(into: &compBipedOut)
         XCTAssertLessThan(maxDiff(compBipedOut.q, refBipedOut.q), 5e-4)
         XCTAssertLessThan(maxDiff(compBipedOut.qd, refBipedOut.qd), 2e-3)
+    }
+
+    // MARK: - Review Regression Tests
+
+    func testMultiWorldLoopClosureExtractionAndVelocityLimitedDriveParity() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("No Metal device") }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("steel-compiler-closure-extract-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cache = SteelMetalBinaryCache()
+        let dt: Float = 1.0 / 240.0
+
+        var closureModel = makeConstrainedChainModel(worlds: 8, groundEnabled: false)
+        // Velocity-limited drives on every DOF + loop closures connecting body 0 and body 3.
+        for d in 0..<closureModel.dofCount {
+            closureModel.targetKe[d] = 90
+            closureModel.targetKd[d] = 8
+            closureModel.velocityLimit[d] = 3.0
+        }
+        let nbPerW = closureModel.bodyCount / closureModel.worldCount
+        closureModel.closureWorldStart = [0]
+        for w in 0..<closureModel.worldCount {
+            closureModel.closureBodyA.append(Int32(w * nbPerW + 0))
+            closureModel.closureBodyB.append(Int32(w * nbPerW + 3))
+            closureModel.closureRA.append(F3(0, 0, -0.12))
+            closureModel.closureRB.append(F3(0, 0, 0.12))
+            closureModel.closureRestRotation.append(Quat(ix: 0, iy: 0, iz: 0, r: 1))
+            closureModel.closureLockRotation.append(1)
+            closureModel.closureEnabled.append(true)
+            closureModel.closureHingeAxisA.append(F3(0, 1, 0))
+            closureModel.closureHingeAxisB.append(F3(0, 1, 0))
+            closureModel.closureArmature.append(0.0)
+            closureModel.closureDamping.append(0.0)
+            closureModel.closureFracture.append(.infinity)
+            closureModel.closureFractureLinear.append(0)
+            closureModel.closureStartsReleased.append(0)
+            closureModel.closureWorldStart.append(Int32(w + 1))
+        }
+
+        // Verify steelExtractWorldZeroModel preserves world-0 loop closures cleanly.
+        let single = try XCTUnwrap(steelExtractWorldZeroModel(from: closureModel))
+        XCTAssertEqual(single.closureBodyA, [0])
+        XCTAssertEqual(single.closureBodyB, [3])
+        XCTAssertEqual(single.closureWorldStart, [0, 1])
+        XCTAssertEqual(single.closureLockRotation, [1])
+        XCTAssertEqual(single.closureEnabled, [true])
+        XCTAssertEqual(single.closureRA, [F3(0, 0, -0.12)])
+        XCTAssertEqual(single.closureRB, [F3(0, 0, 0.12)])
+
+        // Non-uniform closure parameters across worlds must be rejected.
+        var nonUniformClosure = closureModel
+        nonUniformClosure.closureRA[3] = F3(0, 0, -0.25)
+        XCTAssertNotNil(steelValidateUniformWorldParameters(model: nonUniformClosure))
+
+        var opt = SteelOptions()
+        opt.iterations = 12
+        let ref = try SteelMetalSolver(model: closureModel, options: opt)
+        let comp = try SteelMetalSolver(model: closureModel, options: opt)
+        let report = try comp.compile(options: SteelCompilationOptions(
+            mode: .automatic,
+            verifyOnFirstBake: true,
+            verifyTolerance: 2e-3,
+            verifySteps: 2,
+            cacheDirectory: tempDir,
+            allowFallbackOnVerificationFailure: false,
+            binaryCache: cache))
+        XCTAssertEqual(report.strategy, .dynamicsStage1TPerWorld)
+        XCTAssertTrue(report.injected)
+        XCTAssertEqual(report.verificationPassed, true)
+
+        let st0 = SteelState(model: closureModel)
+        ref.upload(st0, resetSolverHistory: true)
+        comp.upload(st0, resetSolverHistory: true)
+        try ref.run(steps: 12, dt: dt)
+        try comp.run(steps: 12, dt: dt)
+        XCTAssertTrue(comp.lastStepUsedSpecializedDynamics)
+
+        var refOut = SteelState(model: closureModel)
+        var compOut = SteelState(model: closureModel)
+        ref.download(into: &refOut)
+        comp.download(into: &compOut)
+        XCTAssertLessThan(maxDiff(compOut.q, refOut.q), 5e-4)
+        XCTAssertLessThan(maxDiff(compOut.qd, refOut.qd), 2e-3)
+    }
+
+    func testConstraintOptionMutationAndPredictiveContactOverflowSafety() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("steel-compiler-opt-inval-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cache = SteelMetalBinaryCache()
+        let dt: Float = 1.0 / 240.0
+
+        // 1. Mutating frictionModel (.patch <-> .point) must invalidate specialized steel_gs_solve.
+        var boxArts: [SteelArticulation] = []
+        for _ in 0..<6 {
+            let body = SteelBody(
+                mass: 1.0, inertia: F3(0.02, 0.02, 0.02),
+                shape: .box(F3(0.1, 0.1, 0.1)), friction: 0.6)
+            let joint = SteelJoint(type: .free, parent: -1, child: 0)
+            boxArts.append(SteelArticulation(bodies: [body], joints: [joint]))
+        }
+        var boxModel = SteelModel(articulations: boxArts, worlds: 32, allowWorldRootForest: true)
+        boxModel.groundEnabled = true
+        for w in 0..<32 {
+            for i in 0..<6 {
+                boxModel.initialQ[w * 42 + i * 7 + 2] = 0.12 + Float(i) * 0.22
+                boxModel.initialQ[w * 42 + i * 7 + 6] = 1.0
+            }
+        }
+        var opt = SteelOptions()
+        opt.iterations = 8
+        opt.frictionModel = .patch
+        let ref = try SteelMetalSolver(model: boxModel, options: opt, device: device)
+        let comp = try SteelMetalSolver(model: boxModel, options: opt, device: device)
+        let rep = try comp.compile(options: SteelCompilationOptions(
+            mode: .automatic,
+            verifyOnFirstBake: true,
+            verifyTolerance: 2e-3,
+            verifySteps: 2,
+            cacheDirectory: tempDir,
+            allowFallbackOnVerificationFailure: false,
+            binaryCache: cache))
+        XCTAssertTrue(rep.injected)
+        XCTAssertEqual(rep.verificationPassed, true)
+        // Constraint pipeline cold-compiled -> report must not falsely claim memory cache hit.
+        XCTAssertFalse(rep.fromMemoryCache)
+
+        let st0 = SteelState(model: boxModel)
+        ref.upload(st0, resetSolverHistory: true)
+        comp.upload(st0, resetSolverHistory: true)
+        try ref.run(steps: 2, dt: dt)
+        try comp.run(steps: 2, dt: dt)
+        XCTAssertTrue(comp.lastStepUsedSpecializedGsSolve)
+
+        // Mutating .patch -> .point must invalidate specialized steel_gs_solve.
+        ref.options.frictionModel = .point
+        comp.options.frictionModel = .point
+        try ref.run(steps: 4, dt: dt)
+        try comp.run(steps: 4, dt: dt)
+        XCTAssertFalse(
+            comp.lastStepUsedSpecializedGsSolve,
+            "Mutating frictionModel .patch -> .point must invalidate specialized steel_gs_solve")
+        var refOut = SteelState(model: boxModel)
+        var compOut = SteelState(model: boxModel)
+        ref.download(into: &refOut)
+        comp.download(into: &compOut)
+        XCTAssertLessThan(maxDiff(compOut.q, refOut.q), 5e-4)
+
+        // 2. Mutating speculativeContactGapMax on a solver allocated without predictive contacts
+        //    must invalidate stamped hooks AND keep context.predictsContacts == false (no bBodySpeed OOB).
+        let biped = makeFreeBipedModel(worlds: 4, groundEnabled: true)
+        var nonPredOpt = SteelOptions()
+        nonPredOpt.speculativeContactGapMax = nil
+        let solver = try SteelMetalSolver(model: biped, options: nonPredOpt, device: device)
+        XCTAssertFalse(solver.compilationProfile.predictsContacts)
+        let dynEncoder = try SteelMetalCodegen.compileDynamicsEncoder(
+            for: biped, options: nonPredOpt, device: device)
+        // Install WITHOUT expectedDynamicsOptions to verify buffer-length guard directly.
+        solver.specializationHooks = SteelMetalSpecializationHooks(
+            dynamicsEncoder: dynEncoder,
+            expectedModelRevision: solver.currentModelRevision)
+        solver.options.speculativeContactGapMax = 0.05
+        XCTAssertFalse(solver.compilationProfile.predictsContacts)
+        try solver.run(steps: 2, dt: dt)
+        XCTAssertTrue(solver.lastStepUsedSpecializedDynamics)
+        var out = SteelState(model: biped)
+        solver.download(into: &out)
+        XCTAssertTrue(out.q.allSatisfy(\.isFinite))
+        XCTAssertTrue(out.qd.allSatisfy(\.isFinite))
+    }
+
+    func testSparseLFactorBufferGpuZeroFillAfterGeneralFallback() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("steel-compiler-gpuzero-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cache = SteelMetalBinaryCache()
+        let dt: Float = 1.0 / 240.0
+
+        // 12-DOF branched biped has non-ancestor off-diagonal entries in bL skipped by sparse-L kernels.
+        let model = makeFreeBipedModel(worlds: 4, groundEnabled: true)
+        let ref = try SteelMetalSolver(model: model, options: SteelOptions(), device: device)
+        let comp = try SteelMetalSolver(model: model, options: SteelOptions(), device: device)
+
+        let rep = try comp.compile(options: SteelCompilationOptions(
+            mode: .dynamicsStage,
+            verifyOnFirstBake: true,
+            verifyTolerance: 2e-3,
+            verifySteps: 2,
+            cacheDirectory: tempDir,
+            allowFallbackOnVerificationFailure: false,
+            binaryCache: cache))
+        XCTAssertTrue(rep.injected)
+        let savedHooks = comp.specializationHooks
+
+        let st0 = SteelState(model: model)
+        ref.upload(st0, resetSolverHistory: true)
+        comp.upload(st0, resetSolverHistory: true)
+
+        // Step 1: run compiled dynamics.
+        try ref.run(steps: 2, dt: dt)
+        try comp.run(steps: 2, dt: dt)
+        XCTAssertTrue(comp.lastStepUsedSpecializedDynamics)
+
+        // Step 2: fall back to general dynamics, then poison bL with garbage values to simulate
+        // stale off-ancestor data before re-enabling compiled dynamics without CPU zeroing.
+        comp.clearCompiledHooks()
+        try ref.run(steps: 1, dt: dt)
+        try comp.run(steps: 1, dt: dt)
+        XCTAssertFalse(comp.lastStepUsedSpecializedDynamics)
+
+        let lCount = comp.bL.length / MemoryLayout<Float>.stride
+        let lPtr = comp.bL.contents().assumingMemoryBound(to: Float.self)
+        for i in 0..<lCount { lPtr[i] = 1234.5 }
+
+        // Step 3: re-install compiled hooks -> GPU fillZero must clear stale bL before sparse-L runs.
+        comp.specializationHooks = savedHooks
+        try ref.run(steps: 4, dt: dt)
+        try comp.run(steps: 4, dt: dt)
+        XCTAssertTrue(comp.lastStepUsedSpecializedDynamics)
+
+        var refOut = SteelState(model: model)
+        var compOut = SteelState(model: model)
+        ref.download(into: &refOut)
+        comp.download(into: &compOut)
+        XCTAssertLessThan(maxDiff(compOut.q, refOut.q), 5e-4)
+        XCTAssertLessThan(maxDiff(compOut.qd, refOut.qd), 2e-3)
+        // Verify off-ancestor entry (leg 1 DOF 9 vs leg 0 DOF 6) was actually zeroed on GPU.
+        XCTAssertEqual(lPtr[9 * 12 + 6], 0.0, accuracy: 1e-6)
+    }
+
+    func testMultiWorldGsSolveVerificationParity() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("steel-compiler-gssolve-ver-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cache = SteelMetalBinaryCache()
+        let dt: Float = 1.0 / 240.0
+
+        // 64 worlds x 10 identical 4-DOF revolute chains (40 DOFs/world, longestFactorRow = 8)
+        // -> selects L=8 (4 worlds/SIMDgroup) and verifies cross-lane isolation on a 4-world
+        // verification batch with distinct per-world perturbed states!
+        var chainArts: [SteelArticulation] = []
+        for idx in 0..<10 {
+            let xOff = Float(idx) * 0.6
+            var bodies: [SteelBody] = []
+            var joints: [SteelJoint] = []
+            for seg in 0..<4 {
+                bodies.append(SteelBody(
+                    mass: 1.0, inertia: F3(0.02, 0.02, 0.02),
+                    com: F3(0, 0, -0.1),
+                    shape: seg == 3 ? .sphere(radius: 0.08) : .none,
+                    friction: 0.6))
+                var j = SteelJoint(
+                    type: .revolute,
+                    parent: Int32(seg == 0 ? -1 : seg - 1),
+                    child: Int32(seg),
+                    parentAnchor: Transform(
+                        position: seg == 0 ? F3(xOff, 0, 0.65) : F3(0, 0, -0.18),
+                        rotation: Quat(real: 1, imag: .zero)),
+                    axis: F3(0, 1, 0),
+                    armature: 0.02)
+                j.targetKe = 60
+                j.targetKd = 5
+                j.limitLower = -1.2
+                j.limitUpper = 1.2
+                joints.append(j)
+            }
+            chainArts.append(SteelArticulation(bodies: bodies, joints: joints))
+        }
+        var model = SteelModel(articulations: chainArts, worlds: 64, allowWorldRootForest: true)
+        model.groundEnabled = true
+        for w in 0..<64 {
+            let qBase = w * 40
+            for d in 0..<40 {
+                model.initialQ[qBase + d] = 0.2 * sin(Float(w + 1) * 0.13 + Float(d) * 0.17)
+            }
+        }
+        var opt = SteelOptions()
+        opt.iterations = 10
+        let ref = try SteelMetalSolver(model: model, options: opt, device: device)
+        let comp = try SteelMetalSolver(model: model, options: opt, device: device)
+        let report = try comp.compile(options: SteelCompilationOptions(
+            mode: .automatic,
+            verifyOnFirstBake: true,
+            verifyTolerance: 2e-3,
+            verifySteps: 2,
+            cacheDirectory: tempDir,
+            allowFallbackOnVerificationFailure: false,
+            binaryCache: cache))
+        XCTAssertTrue(report.injected)
+        XCTAssertEqual(report.verificationPassed, true)
+        XCTAssertFalse(report.fromMemoryCache, "Constraint-only cold compile must not report fromMemoryCache == true")
+        XCTAssertNil(comp.specializationHooks?.dynamicsEncoder)
+        XCTAssertNotNil(comp.specializationHooks?.gsSolveSpecialization)
+        XCTAssertEqual(comp.specializationHooks?.gsSolveSpecialization?.worldLanes, 8)
+
+        let st0 = SteelState(model: model)
+        ref.upload(st0, resetSolverHistory: true)
+        comp.upload(st0, resetSolverHistory: true)
+        try ref.run(steps: 10, dt: dt)
+        try comp.run(steps: 10, dt: dt)
+        XCTAssertTrue(comp.lastStepUsedSpecializedGsSolve)
+
+        var refOut = SteelState(model: model)
+        var compOut = SteelState(model: model)
+        ref.download(into: &refOut)
+        comp.download(into: &compOut)
+        XCTAssertLessThan(maxDiff(compOut.q, refOut.q), 5e-4)
+        XCTAssertLessThan(maxDiff(compOut.qd, refOut.qd), 2e-3)
     }
 }

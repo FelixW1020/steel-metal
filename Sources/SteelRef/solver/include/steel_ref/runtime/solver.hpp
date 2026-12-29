@@ -79,7 +79,7 @@ public:
 
     const ModelData& model() const noexcept { return model_; }
     const Options& options() const noexcept { return options_; }
-    void set_options(const Options& opt);
+    Status set_options(const Options& opt);
     const Capacity& capacity() const noexcept { return capacity_; }
     ContactStorageMode contact_storage() const noexcept { return storage_; }
     ContactResponse contact_response() const noexcept { return response_; }
@@ -201,6 +201,8 @@ private:
     Status step_impl(
         StateView& state, const ContactStreamView* external_contacts,
         float dt, bool checked, std::string* err);
+    Status validate_structure(std::string* err) const;
+    static Status validate_options(const Options& opt, std::string* err);
     Status validate_configuration(std::string* err) const;
     Status validate_state_view(const StateView& state, bool checked, std::string* err) const;
     Status run_stage(StageId id, StepContext& ctx, StageFn default_fn);

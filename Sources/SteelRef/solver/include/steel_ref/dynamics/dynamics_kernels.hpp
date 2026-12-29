@@ -679,9 +679,6 @@ void dispatch_factorize_art(
 void dispatch_cholesky_solve_art(
     const ModelData& m, int32_t art, float* x_at_base, const Workspace& ws,
     const SpecializationRegistry* reg = nullptr);
-bool dispatch_fused_prepare_art(
-    const ModelData& m, const Options& opt, const StateView& s, float dt, int32_t art, Workspace& ws,
-    const SpecializationRegistry* reg = nullptr);
 
 }  // namespace stages
 

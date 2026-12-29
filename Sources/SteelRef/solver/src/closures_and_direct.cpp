@@ -27,33 +27,6 @@ namespace steel_ref {
 
 namespace {
 
-inline float row_coupling_jy(const WorldRows& r, int32_t test, int32_t response) noexcept {
-    float value = 0.0f;
-    const size_t ti = static_cast<size_t>(test);
-    const size_t ri = static_cast<size_t>(response);
-    for (int32_t ts = 0; ts < 2; ++ts) {
-        const int32_t tw = r.block_width[ti * 2u + static_cast<size_t>(ts)];
-        if (tw <= 0) continue;
-        const int32_t tb = r.block_start[ti * 2u + static_cast<size_t>(ts)];
-        const float* jt_base = r.j_slot(test, ts);
-        for (int32_t ys = 0; ys < 2; ++ys) {
-            const int32_t yw = r.block_width[ri * 2u + static_cast<size_t>(ys)];
-            if (yw <= 0) continue;
-            const int32_t yb = r.block_start[ri * 2u + static_cast<size_t>(ys)];
-            const int32_t lo = std::max(tb, yb);
-            const int32_t hi = std::min(tb + tw, yb + yw);
-            if (lo >= hi) continue;
-            const float* jt = jt_base + (lo - tb);
-            const float* yr = r.y_slot(response, ys) + (lo - yb);
-            const int32_t len = hi - lo;
-            for (int32_t k = 0; k < len; ++k) {
-                value += jt[k] * yr[k];
-            }
-        }
-    }
-    return value;
-}
-
 /// 3x3 cyclic Jacobi eigenvectors as rows of E (descending eigenvalue, largest-magnitude component >= 0),
 /// matching `SteelSolve.swift`'s `sym3Eig` in float32.
 inline void closure_sym3_eig(
@@ -702,12 +675,13 @@ std::shared_ptr<ClosureDirectModelPlan> build_closure_direct_model_plan(const Mo
         const int32_t body_b = m.closure_body_b[c];
         if (body_b < 0) continue;
         if (c < m.closure_starts_released.size() && m.closure_starts_released[c] != 0) continue;
-        const int32_t art_b = m.joint_art[static_cast<size_t>(body_b)];
-        if (prescribed_art[static_cast<size_t>(art_b)] != 0) continue;
-        if (body_a >= 0 && prescribed_art[static_cast<size_t>(m.joint_art[static_cast<size_t>(body_a)])] != 0) {
+        const int32_t art_b = m.art_of_body(body_b);
+        if (art_b < 0 || prescribed_art[static_cast<size_t>(art_b)] != 0) continue;
+        const int32_t art_a = (body_a >= 0) ? m.art_of_body(body_a) : -1;
+        if (body_a >= 0 && (art_a < 0 || prescribed_art[static_cast<size_t>(art_a)] != 0)) {
             continue;
         }
-        const bool same_or_world = (body_a < 0) || (m.joint_art[static_cast<size_t>(body_a)] == art_b);
+        const bool same_or_world = (body_a < 0) || (art_a == art_b);
         const bool has_rotor =
             (c < m.closure_armature.size() && m.closure_armature[c] > 0.0f) ||
             (c < m.closure_damping.size() && m.closure_damping[c] > 0.0f);
@@ -763,7 +737,7 @@ std::shared_ptr<ClosureDirectModelPlan> build_closure_direct_model_plan(const Mo
             };
             for (int32_t body : bodies) {
                 if (body < 0) continue;
-                int32_t jj = body;
+                int32_t jj = m.joint_of_body(body);
                 while (jj >= j_start) {
                     const int32_t ds = m.joint_qd_start[static_cast<size_t>(jj)] - dof_start;
                     const int32_t de = m.joint_qd_start[static_cast<size_t>(jj + 1)] - dof_start;
@@ -1467,7 +1441,7 @@ void append_closure_rows(
             rod_strain<float>(q_rel, m.closure_cable_rest_q[cu], e_ang, Jw);
             const bool same_art =
                 (body_a >= 0) &&
-                (m.joint_art[static_cast<size_t>(body_a)] == m.joint_art[static_cast<size_t>(body_b)]);
+                (m.art_of_body(body_a) == m.art_of_body(body_b));
             const bool has_dahl =
                 !ws.dahl_closure_init.empty() &&
                 cu < m.closure_cable_dahl_tau.size() &&
@@ -1569,9 +1543,9 @@ void append_closure_rows(
 
         const int32_t closure_start = r.count;
         const int32_t closure_end = closure_start + closure_rows;
-        const int32_t art_b = m.joint_art[static_cast<size_t>(body_b)];
+        const int32_t art_b = m.art_of_body(body_b);
         const bool same_art =
-            (body_a >= 0) && (m.joint_art[static_cast<size_t>(body_a)] == art_b);
+            (body_a >= 0) && (m.art_of_body(body_a) == art_b);
 
         // Root-relative anchor gap (Newton PR #41).
         const Vec3f origin_b = ws.art_origin[static_cast<size_t>(art_b)];
@@ -1693,7 +1667,7 @@ void append_closure_rows(
 }
 
 void prepare_closure_factors(
-    const ModelData& m, const Options& opt, Workspace& ws, RowStorage& rows,
+    const ModelData& m, const Options& opt, float dt, Workspace& ws, RowStorage& rows,
     int32_t world, bool seed_warm
 ) {
     if (m.closure_body_a.empty()) return;
@@ -1753,7 +1727,9 @@ void prepare_closure_factors(
             if (seed_warm && opt.closure_warmstart &&
                 ws.closure_basis.size() >= (static_cast<size_t>(c) + 1u) * 6u &&
                 ws.closure_row_scale.size() >= (static_cast<size_t>(c) + 1u) * 6u) {
-                const float dt_seed = (ws.previous_warm_dt > 0.0f) ? ws.previous_warm_dt : 1.0f;
+                const float dt_seed = (dt > 0.0f)
+                    ? dt
+                    : ((ws.previous_warm_dt > 0.0f) ? ws.previous_warm_dt : 1.0f);
                 for (int32_t offset = 0; offset < n; offset += 3) {
                     const size_t j = static_cast<size_t>(id + offset);
                     const Vec3f force(ws.warm_lambda[j], ws.warm_lambda[j + 1u], ws.warm_lambda[j + 2u]);

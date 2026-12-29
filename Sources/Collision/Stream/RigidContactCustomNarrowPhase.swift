@@ -31,6 +31,11 @@
 ///
 /// Note: mesh SDF pairs (`SHAPE_MESH_SDF`) are handled by `np_collide_mesh_sdf` and are not
 /// passed to `steel_custom_is_pair`.
+///
+/// Note on differentiable physics: custom-handled pairs bypass MPR portal refinement and leave
+/// `portalSlot = 0`, so convex-witness portal differentials (`record_portal_differentials`) are
+/// not recorded for those pairs; backward passes treat custom-emitted contacts as fixed-witness
+/// contacts.
 public struct RigidContactCustomNarrowPhase: Hashable, Sendable {
     /// Stable cache identifier for this specialization (e.g. scene or asset specialization name).
     public let id: String

@@ -217,20 +217,22 @@ public final class SteelTraceTape {
         }
     }
 
-    /// Emit batched Metal dynamics kernels (`<prefix>_dynamics_aos`, `<prefix>_dynamics_soa`).
-    public func emitMetalWorldDynamics(
-        prefix: String = "baked_dyn",
-        coordCount: Int,
-        dofCount: Int,
-        bodyCount: Int,
-        lnzCount: Int,
-        scheduleLiveRange: Bool = true
-    ) -> String {
-        prefix.withCString { pfxPtr in
+    /// Emit a standalone 1-thread-per-world Metal compute kernel implementing
+    /// `SteelMetalDynamicsEncoder` from a tape produced by `traceWorldMetalDynamics(world:)`.
+    public func emitMetalDynamicsKernel(kernelName: String = "steel_baked_dynamics") -> String {
+        kernelName.withCString { namePtr in
             readCString { buf, cap in
-                steel_ref_tape_emit_metal_world_dynamics(
-                    ptr, pfxPtr, Int32(coordCount), Int32(dofCount),
-                    Int32(bodyCount), Int32(lnzCount), scheduleLiveRange, buf, cap)
+                steel_ref_tape_emit_metal_dynamics_kernel(ptr, namePtr, buf, cap)
+            }
+        }
+    }
+
+    /// Emit a standalone 1-thread-per-world Metal compute kernel implementing an unconstrained
+    /// full-step rollout from a tape produced by `traceWorldMetalFullStep(world:)`.
+    public func emitMetalFullStepKernel(kernelName: String = "steel_baked_full_step") -> String {
+        kernelName.withCString { namePtr in
+            readCString { buf, cap in
+                steel_ref_tape_emit_metal_full_step_kernel(ptr, namePtr, buf, cap)
             }
         }
     }
@@ -297,63 +299,6 @@ public final class SteelStagedArticulationMetalPlan {
     }
 }
 
-/// Traced drop-in Metal dynamics stage compatible with `SteelMetalSolver`'s device buffers.
-public final class SteelSolverDynamicsTrace {
-    let ptr: OpaquePointer
-
-    init(_ ptr: OpaquePointer) {
-        self.ptr = ptr
-    }
-
-    deinit {
-        steel_ref_solver_dynamics_trace_destroy(ptr)
-    }
-
-    public var stats: SteelTraceTapeStats {
-        var st = steel_ref_tape_stats()
-        steel_ref_solver_dynamics_trace_stats(ptr, &st)
-        return SteelTraceTapeStats(st)
-    }
-
-    public func emitMetal(prefix: String = "compiled") -> String {
-        prefix.withCString { pfxPtr in
-            readCString { buf, cap in
-                steel_ref_solver_dynamics_trace_emit_metal(ptr, pfxPtr, buf, cap)
-            }
-        }
-    }
-}
-
-/// 2-stage fissioned world dynamics plan (`Stage 0: FK+ID+Tau+CRBA` -> `Stage 1: ReverseChol+Predictor`).
-public final class SteelStagedDynamicsPlan {
-    let ptr: OpaquePointer
-
-    init(_ ptr: OpaquePointer) {
-        self.ptr = ptr
-    }
-
-    deinit {
-        steel_ref_staged_dynamics_destroy(ptr)
-    }
-
-    public var summary: (stage0: SteelTraceTapeStats, stage1: SteelTraceTapeStats, hnzCount: Int, lnzCount: Int) {
-        var s0 = steel_ref_tape_stats()
-        var s1 = steel_ref_tape_stats()
-        var hnz: Int32 = 0
-        var lnz: Int32 = 0
-        steel_ref_staged_dynamics_stats(ptr, &s0, &s1, &hnz, &lnz)
-        return (SteelTraceTapeStats(s0), SteelTraceTapeStats(s1), Int(hnz), Int(lnz))
-    }
-
-    public func emitMetal(prefix: String = "staged", scheduleLiveRange: Bool = true) -> String {
-        prefix.withCString { pfxPtr in
-            readCString { buf, cap in
-                steel_ref_staged_dynamics_emit_metal(ptr, pfxPtr, scheduleLiveRange, buf, cap)
-            }
-        }
-    }
-}
-
 /// Optional symbolic tracing, kernel codegen, articulation baking, and differential verification
 /// extensions on `SteelCPUSolver`. Kept in `SolverTools` so core `Solver` builds and links
 /// without any dependency on `SteelRefTools`.
@@ -370,6 +315,17 @@ extension SteelCPUSolver {
         return steel_ref_trace_solver_articulation_dynamics(refSolver, Int32(art)).map(SteelTraceTape.init)
     }
 
+    /// Trace a full world's Metal-ABI fused dynamics stage directly from this solver's live model and options.
+    public func traceWorldMetalDynamics(world: Int = 0) -> SteelTraceTape? {
+        steel_ref_trace_solver_world_metal_dynamics(refSolver, Int32(world)).map(SteelTraceTape.init)
+    }
+
+    /// Trace a full world's unconstrained fused substep (dynamics + integration) directly from
+    /// this solver's live authoritative model and options.
+    public func traceWorldMetalFullStep(world: Int = 0) -> SteelTraceTape? {
+        steel_ref_trace_solver_world_metal_full_step(refSolver, Int32(world)).map(SteelTraceTape.init)
+    }
+
     /// Trace one complete contact-free substep of `world` (prescale -> FK -> ID -> Tau -> CRBA ->
     /// Cholesky -> Predictor -> Joint Limits/Drives/VelLimits PGS -> Integrate).
     public func traceWorldFullStep(
@@ -378,35 +334,6 @@ extension SteelCPUSolver {
     ) -> SteelTraceTape? {
         var c = config.toC()
         return steel_ref_trace_solver_world_full_step(refSolver, Int32(world), &c).map(SteelTraceTape.init)
-    }
-
-    /// Trace standalone dynamics outputs (`body_pos`, `body_rot`, `L_nz`, `v_hat`) for `world`.
-    public func traceWorldDynamics(
-        world: Int = 0,
-        config: SteelBakeConfig = SteelBakeConfig()
-    ) -> SteelTraceTape? {
-        var c = config.toC()
-        return steel_ref_trace_solver_world_dynamics(refSolver, Int32(world), &c).map(SteelTraceTape.init)
-    }
-
-    /// Trace the complete `SteelMetalSolver`-compatible dynamics stage with explicit scatter layout for `world`.
-    public func traceWorldDynamicsLayout(
-        world: Int = 0,
-        config: SteelBakeConfig = SteelBakeConfig()
-    ) -> SteelSolverDynamicsTrace? {
-        var c = config.toC()
-        return steel_ref_trace_solver_world_dynamics_layout(refSolver, Int32(world), &c)
-            .map(SteelSolverDynamicsTrace.init)
-    }
-
-    /// Trace a 2-stage register-fissioned dynamics plan for high-DOF worlds.
-    public func traceWorldStagedDynamics(
-        world: Int = 0,
-        config: SteelBakeConfig = SteelBakeConfig()
-    ) -> SteelStagedDynamicsPlan? {
-        var c = config.toC()
-        return steel_ref_trace_solver_world_staged_dynamics(refSolver, Int32(world), &c)
-            .map(SteelStagedDynamicsPlan.init)
     }
 
     /// Deterministic 64-bit cache key for compiled kernels of `world`.
@@ -505,26 +432,38 @@ extension SteelCPUSolver {
     /// any previously installed hooks intact.
     @discardableResult
     public func compile(
+        dt: Float = 1.0 / 240.0,
         verify: Bool = true,
         verifyTolerance: Float = 2e-3,
         verifySteps: Int = 2,
-        allowFallbackOnVerificationFailure: Bool = true
+        allowFallbackOnVerificationFailure: Bool = true,
+        allowFallbackOnIneligibility: Bool = true
     ) throws -> SteelCPUCompilationReport {
         let t0 = CFAbsoluteTimeGetCurrent()
         let totalArticulations = model.articulationCount
 
-        if totalArticulations <= 0
-            || model.hasDahlHysteresis
-            || options.observables.contains(.bodyParentForce)
-        {
+        func handleIneligible(_ reason: String) throws -> SteelCPUCompilationReport {
+            if !allowFallbackOnIneligibility {
+                throw SteelCompilationError.unsupportedModel(reason)
+            }
             clearCompiledHooks()
             return SteelCPUCompilationReport(
                 bakedArticulations: 0,
                 totalArticulations: totalArticulations,
                 compileMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
-                verificationPassed: true,
+                verificationPassed: nil,
                 maxError: 0,
                 injected: false)
+        }
+
+        if totalArticulations <= 0 {
+            return try handleIneligible("model has no articulations to compile")
+        }
+        if model.hasDahlHysteresis {
+            return try handleIneligible("CPU compilation does not support Dahl joint hysteresis")
+        }
+        if options.observables.contains(.bodyParentForce) {
+            return try handleIneligible("CPU compilation does not support .bodyParentForce observables")
         }
 
         guard let newReg = steel_ref_registry_create() else {
@@ -569,24 +508,16 @@ extension SteelCPUSolver {
         }
 
         guard bakedArticulations > 0 else {
-            clearCompiledHooks()
-            return SteelCPUCompilationReport(
-                bakedArticulations: 0,
-                totalArticulations: totalArticulations,
-                compileMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
-                verificationPassed: true,
-                maxError: 0,
-                injected: false)
+            return try handleIneligible("no eligible articulations could be baked for CPU specialization")
         }
 
         var maxError: Float = 0
-        var verificationPassed = true
+        var verificationPassed: Bool? = nil
 
         if verify {
             let steps = max(1, verifySteps)
-            let verifyDT: Float = 1.0 / 240.0
+            let verifyDT: Float = (dt.isFinite && dt > 0) ? dt : (1.0 / 240.0)
             let canVerifySingleWorld = isUniformMultiWorld
-                && model.closureBodyA.isEmpty
                 && model.mimicConstraints.isEmpty
                 && !model.hasCableJoints
                 && model.kinematicRotations.isEmpty
@@ -610,8 +541,19 @@ extension SteelCPUSolver {
                 configuration: verifyConfig,
                 capacity: capacity,
                 contactStorage: .compatible)
-            refCopy.gravity = gravity
-            bakedCopy.gravity = gravity
+
+            // Preserve per-world authored gravities when copying `model` for verification; only
+            // override with uniform `self.gravity` when no authored per-world table applies or the
+            // caller explicitly overrode runtime uniform gravity away from `model.gravity`.
+            if verifyModel.initialArticulationGravities.isEmpty {
+                if model.initialArticulationGravities.isEmpty || gravity != model.gravity {
+                    refCopy.gravity = gravity
+                    bakedCopy.gravity = gravity
+                }
+            } else if !verifyModel.worldGravities.isEmpty && gravity != model.gravity {
+                refCopy.gravity = gravity
+                bakedCopy.gravity = gravity
+            }
 
             steel_ref_solver_set_registry(bakedCopy.refSolver, newReg)
             defer {
@@ -644,9 +586,10 @@ extension SteelCPUSolver {
                 }
             }
             maxError = worst
-            verificationPassed = worst.isFinite && worst <= verifyTolerance
+            let passed = worst.isFinite && worst <= verifyTolerance
+            verificationPassed = passed
 
-            if !verificationPassed {
+            if !passed {
                 let compileMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
                 if allowFallbackOnVerificationFailure {
                     clearCompiledHooks()
@@ -714,7 +657,7 @@ public struct SteelCPUCompilationReport: Sendable {
     public let bakedArticulations: Int
     public let totalArticulations: Int
     public let compileMs: Double
-    public let verificationPassed: Bool
+    public let verificationPassed: Bool?
     public let maxError: Float
     public let injected: Bool
 
@@ -722,7 +665,7 @@ public struct SteelCPUCompilationReport: Sendable {
         bakedArticulations: Int,
         totalArticulations: Int,
         compileMs: Double,
-        verificationPassed: Bool,
+        verificationPassed: Bool?,
         maxError: Float,
         injected: Bool
     ) {

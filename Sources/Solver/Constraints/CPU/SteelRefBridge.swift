@@ -214,14 +214,27 @@ func makeSteelRefCapacity(from capacity: SteelCapacity) -> steel_ref_capacity {
     return out
 }
 
+/// Invalid argument rejected by the `SteelRef` C++ reference solver.
+public struct SteelRefInvalidArgumentError: Error, Equatable, Sendable, CustomStringConvertible {
+    public let message: String
+    public var description: String { message }
+    public init(_ message: String) { self.message = message }
+}
+
 @inline(__always)
-private func checkModelSetter(_ rc: Int32, _ op: StaticString) throws {
+func checkSteelRefStatus(_ rc: Int32, _ op: StaticString) throws {
     guard rc == Int32(STEEL_REF_OK.rawValue) else {
+        if rc == Int32(STEEL_REF_INVALID_ARGUMENT.rawValue) {
+            throw SteelRefInvalidArgumentError("\(op) rejected invalid argument")
+        }
         throw SteelConfigurationError.unsupported("\(op) failed (status \(rc))")
     }
 }
 
-func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
+func makeSteelRefModel(
+    from model: SteelModel,
+    authoredBodyRotations: [Quat] = []
+) throws -> OpaquePointer {
     guard let ref = steel_ref_model_create() else {
         fatalError("steel_ref_model_create returned null")
     }
@@ -283,13 +296,13 @@ func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
             }
         }
     }
-    try checkModelSetter(csrRC, "steel_ref_model_set_counts_and_csr")
+    try checkSteelRefStatus(csrRC, "steel_ref_model_set_counts_and_csr")
 
     for j in 0..<model.jointCount {
         let restQ = model.jointRestQ.indices.contains(j) ? model.jointRestQ[j] : Quat(real: 1, imag: .zero)
         let dahlEps = model.jointDahlEpsMax.indices.contains(j) ? model.jointDahlEpsMax[j] : 0
         let dahlTau = model.jointDahlTau.indices.contains(j) ? model.jointDahlTau[j] : 0
-        try checkModelSetter(
+        try checkSteelRefStatus(
             steel_ref_model_set_joint(
                 ref,
                 Int32(j),
@@ -309,7 +322,7 @@ func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
     }
 
     for d in 0..<model.dofCount {
-        try checkModelSetter(
+        try checkSteelRefStatus(
             steel_ref_model_set_dof(
                 ref,
                 Int32(d),
@@ -332,7 +345,7 @@ func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
 
     for b in 0..<model.bodyCount {
         let (shapeType, shapeSize) = shapeToCRef(model.bodyShape[b])
-        try checkModelSetter(
+        try checkSteelRefStatus(
             steel_ref_model_set_body(
                 ref,
                 Int32(b),
@@ -353,7 +366,7 @@ func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
         let torsion = model.bodyTorsionRadius.indices.contains(b) ? model.bodyTorsionRadius[b] : 0
         let contactGap = (model.bodyContactGaps.indices.contains(b) ? model.bodyContactGaps[b] : nil) ?? Float.nan
 
-        try checkModelSetter(
+        try checkSteelRefStatus(
             steel_ref_model_set_body_extras(
                 ref,
                 Int32(b),
@@ -373,7 +386,7 @@ func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
             "steel_ref_model_set_body_extras")
     }
 
-    try checkModelSetter(
+    try checkSteelRefStatus(
         steel_ref_model_set_ground(
             ref,
             model.groundEnabled,
@@ -394,7 +407,7 @@ func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
         let adh = model.staticAdhesion.indices.contains(k) ? model.staticAdhesion[k] : 0
         let tor = model.staticTorsionRadius.indices.contains(k) ? model.staticTorsionRadius[k] : 0
         let gap = (model.staticContactGaps.indices.contains(k) ? model.staticContactGaps[k] : nil) ?? Float.nan
-        try checkModelSetter(
+        try checkSteelRefStatus(
             steel_ref_model_add_static_shape(
                 ref, shapeType, shapeSize, toCRef(pose), fric, rest, toCRef(angFric), adh, tor, gap),
             "steel_ref_model_add_static_shape")
@@ -430,7 +443,7 @@ func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
                             fracture, fractureLinear, enabled)
                     }
                 }
-                try checkModelSetter(rc, "steel_ref_model_add_cable_closure")
+                try checkSteelRefStatus(rc, "steel_ref_model_add_cable_closure")
             } else {
                 let lockRot = model.closureLockRotation.indices.contains(c) ? model.closureLockRotation[c] : 0
                 let hingeA = model.closureHingeAxisA.indices.contains(c) ? model.closureHingeAxisA[c] : .zero
@@ -438,7 +451,7 @@ func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
                 let armature = model.closureArmature.indices.contains(c) ? model.closureArmature[c] : 0
                 let damping = model.closureDamping.indices.contains(c) ? model.closureDamping[c] : 0
                 let startsReleased = model.closureStartsReleased.indices.contains(c) ? model.closureStartsReleased[c] : 0
-                try checkModelSetter(
+                try checkSteelRefStatus(
                     steel_ref_model_add_closure(
                         ref, Int32(w), bodyA, bodyB, toCRef(rA), toCRef(rB),
                         toCRef(restRot), lockRot, enabled, toCRef(hingeA), toCRef(hingeB),
@@ -464,7 +477,7 @@ func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
     }
 
     for mimic in model.mimicConstraints {
-        try checkModelSetter(
+        try checkSteelRefStatus(
             steel_ref_model_add_mimic(
                 ref,
                 Int32(mimic.followerDof),
@@ -491,7 +504,7 @@ func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
                     model.collisionExcludedIsGlobal)
             }
         }
-        try checkModelSetter(rc, "steel_ref_model_set_exclusions")
+        try checkSteelRefStatus(rc, "steel_ref_model_set_exclusions")
     }
 
     if !model.contactBodyOfShape.isEmpty || !model.contactShapeSources.isEmpty
@@ -519,7 +532,7 @@ func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
                 }
             }
         }
-        try checkModelSetter(rc, "steel_ref_model_set_contact_shape_map")
+        try checkSteelRefStatus(rc, "steel_ref_model_set_contact_shape_map")
     }
 
     if !model.contactShapeGaps.isEmpty || !model.contactShapeAdhesion.isEmpty
@@ -545,7 +558,7 @@ func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
                 }
             }
         }
-        try checkModelSetter(rc, "steel_ref_model_set_contact_shape_materials")
+        try checkSteelRefStatus(rc, "steel_ref_model_set_contact_shape_materials")
     }
 
     if !model.contactPatchLeaves.isEmpty {
@@ -565,7 +578,7 @@ func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
         let rc: Int32 = leavesC.withUnsafeBufferPointer { pLeaves in
             steel_ref_model_set_contact_patch_leaves(ref, pLeaves.baseAddress, Int32(leavesC.count))
         }
-        try checkModelSetter(rc, "steel_ref_model_set_contact_patch_leaves")
+        try checkSteelRefStatus(rc, "steel_ref_model_set_contact_patch_leaves")
     }
 
     if !model.nonCollidingPatchRadii.isEmpty {
@@ -573,23 +586,23 @@ func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
             steel_ref_model_set_non_colliding_patch_radii(
                 ref, pRad.baseAddress, Int32(model.nonCollidingPatchRadii.count))
         }
-        try checkModelSetter(rc, "steel_ref_model_set_non_colliding_patch_radii")
+        try checkSteelRefStatus(rc, "steel_ref_model_set_non_colliding_patch_radii")
     }
 
     if !model.contactReductionGroups.isEmpty {
         let rc: Int32 = model.contactReductionGroups.withUnsafeBufferPointer { pGrp in
             steel_ref_model_set_reduction_groups(ref, pGrp.baseAddress, Int32(model.contactReductionGroups.count))
         }
-        try checkModelSetter(rc, "steel_ref_model_set_reduction_groups")
+        try checkSteelRefStatus(rc, "steel_ref_model_set_reduction_groups")
     }
 
-    try checkModelSetter(steel_ref_model_set_gravity(ref, toCRef(model.gravity)), "steel_ref_model_set_gravity")
+    try checkSteelRefStatus(steel_ref_model_set_gravity(ref, toCRef(model.gravity)), "steel_ref_model_set_gravity")
     if !model.worldGravities.isEmpty {
         let wg = model.worldGravities.map(toCRef)
         let rc: Int32 = wg.withUnsafeBufferPointer { pWg in
             steel_ref_model_set_world_gravities(ref, pWg.baseAddress, Int32(wg.count))
         }
-        try checkModelSetter(rc, "steel_ref_model_set_world_gravities")
+        try checkSteelRefStatus(rc, "steel_ref_model_set_world_gravities")
     }
     let initArtGrav = model.initialArticulationGravities
     if !initArtGrav.isEmpty {
@@ -597,10 +610,10 @@ func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
         let rc: Int32 = ag.withUnsafeBufferPointer { pAg in
             steel_ref_model_set_art_gravities(ref, pAg.baseAddress, Int32(ag.count))
         }
-        try checkModelSetter(rc, "steel_ref_model_set_art_gravities")
+        try checkSteelRefStatus(rc, "steel_ref_model_set_art_gravities")
     }
 
-    try checkModelSetter(
+    try checkSteelRefStatus(
         steel_ref_model_set_authored_damping(ref, model.authoredLinearDamping, model.authoredAngularDamping),
         "steel_ref_model_set_authored_damping")
 
@@ -620,7 +633,7 @@ func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
             }
         }
     }
-    try checkModelSetter(initStateRC, "steel_ref_model_set_initial_state")
+    try checkSteelRefStatus(initStateRC, "steel_ref_model_set_initial_state")
 
     for (krIdx, kr) in model.kinematicRotations.enumerated() {
         var shapeIndices: [Int32] = []
@@ -636,7 +649,26 @@ func makeSteelRefModel(from model: SteelModel) throws -> OpaquePointer {
                 shapeIndices.isEmpty ? nil : pIdx.baseAddress,
                 Int32(shapeIndices.count))
         }
-        try checkModelSetter(rc, "steel_ref_model_add_kinematic_rotation")
+        try checkSteelRefStatus(rc, "steel_ref_model_add_kinematic_rotation")
+    }
+
+    if !authoredBodyRotations.isEmpty {
+        guard authoredBodyRotations.count == model.bodyCount else {
+            throw SteelRefInvalidArgumentError(
+                "authoredBodyRotations has \(authoredBodyRotations.count) entries, expected \(model.bodyCount)")
+        }
+        var flat: [Float] = []
+        flat.reserveCapacity(authoredBodyRotations.count * 4)
+        for q in authoredBodyRotations {
+            flat.append(q.imag.x)
+            flat.append(q.imag.y)
+            flat.append(q.imag.z)
+            flat.append(q.real)
+        }
+        let rc: Int32 = flat.withUnsafeBufferPointer { p in
+            steel_ref_model_set_authored_body_rotations(ref, p.baseAddress, Int32(authoredBodyRotations.count))
+        }
+        try checkSteelRefStatus(rc, "steel_ref_model_set_authored_body_rotations")
     }
 
     committed = true
@@ -651,24 +683,26 @@ func withStateView<R>(
     _ body: (UnsafePointer<steel_ref_state_view>) throws -> R
 ) rethrows -> R {
     var time = state.time
-    return try state.q.withUnsafeBufferPointer { pQ in
-        try state.qd.withUnsafeBufferPointer { pQd in
-            try state.targetPos.withUnsafeBufferPointer { pTp in
-                try state.targetVel.withUnsafeBufferPointer { pTv in
-                    try state.appliedTau.withUnsafeBufferPointer { pTau in
-                        try state.bodyWrenches.withUnsafeBufferPointer { pW in
-                            var view = steel_ref_state_view(
-                                time: withUnsafeMutablePointer(to: &time) { $0 },
-                                q: UnsafeMutablePointer(mutating: pQ.baseAddress),
-                                qd: UnsafeMutablePointer(mutating: pQd.baseAddress),
-                                target_pos: pTp.baseAddress,
-                                target_vel: pTv.baseAddress,
-                                applied_tau: pTau.baseAddress,
-                                body_wrenches: state.bodyWrenches.isEmpty ? nil : pW.baseAddress,
-                                coord_count: Int32(state.q.count),
-                                dof_count: Int32(state.qd.count),
-                                body_count: Int32(bodyCount))
-                            return try body(&view)
+    return try withUnsafeMutablePointer(to: &time) { pTime in
+        try state.q.withUnsafeBufferPointer { pQ in
+            try state.qd.withUnsafeBufferPointer { pQd in
+                try state.targetPos.withUnsafeBufferPointer { pTp in
+                    try state.targetVel.withUnsafeBufferPointer { pTv in
+                        try state.appliedTau.withUnsafeBufferPointer { pTau in
+                            try state.bodyWrenches.withUnsafeBufferPointer { pW in
+                                var view = steel_ref_state_view(
+                                    time: pTime,
+                                    q: UnsafeMutablePointer(mutating: pQ.baseAddress),
+                                    qd: UnsafeMutablePointer(mutating: pQd.baseAddress),
+                                    target_pos: pTp.baseAddress,
+                                    target_vel: pTv.baseAddress,
+                                    applied_tau: pTau.baseAddress,
+                                    body_wrenches: state.bodyWrenches.isEmpty ? nil : pW.baseAddress,
+                                    coord_count: Int32(state.q.count),
+                                    dof_count: Int32(state.qd.count),
+                                    body_count: Int32(bodyCount))
+                                return try body(&view)
+                            }
                         }
                     }
                 }
@@ -687,28 +721,46 @@ func withMutableStateView<R>(
     let dofCount = Int32(state.qd.count)
     let hasWrenches = !state.bodyWrenches.isEmpty
     defer { state.time = time }
-    return try state.q.withUnsafeMutableBufferPointer { pQ in
-        try state.qd.withUnsafeMutableBufferPointer { pQd in
-            try state.targetPos.withUnsafeBufferPointer { pTp in
-                try state.targetVel.withUnsafeBufferPointer { pTv in
-                    try state.appliedTau.withUnsafeBufferPointer { pTau in
-                        try state.bodyWrenches.withUnsafeBufferPointer { pW in
-                            var view = steel_ref_state_view(
-                                time: withUnsafeMutablePointer(to: &time) { $0 },
-                                q: pQ.baseAddress,
-                                qd: pQd.baseAddress,
-                                target_pos: pTp.baseAddress,
-                                target_vel: pTv.baseAddress,
-                                applied_tau: pTau.baseAddress,
-                                body_wrenches: hasWrenches ? pW.baseAddress : nil,
-                                coord_count: coordCount,
-                                dof_count: dofCount,
-                                body_count: Int32(bodyCount))
-                            return try body(&view)
+    return try withUnsafeMutablePointer(to: &time) { pTime in
+        try state.q.withUnsafeMutableBufferPointer { pQ in
+            try state.qd.withUnsafeMutableBufferPointer { pQd in
+                try state.targetPos.withUnsafeBufferPointer { pTp in
+                    try state.targetVel.withUnsafeBufferPointer { pTv in
+                        try state.appliedTau.withUnsafeBufferPointer { pTau in
+                            try state.bodyWrenches.withUnsafeBufferPointer { pW in
+                                var view = steel_ref_state_view(
+                                    time: pTime,
+                                    q: pQ.baseAddress,
+                                    qd: pQd.baseAddress,
+                                    target_pos: pTp.baseAddress,
+                                    target_vel: pTv.baseAddress,
+                                    applied_tau: pTau.baseAddress,
+                                    body_wrenches: hasWrenches ? pW.baseAddress : nil,
+                                    coord_count: coordCount,
+                                    dof_count: dofCount,
+                                    body_count: Int32(bodyCount))
+                                return try body(&view)
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@inline(__always)
+private func withOptionalReboundPointer<T, U, R>(
+    _ array: [T],
+    to type: U.Type,
+    _ body: (UnsafePointer<U>?) throws -> R
+) rethrows -> R {
+    try array.withUnsafeBufferPointer { buf in
+        guard let base = buf.baseAddress, !buf.isEmpty else {
+            return try body(nil)
+        }
+        return try base.withMemoryRebound(to: type, capacity: buf.count) { rebound in
+            try body(rebound)
         }
     }
 }
@@ -719,11 +771,13 @@ func withExternalContactStream<R>(
 ) rethrows -> R {
     precondition(MemoryLayout<RigidContactRecord>.stride == MemoryLayout<steel_ref_contact_record>.stride)
     precondition(MemoryLayout<RigidContactMaterial>.stride == MemoryLayout<steel_ref_contact_material>.stride)
-    return try stream.records.withUnsafeBytes { recBytes in
-        try stream.materials.withUnsafeBytes { matBytes in
+    precondition(MemoryLayout<RigidContactRecord>.alignment >= MemoryLayout<steel_ref_contact_record>.alignment)
+    precondition(MemoryLayout<RigidContactMaterial>.alignment >= MemoryLayout<steel_ref_contact_material>.alignment)
+    return try withOptionalReboundPointer(stream.records, to: steel_ref_contact_record.self) { pRec in
+        try withOptionalReboundPointer(stream.materials, to: steel_ref_contact_material.self) { pMat in
             var cStream = steel_ref_contact_stream(
-                records: stream.records.isEmpty ? nil : recBytes.bindMemory(to: steel_ref_contact_record.self).baseAddress,
-                materials: stream.materials.isEmpty ? nil : matBytes.bindMemory(to: steel_ref_contact_material.self).baseAddress,
+                records: pRec,
+                materials: pMat,
                 count: Int32(stream.count),
                 candidate_count: Int32(stream.candidateCount))
             return try body(&cStream)
@@ -877,7 +931,7 @@ extension SteelCPUSolver {
     // MARK: Full Mass-Property Edits (including Non-Diagonal 3x3 Inertia Tensor)
 
     /// Update mass, center of mass, and/or full 3x3 inertia tensor (in body-authored frame)
-    /// for `body` in `world` (`world < 0` edits the replica-local body across all worlds).
+    /// for world-local `body` in `world` (`world < 0` edits that local body across all worlds).
     /// Returns the new compiled principal-frame orientation quaternion when a tensor was supplied.
     @discardableResult
     public func setBodyMassProperties(
@@ -887,55 +941,36 @@ extension SteelCPUSolver {
         com: F3? = nil,
         inertia: simd_float3x3? = nil
     ) throws -> Quat? {
-        var massVal = mass ?? 0
-        var comVal = com.map(toCRef) ?? steel_ref_vec3(x: 0, y: 0, z: 0)
-        // simd_float3x3 is column-major (`inertia[col][row]`), C API expects row-major 9 floats.
-        var inertiaRowMajor: [Float] = []
-        if let m3 = inertia {
-            inertiaRowMajor = [
-                m3[0][0], m3[1][0], m3[2][0],
-                m3[0][1], m3[1][1], m3[2][1],
-                m3[0][2], m3[1][2], m3[2][2],
-            ]
+        guard body >= 0 else {
+            throw SteelRefInvalidArgumentError("setBodyMassProperties body index \(body) must be nonnegative")
         }
-        let rc: Int32 = withUnsafePointer(to: &massVal) { pMass in
-            withUnsafePointer(to: &comVal) { pCom in
-                inertiaRowMajor.withUnsafeBufferPointer { pI in
-                    steel_ref_set_body_mass_properties(
-                        refSolver,
-                        Int32(world),
-                        Int32(body),
-                        mass != nil ? pMass : nil,
-                        com != nil ? pCom : nil,
-                        inertia != nil ? pI.baseAddress : nil)
+        var targetBodies: [Int] = []
+        if world < 0 {
+            targetBodies.reserveCapacity(model.worldCount)
+            for w in 0..<model.worldCount {
+                let b0 = Int(model.worldBodyStart[w])
+                let b1 = Int(model.worldBodyStart[w + 1])
+                guard body < b1 - b0 else {
+                    throw SteelRefInvalidArgumentError(
+                        "setBodyMassProperties local body \(body) out of range for world \(w)")
                 }
+                targetBodies.append(b0 + body)
             }
-        }
-        guard rc == Int32(STEEL_REF_OK.rawValue) else {
-            throw SteelConfigurationError.unsupported("setBodyMassProperties rejected edit (status \(rc))")
-        }
-        // Mirror updated scalar mass/COM/inertia back into `self.model` for inspection parity.
-        let targetWorlds = world < 0 ? Array(0..<model.worldCount) : [world]
-        var lastFrame: Quat? = nil
-        for w in targetWorlds where (0..<model.worldCount).contains(w) {
-            let b0 = Int(model.worldBodyStart[w])
-            let b1 = Int(model.worldBodyStart[w + 1])
-            let g = (body >= b0 && body < b1) ? body : (b0 + body)
-            guard g >= b0 && g < b1 else { continue }
-            var outM: Float = 0
-            var outCom = steel_ref_vec3(x: 0, y: 0, z: 0)
-            var outI = steel_ref_vec3(x: 0, y: 0, z: 0)
-            var outRot = steel_ref_quat(x: 0, y: 0, z: 0, w: 1)
-            if steel_ref_get_body_mass_properties(refSolver, Int32(g), &outM, &outCom, &outI, &outRot)
-                == Int32(STEEL_REF_OK.rawValue)
-            {
-                model.bodyMass[g] = outM
-                model.bodyCom[g] = fromCRef(outCom)
-                model.bodyInertia[g] = fromCRef(outI)
-                if inertia != nil { lastFrame = fromCRef(outRot) }
+        } else if world < model.worldCount {
+            let b0 = Int(model.worldBodyStart[world])
+            let b1 = Int(model.worldBodyStart[world + 1])
+            guard body < b1 - b0 else {
+                throw SteelRefInvalidArgumentError(
+                    "setBodyMassProperties local body \(body) out of range for world \(world)")
             }
+            targetBodies.append(b0 + body)
+        } else {
+            throw SteelRefInvalidArgumentError(
+                "setBodyMassProperties world index \(world) out of range 0..<\(model.worldCount)")
         }
-        return lastFrame
+        return try setBodyMassProperties(
+            targetBodies,
+            SteelMassPropertiesUpdate(mass: mass, com: com, inertia: inertia))
     }
 
     /// Convenience overload matching `SteelMetalSolver.setBodyMassProperties(_:_:)`.
@@ -948,12 +983,13 @@ extension SteelCPUSolver {
         try update.validate()
         let bodies32 = try bodies.map { b -> Int32 in
             guard (0..<model.bodyCount).contains(b) else {
-                throw SteelConfigurationError.unsupported("body index \(b) out of range")
+                throw SteelRefInvalidArgumentError("body index \(b) out of range")
             }
             return Int32(b)
         }
         var massVal = update.mass ?? 0
         var comVal = update.com.map(toCRef) ?? steel_ref_vec3(x: 0, y: 0, z: 0)
+        // simd_float3x3 is column-major (`inertia[col][row]`), C API expects row-major 9 floats.
         var inertiaRowMajor: [Float] = []
         if let m3 = update.inertia {
             inertiaRowMajor = [
@@ -977,9 +1013,7 @@ extension SteelCPUSolver {
                 }
             }
         }
-        guard rc == Int32(STEEL_REF_OK.rawValue) else {
-            throw SteelConfigurationError.unsupported("setBodyMassProperties rejected edit (status \(rc))")
-        }
+        try checkSteelRefStatus(rc, "setBodyMassProperties")
         var lastFrame: Quat? = nil
         for b in bodies {
             var outM: Float = 0
@@ -993,6 +1027,21 @@ extension SteelCPUSolver {
                 model.bodyCom[b] = fromCRef(outCom)
                 model.bodyInertia[b] = fromCRef(outI)
                 if update.inertia != nil { lastFrame = fromCRef(outRot) }
+            }
+        }
+        if update.inertia != nil && model.jointCount > 0 {
+            var xpC = [steel_ref_transform](repeating: steel_ref_transform(), count: model.jointCount)
+            var xcC = [steel_ref_transform](repeating: steel_ref_transform(), count: model.jointCount)
+            let jrc: Int32 = xpC.withUnsafeMutableBufferPointer { pXp in
+                xcC.withUnsafeMutableBufferPointer { pXc in
+                    steel_ref_get_joint_frames(refSolver, pXp.baseAddress, pXc.baseAddress, Int32(model.jointCount))
+                }
+            }
+            if jrc == Int32(STEEL_REF_OK.rawValue) {
+                for j in 0..<model.jointCount {
+                    model.jointXp[j] = fromCRef(xpC[j])
+                    model.jointXc[j] = fromCRef(xcC[j])
+                }
             }
         }
         return lastFrame
@@ -1081,9 +1130,7 @@ extension SteelCPUSolver {
                     refSolver, snapshot.ptr, pState, w32.isEmpty ? nil : pW.baseAddress, Int32(w32.count))
             }
         }
-        guard rc == Int32(STEEL_REF_OK.rawValue) else {
-            throw SteelConfigurationError.unsupported("snapshot restore failed (status \(rc))")
-        }
+        try checkSteelRefStatus(rc, "snapshot restore")
     }
 
     /// Clone `sourceWorld`'s state and history into every world in `targets`.
@@ -1094,8 +1141,6 @@ extension SteelCPUSolver {
                 steel_ref_branch(refSolver, pState, Int32(sourceWorld), pT.baseAddress, Int32(t32.count))
             }
         }
-        guard rc == Int32(STEEL_REF_OK.rawValue) else {
-            throw SteelConfigurationError.unsupported("world branch failed (status \(rc))")
-        }
+        try checkSteelRefStatus(rc, "world branch")
     }
 }

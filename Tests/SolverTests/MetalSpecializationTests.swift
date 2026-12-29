@@ -166,7 +166,7 @@ final class MetalSpecializationTests: XCTestCase {
         try ref.run(steps: 5, dt: Self.dt)
         try sim.run(steps: 5, dt: Self.dt)
 
-        XCTAssertGreaterThanOrEqual(fullHook.callCount, 1)
+        XCTAssertEqual(fullHook.callCount, 1)
         XCTAssertEqual(dynHook.callCount, 5)
         XCTAssertFalse(sim.lastRunUsedSpecializedFullStep)
         XCTAssertFalse(sim.lastStepUsedSpecializedDynamics)

@@ -186,9 +186,7 @@ std::vector<FrictionPatchRegion> build_friction_patches(
 
 void seed_friction_patch_impulses(
     const ModelData& m, const Options& opt, float dt,
-    Workspace& ws, RowStorage& rows,
-    const std::vector<FrictionPatchRegion>& regions,
-    const std::vector<int32_t>& anchor_row_indices
+    Workspace& ws, RowStorage& rows
 );
 
 void finish_friction_patches(

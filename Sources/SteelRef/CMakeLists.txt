@@ -120,10 +120,12 @@ target_link_libraries(steel_ref INTERFACE steel_ref_solver)
 
 if(STEEL_REF_BUILD_TOOLS)
     add_library(steel_ref_tools STATIC
-        tools/src/articulation_baker.cpp
-        tools/src/metal_codegen.cpp
+        tools/src/dynamics_tracer.cpp
+        tools/src/metal_backend.cpp
+        tools/src/ssa_emitter.cpp
+        tools/src/tape_ir.cpp
+        tools/src/tape_scheduler.cpp
         tools/src/tools_c_api.cpp
-        tools/src/trace_and_codegen.cpp
     )
     add_library(steel_ref::tools ALIAS steel_ref_tools)
 
@@ -199,6 +201,14 @@ if(STEEL_REF_BUILD_TESTS)
     if(STEEL_REF_BUILD_TOOLS)
         steel_ref_add_cpp_test(test_tracing_and_specialization
             tests/test_tracing_and_specialization.cpp steel_ref_tools)
+        target_compile_definitions(test_tracing_and_specialization PRIVATE
+            STEEL_REF_TEST_CXX="${CMAKE_CXX_COMPILER}"
+        )
+        if(APPLE AND CMAKE_OSX_SYSROOT)
+            target_compile_definitions(test_tracing_and_specialization PRIVATE
+                STEEL_REF_TEST_SYSROOT="${CMAKE_OSX_SYSROOT}"
+            )
+        endif()
         if(UNIX AND NOT APPLE)
             target_link_libraries(test_tracing_and_specialization PRIVATE ${CMAKE_DL_LIBS})
         endif()

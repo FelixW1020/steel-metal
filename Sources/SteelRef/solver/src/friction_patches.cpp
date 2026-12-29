@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "steel_ref/constraints/friction_patches.hpp"
+#include "steel_ref/constraints/row_assembly.hpp"
+#include "runtime_internal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -14,22 +16,14 @@ namespace steel_ref {
 
 namespace {
 
+using detail::shape_table_offset;
+
 inline bool friction_frame_flipped(int32_t body_a, int32_t body_b) noexcept {
     const int64_t key_a = body_a >= 0 ? static_cast<int64_t>(body_a)
                                       : std::numeric_limits<int64_t>::max();
     const int64_t key_b = body_b >= 0 ? static_cast<int64_t>(body_b)
                                       : std::numeric_limits<int64_t>::max();
     return key_a > key_b;
-}
-
-inline size_t shape_table_offset(
-    size_t table_size, size_t shape_count, int32_t world, int32_t world_count
-) noexcept {
-    if (shape_count > 0 && world_count > 1 &&
-        table_size == shape_count * static_cast<size_t>(world_count)) {
-        return static_cast<size_t>(world) * shape_count;
-    }
-    return 0;
 }
 
 inline bool lexicographic_precedes(const Vec3f& p, const Vec3f& q) noexcept {
@@ -135,21 +129,6 @@ float compute_body_patch_radius(
         return with_non_colliding(ws.body_radius[bi]);
     }
     return with_non_colliding(bi < m.body_shape.size() ? m.body_shape[bi].patch_radius() : 0.0f);
-}
-
-float row_dot_velocity(const WorldRows& r, int32_t row_idx, const float* velocity) noexcept {
-    float s = 0.0f;
-    const size_t ri = static_cast<size_t>(row_idx);
-    for (int32_t slot = 0; slot < 2; ++slot) {
-        const int32_t width = r.block_width[ri * 2 + static_cast<size_t>(slot)];
-        if (width <= 0) continue;
-        const int32_t start = r.block_start[ri * 2 + static_cast<size_t>(slot)];
-        const float* j_ptr = r.j_slot(row_idx, slot);
-        for (int32_t k = 0; k < width; ++k) {
-            s += j_ptr[k] * velocity[start + k];
-        }
-    }
-    return s;
 }
 
 }  // namespace
@@ -761,68 +740,8 @@ std::vector<FrictionPatchRegion> build_friction_patches(
 
 void seed_friction_patch_impulses(
     const ModelData& /*m*/, const Options& opt, float dt,
-    Workspace& ws, RowStorage& rows,
-    const std::vector<FrictionPatchRegion>& regions,
-    const std::vector<int32_t>& anchor_row_indices
+    Workspace& ws, RowStorage& rows
 ) {
-    // Bind caller-supplied anchor friction row indices into history records if provided.
-    if (!anchor_row_indices.empty() && !regions.empty()) {
-        size_t active_anchors = 0;
-        size_t total_anchors = 0;
-        for (const auto& reg : regions) {
-            total_anchors += static_cast<size_t>(reg.anchor_count);
-            if (!reg.carry_only) {
-                active_anchors += static_cast<size_t>(reg.anchor_count);
-            }
-        }
-        if (anchor_row_indices.size() == active_anchors) {
-            size_t cursor = 0;
-            for (const auto& reg : regions) {
-                if (reg.carry_only) continue;
-                auto it = ws.friction_patch_history.find(reg.pair);
-                for (int32_t k = 0; k < reg.anchor_count; ++k) {
-                    const int32_t row_idx = anchor_row_indices[cursor++];
-                    if (it != ws.friction_patch_history.end()) {
-                        const int32_t rec_idx = reg.history_record_idx[k];
-                        if (rec_idx >= 0 &&
-                            static_cast<size_t>(rec_idx) < it->second.records.size()) {
-                            it->second.records[static_cast<size_t>(rec_idx)].row = row_idx;
-                        }
-                    }
-                }
-            }
-        } else if (anchor_row_indices.size() == total_anchors) {
-            size_t cursor = 0;
-            for (const auto& reg : regions) {
-                auto it = ws.friction_patch_history.find(reg.pair);
-                for (int32_t k = 0; k < reg.anchor_count; ++k) {
-                    const int32_t row_idx = anchor_row_indices[cursor++];
-                    if (it != ws.friction_patch_history.end()) {
-                        const int32_t rec_idx = reg.history_record_idx[k];
-                        if (rec_idx >= 0 &&
-                            static_cast<size_t>(rec_idx) < it->second.records.size()) {
-                            it->second.records[static_cast<size_t>(rec_idx)].row = row_idx;
-                        }
-                    }
-                }
-            }
-        } else if (anchor_row_indices.size() == 2 * regions.size()) {
-            for (size_t ri = 0; ri < regions.size(); ++ri) {
-                const auto& reg = regions[ri];
-                auto it = ws.friction_patch_history.find(reg.pair);
-                if (it == ws.friction_patch_history.end()) continue;
-                for (int32_t k = 0; k < reg.anchor_count; ++k) {
-                    const int32_t row_idx = anchor_row_indices[2 * ri + static_cast<size_t>(k)];
-                    const int32_t rec_idx = reg.history_record_idx[k];
-                    if (rec_idx >= 0 &&
-                        static_cast<size_t>(rec_idx) < it->second.records.size()) {
-                        it->second.records[static_cast<size_t>(rec_idx)].row = row_idx;
-                    }
-                }
-            }
-        }
-    }
-
     if (!opt.contact_warmstart || opt.friction_model != FrictionModel::Patch) {
         return;
     }

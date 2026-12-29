@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -95,6 +96,7 @@ public:
     void* reduction_ctx = nullptr;
 
     CollisionVerifierConfig verifier{};
+    mutable std::mutex verifier_mutex;
 
     struct HookEntry {
         NarrowphasePairFn fn = nullptr;
@@ -113,17 +115,29 @@ public:
     }
 
     /// Register a specialized narrowphase kernel for `(kind_a, kind_b)` (order-sensitive).
+    /// Passing `fn == nullptr` unregisters any existing hook for `(kind_a, kind_b)`.
     void register_shape_pair(ShapeKind a, ShapeKind b, NarrowphasePairFn fn, void* ctx = nullptr,
                              std::string name = "shape_pair") {
-        by_shape_pair_[shape_pair_key(a, b)] = {fn, ctx, std::move(name)};
+        const uint32_t key = shape_pair_key(a, b);
+        if (fn == nullptr) {
+            by_shape_pair_.erase(key);
+            return;
+        }
+        by_shape_pair_[key] = {fn, ctx, std::move(name)};
     }
 
     /// Register a specialized narrowphase kernel for an exact `(collider_a, collider_b)` pair.
+    /// Passing `fn == nullptr` unregisters any existing hook for `(collider_a, collider_b)`.
     void register_collider_pair(int32_t col_a, int32_t col_b, NarrowphasePairFn fn, void* ctx = nullptr,
                                 std::string name = "collider_pair") {
         const int32_t lo = col_a < col_b ? col_a : col_b;
         const int32_t hi = col_a < col_b ? col_b : col_a;
-        by_collider_pair_[collider_pair_key(lo, hi)] = {fn, ctx, std::move(name)};
+        const uint64_t key = collider_pair_key(lo, hi);
+        if (fn == nullptr) {
+            by_collider_pair_.erase(key);
+            return;
+        }
+        by_collider_pair_[key] = {fn, ctx, std::move(name)};
     }
 
     const HookEntry* find_narrowphase(int32_t col_a, int32_t col_b, ShapeKind ka, ShapeKind kb) const noexcept {

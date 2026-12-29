@@ -334,6 +334,8 @@ def test_invalid_backend_and_compile_mode():
             sim.compile(verify_tolerance=-1.0)
         with pytest.raises(sm.InvalidArgumentError, match="verify_steps"):
             sim.compile(verify=True, verify_steps=0)
+        with pytest.raises(sm.InvalidArgumentError, match="verify_steps"):
+            sim.compile(verify=True, verify_steps=1 << 32)
 
 
 def test_7dof_constrained_arm_auto_selects_full_step():
@@ -404,3 +406,158 @@ def test_multi_articulation_world_auto_compiles_with_parity():
         assert comp.last_step_used_compiled is True
         np.testing.assert_allclose(comp.joint_q.numpy(), base.joint_q.numpy(), rtol=0.0, atol=2e-3)
         np.testing.assert_allclose(comp.joint_qd.numpy(), base.joint_qd.numpy(), rtol=0.0, atol=5e-3)
+
+
+def test_cpu_off_diagonal_inertia_matches_metal(tmp_path):
+    tilted = np.array(
+        [[0.5, 0.0625, -0.03125], [0.0625, 0.375, 0.015625], [-0.03125, 0.015625, 0.25]],
+        dtype=np.float32,
+    )
+    skewed = np.array(
+        [[0.25, -0.125, 0.0625], [-0.125, 0.5, 0.03125], [0.0625, 0.03125, 0.375]],
+        dtype=np.float32,
+    )
+    q0 = np.tile(np.array([0, 0, 1, 0, 0, 0, 1], np.float32), (2, 1))
+    qd0 = np.tile(np.array([0.5, -0.25, 0.125, 1.5, -2.0, 3.0], np.float32), (2, 1))
+
+    # 1) Programmatic free sphere edited to off-diagonal inertia tensor.
+    model = sm.Model(gravity=(0.0, 0.0, 0.0)).add_articulation(
+        [
+            sm.Link(
+                joint="free",
+                parent_anchor=sm.Pose((0.0, 0.0, 1.0)),
+                mass=1.0,
+                inertia=(0.25, 0.25, 0.5),
+                angular_damping=0.0,
+                shape=sm.Sphere(0.1),
+            )
+        ]
+    )
+    with (
+        sm.Sim(model, worlds=2, dt=0.005, backend="cpu") as cpu_sim,
+        sm.Sim(model, worlds=2, dt=0.005, backend="metal") as metal_sim,
+    ):
+        for s in (cpu_sim, metal_sim):
+            s.set_state(q0, qd0)
+            s.set_body_mass_properties(0, mass=2.0, com=(0.125, -0.25, 0.0625), inertia=tilted)
+        for _ in range(40):
+            cpu_sim.step(1)
+            metal_sim.step(1)
+        np.testing.assert_allclose(cpu_sim.joint_q.numpy(), metal_sim.joint_q.numpy(), rtol=0.0, atol=1e-3)
+        np.testing.assert_allclose(cpu_sim.joint_qd.numpy(), metal_sim.joint_qd.numpy(), rtol=0.0, atol=2e-3)
+        np.testing.assert_allclose(
+            cpu_sim.body_position.numpy(), metal_sim.body_position.numpy(), rtol=0.0, atol=1e-3
+        )
+        _assert_quat_allclose(cpu_sim.body_rotation.numpy(), metal_sim.body_rotation.numpy(), atol=1e-3)
+
+    # 2) Imported MJCF with initial non-diagonal fullinertia, then edited to another non-diagonal tensor.
+    mjcf = tmp_path / "skewed_free.xml"
+    mjcf.write_text(
+        '<mujoco><option gravity="0 0 0"/><worldbody>'
+        '<body name="body" pos="0 0 1"><freejoint/>'
+        '<inertial pos="-0.0625 0.125 0.25" mass="1.5" '
+        'fullinertia="0.25 0.5 0.375 -0.125 0.0625 0.03125"/>'
+        "</body></worldbody></mujoco>"
+    )
+    imported = sm.load(mjcf)
+    with (
+        sm.Sim(imported, worlds=2, dt=0.005, backend="cpu") as cpu_sim,
+        sm.Sim(imported, worlds=2, dt=0.005, backend="metal") as metal_sim,
+    ):
+        for s in (cpu_sim, metal_sim):
+            s.set_state(q0, qd0)
+        _assert_quat_allclose(cpu_sim.body_rotation.numpy(), metal_sim.body_rotation.numpy(), atol=1e-5)
+        for s in (cpu_sim, metal_sim):
+            s.set_body_mass_properties(0, mass=2.0, com=(0.125, -0.25, 0.0625), inertia=tilted)
+            s.set_body_mass_properties(0, mass=1.5, com=(-0.0625, 0.125, 0.25), inertia=skewed)
+        for _ in range(30):
+            cpu_sim.step(1)
+            metal_sim.step(1)
+        np.testing.assert_allclose(cpu_sim.joint_q.numpy(), metal_sim.joint_q.numpy(), rtol=0.0, atol=1e-3)
+        _assert_quat_allclose(cpu_sim.body_rotation.numpy(), metal_sim.body_rotation.numpy(), atol=1e-3)
+
+
+@pytest.mark.parametrize("policy", ["isolate", "reset"])
+def test_cpu_failure_policy_survives_nan_and_row_overflow(policy):
+    model = sm.free_box(half_extents=(0.1, 0.1, 0.05), height=0.05)
+    with (
+        sm.Sim(model, worlds=4, substeps=2, on_failure=policy, backend="cpu") as sim,
+        sm.Sim(model, worlds=4, substeps=2, backend="cpu") as reference,
+    ):
+        torque = np.zeros(sim.joint_torque.shape, np.float32)
+        torque[2, 2] = np.nan
+        sim.step(joint_torque=torque)
+        reference.step()
+        assert sim.last_step_failures.tolist() == [False, False, True, False]
+        keep = [0, 1, 3]
+        np.testing.assert_array_equal(sim.joint_q.numpy()[keep], reference.joint_q.numpy()[keep])
+        if policy == "isolate":
+            assert sim.failed.tolist() == [False, False, True, False]
+            assert np.isnan(sim.joint_q.numpy()[2]).any()
+            sim.step(joint_torque=0.0)
+            reference.step()
+            np.testing.assert_array_equal(sim.joint_q.numpy()[keep], reference.joint_q.numpy()[keep])
+            sim.reset(sim.failed)
+        else:
+            assert not sim.failed.any()
+            np.testing.assert_array_equal(sim.joint_q.numpy()[2], np.float32([0, 0, 0.05, 0, 0, 0, 1]))
+        assert not sim.failed.any()
+        assert np.isfinite(sim.joint_q.numpy()).all()
+
+    # Row-capacity overflow in world 1 must not freeze healthy world 0.
+    sphere = sm.Model(ground=sm.Ground()).add_articulation(
+        [sm.Link(joint="free", parent_anchor=sm.Pose((0.0, 0.0, 0.05)), mass=1.0, inertia=(0.01,) * 3, shape=sm.Sphere(0.1))]
+    )
+    with sm.Sim(sphere, worlds=2, dt=1.0 / 240.0, max_rows_per_world=1, on_failure=policy, backend="cpu") as ov:
+        q = np.array([[0, 0, 5.0, 0, 0, 0, 1], [0, 0, 0.05, 0, 0, 0, 1]], np.float32)
+        ov.set_state(q)
+        ov.step(10)
+        assert not ov.failed[0]
+        assert ov.joint_q.numpy()[0, 2] < 4.995
+        if policy == "isolate":
+            assert ov.failed[1]
+            z_mid = float(ov.joint_q.numpy()[0, 2])
+            ov.step(10)
+            assert ov.joint_q.numpy()[0, 2] < z_mid - 0.01
+
+
+def test_cpu_overlapping_self_mlx_input():
+    try:
+        import mlx.core as mx
+    except ImportError:
+        pytest.skip("mlx not installed")
+    if not hasattr(mx, "from_dlpack"):
+        pytest.skip("mlx.from_dlpack unavailable")
+
+    model = _contact_free_pendulum(3)
+    torques = np.linspace(-0.5, 0.5, 4 * 3, dtype=np.float32).reshape(4, 3)
+    with (
+        sm.Sim(model, worlds=4, dt=1.0 / 240.0, backend="cpu") as sim_alias,
+        sm.Sim(model, worlds=4, dt=1.0 / 240.0, backend="cpu") as sim_ref,
+    ):
+        sim_alias.joint_torque.numpy()[...] = torques
+        # Passing the buffer's own MLX view binds the exact same backing MTLBuffer memory.
+        sim_alias.step(4, joint_torque=sim_alias.joint_torque.mlx())
+        sim_ref.step(4, joint_torque=torques)
+        np.testing.assert_allclose(sim_alias.joint_q.numpy(), sim_ref.joint_q.numpy(), rtol=0.0, atol=1e-6)
+        np.testing.assert_allclose(sim_alias.joint_qd.numpy(), sim_ref.joint_qd.numpy(), rtol=0.0, atol=1e-6)
+
+
+def test_headless_cpu_dlpack_export():
+    from steel_metal import _dlpack
+    from steel_metal.sim import _Export
+
+    class _DummyOwner:
+        def check_open(self) -> None:
+            pass
+
+    arr = np.arange(6, dtype=np.float32).reshape(2, 3)
+    export = _Export(_DummyOwner(), arr.ctypes.data, 0, 0, arr.shape, writable=True)
+    assert export.__dlpack_device__() == (_dlpack.KDL_CPU, 0)
+
+    imported = np.from_dlpack(export)
+    np.testing.assert_array_equal(imported, arr)
+    assert imported.ctypes.data == arr.ctypes.data
+
+    with pytest.raises(BufferError, match="Metal"):
+        export.__dlpack__(dl_device=(_dlpack.KDL_METAL, 0))

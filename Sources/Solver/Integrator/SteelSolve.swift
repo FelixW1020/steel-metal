@@ -219,14 +219,6 @@ extension SteelCPUSolver {
         return readStepContactsFromRef()
     }
 
-    func contactPoints(
-        from stream: RigidContactStream,
-        runs: [ExternalContactRun]
-    ) -> [ContactPoint] {
-        _ = runs
-        return (try? contactPoints(from: stream)) ?? []
-    }
-
     /// Compatibility producer for the primitive shapes implemented in SteelRef.
     public func rigidContacts(for state: SteelState, dt: Float) -> RigidContactStream {
         steelPreconditionTimeStep(dt)

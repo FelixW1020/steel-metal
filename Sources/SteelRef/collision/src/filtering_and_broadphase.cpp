@@ -3,6 +3,7 @@
 
 #include "steel_ref/collision/broadphase.hpp"
 #include "steel_ref/collision/filtering.hpp"
+#include "steel_ref/collision/mesh_sdf.hpp"
 #include "steel_ref/collision/types.hpp"
 
 #include <algorithm>
@@ -97,6 +98,10 @@ Status validate_and_prepare_scene(CollisionScene& scene, std::string* err) {
         set_error(err, "collision margin must be finite and nonnegative");
         return Status::InvalidArgument;
     }
+    if (!std::isfinite(scene.settings.dt) || scene.settings.dt < 0.0f) {
+        set_error(err, "collision settings dt must be finite and nonnegative");
+        return Status::InvalidArgument;
+    }
     if (!std::isfinite(scene.settings.speculative_contact_gap_max)) {
         set_error(err, "speculative contact gap max must be finite");
         return Status::InvalidArgument;
@@ -147,6 +152,11 @@ Status validate_and_prepare_scene(CollisionScene& scene, std::string* err) {
             set_error(err, "collider " + std::to_string(i) + " has non-finite local position");
             return Status::InvalidGeometry;
         }
+        const float rot_norm_sq = col.local_rotation.norm_sq();
+        if (!std::isfinite(rot_norm_sq) || !(rot_norm_sq > 1e-12f)) {
+            set_error(err, "collider " + std::to_string(i) + " has non-finite or zero-norm local rotation");
+            return Status::InvalidGeometry;
+        }
         col.local_rotation = col.local_rotation.normalized();
 
         if (col.mesh_sdf != nullptr) {
@@ -155,6 +165,11 @@ Status validate_and_prepare_scene(CollisionScene& scene, std::string* err) {
                 set_error(
                     err, "collider " + std::to_string(i) +
                              " supplies multiple collision geometry sources");
+                return Status::InvalidGeometry;
+            }
+            std::string sdf_err;
+            if (!validate_mesh_sdf_data(*col.mesh_sdf, &sdf_err)) {
+                set_error(err, "collider " + std::to_string(i) + " has invalid MeshSDF: " + sdf_err);
                 return Status::InvalidGeometry;
             }
         } else if (col.shape == ShapeKind::MeshSDF) {
@@ -229,6 +244,10 @@ Status validate_and_prepare_scene(CollisionScene& scene, std::string* err) {
             if (col.size.x == 0.0f && col.size.y == 0.0f && col.size.z == 0.0f) {
                 col.size = col.mesh_sdf->size;
             }
+            if (!is_finite_vec(col.size) || col.size.x < 0.0f || col.size.y < 0.0f || col.size.z < 0.0f) {
+                set_error(err, "collider " + std::to_string(i) + " has invalid MeshSDF bounds size");
+                return Status::InvalidGeometry;
+            }
             col.local_bounds_center = Vec3f::zero();
             col.local_bounds_half = col.size * 0.5f;
             col.bounding_radius = length(col.local_bounds_half);
@@ -239,11 +258,21 @@ Status validate_and_prepare_scene(CollisionScene& scene, std::string* err) {
             col.prediction_center = col.local_position;
             switch (col.shape) {
                 case ShapeKind::Box:
+                    if (!is_finite_vec(col.size) ||
+                        col.size.x < 0.0f || col.size.y < 0.0f || col.size.z < 0.0f) {
+                        set_error(err, "collider " + std::to_string(i) + " has invalid box dimensions");
+                        return Status::InvalidGeometry;
+                    }
                     col.local_bounds_half = col.size * 0.5f;
                     col.bounding_radius = length(col.local_bounds_half);
                     col.prediction_radius = col.bounding_radius;
                     break;
                 case ShapeKind::Sphere: {
+                    if (!is_finite_vec(col.size) ||
+                        col.size.x < 0.0f || col.size.y < 0.0f || col.size.z < 0.0f) {
+                        set_error(err, "collider " + std::to_string(i) + " has invalid sphere dimensions");
+                        return Status::InvalidGeometry;
+                    }
                     const float r = col.size.x * 0.5f;
                     col.local_bounds_half = Vec3f::splat(r);
                     col.bounding_radius = r;
@@ -251,6 +280,11 @@ Status validate_and_prepare_scene(CollisionScene& scene, std::string* err) {
                     break;
                 }
                 case ShapeKind::Capsule: {
+                    if (!is_finite_vec(col.size) ||
+                        col.size.x < 0.0f || col.size.y < 0.0f || col.size.z < 0.0f) {
+                        set_error(err, "collider " + std::to_string(i) + " has invalid capsule dimensions");
+                        return Status::InvalidGeometry;
+                    }
                     const float hz = col.size.x * 0.5f + col.size.y;
                     col.local_bounds_half = Vec3f(col.size.y, col.size.y, hz);
                     col.bounding_radius = hz;

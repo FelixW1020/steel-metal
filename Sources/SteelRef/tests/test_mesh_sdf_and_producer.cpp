@@ -374,6 +374,93 @@ void test_producer_multiworld_speculative_and_clipping() {
     BodyPoseRecord bad_q[2] = {poses[0], poses[1]};
     bad_q[0].rotation = Quatf(0.0f, 0.0f, 0.0f, 0.0f);
     CHECK(prod->detect(bad_q, 2, 16, nan_f, nan_f, stream, &err) == Status::InvalidPose);
+
+    // P1.2: Non-finite linear_velocity or angular_velocity rejected
+    BodyPoseRecord bad_lin[2] = {poses[0], poses[1]};
+    bad_lin[0].linear_velocity = Vec3f(nan_f, 0.0f, 0.0f);
+    CHECK(prod->detect(bad_lin, 2, 16, nan_f, nan_f, stream, &err) == Status::InvalidPose);
+
+    BodyPoseRecord bad_ang[2] = {poses[0], poses[1]};
+    bad_ang[1].angular_velocity = Vec3f(0.0f, std::numeric_limits<float>::infinity(), 0.0f);
+    CHECK(prod->detect(bad_ang, 2, 16, nan_f, nan_f, stream, &err) == Status::InvalidPose);
+}
+
+void test_mesh_sdf_validation_regressions() {
+    auto make_valid_sdf = []() {
+        MeshSDFData d{};
+        d.origin = Vec3f(0.0f, 0.0f, 0.0f);
+        d.cell_size = Vec3f(1.0f, 1.0f, 1.0f);
+        d.dims[0] = 2; d.dims[1] = 2; d.dims[2] = 2;
+        d.coarse_dims[0] = 2; d.coarse_dims[1] = 2; d.coarse_dims[2] = 2;
+        d.coarse_distances.assign(8u, 0.25f);
+        d.vertices = {Vec3f(0.0f, 0.0f, 0.0f), Vec3f(1.0f, 0.0f, 0.0f), Vec3f(0.0f, 1.0f, 0.0f)};
+        d.triangles = {0u, 1u, 2u};
+        return d;
+    };
+
+    std::string err;
+    MeshSDFData base = make_valid_sdf();
+    CHECK(validate_mesh_sdf_data(base, &err));
+
+    // Truncated coarse_distances
+    {
+        MeshSDFData bad = base;
+        bad.coarse_distances.resize(4u);
+        CHECK(!validate_mesh_sdf_data(bad, &err));
+        float dist = 0.0f;
+        Vec3f grad = Vec3f::zero();
+        CHECK(!mesh_sdf_sample(bad, Vec3f(0.5f, 0.5f, 0.5f), dist, grad));
+    }
+
+    // Overflowing coarse_dims product
+    {
+        MeshSDFData bad = base;
+        bad.coarse_dims[0] = 100000; bad.coarse_dims[1] = 100000; bad.coarse_dims[2] = 100000;
+        CHECK(!validate_mesh_sdf_data(bad, &err));
+    }
+
+    // Non-positive cell_size
+    {
+        MeshSDFData bad = base;
+        bad.cell_size = Vec3f(1.0f, 0.0f, 1.0f);
+        CHECK(!validate_mesh_sdf_data(bad, &err));
+        float dist = 0.0f;
+        Vec3f grad = Vec3f::zero();
+        CHECK(!mesh_sdf_sample(bad, Vec3f(0.5f, 0.5f, 0.5f), dist, grad));
+    }
+
+    // Brick_dims <= 0 when bricks exist, or OOB brick_id
+    {
+        MeshSDFData bad = base;
+        bad.brick_table = {0u};
+        bad.brick_dims[0] = 0; bad.brick_dims[1] = 1; bad.brick_dims[2] = 1;
+        CHECK(!validate_mesh_sdf_data(bad, &err));
+
+        bad.brick_dims[0] = 1; bad.brick_dims[1] = 1; bad.brick_dims[2] = 1;
+        bad.brick_distances.assign(100u, 0.0f);  // < 512!
+        CHECK(!validate_mesh_sdf_data(bad, &err));
+        float dist = 0.0f;
+        Vec3f grad = Vec3f::zero();
+        CHECK(!mesh_sdf_sample(bad, Vec3f(0.5f, 0.5f, 0.5f), dist, grad));
+    }
+
+    // OOB triangle index
+    {
+        MeshSDFData bad = base;
+        bad.triangles = {0u, 1u, 7u};
+        CHECK(!validate_mesh_sdf_data(bad, &err));
+
+        CollisionScene s{};
+        s.bodies.push_back(BodyDesc{false, Vec3f::zero(), Quatf::identity()});
+        ColliderDesc c{};
+        c.body = 0;
+        c.shape = ShapeKind::MeshSDF;
+        c.size = Vec3f(1.0f, 1.0f, 1.0f);
+        c.mesh_sdf = std::make_shared<MeshSDFData>(bad);
+        s.colliders.push_back(c);
+        std::unique_ptr<CollisionProducer> prod;
+        CHECK(CollisionProducer::create(s, CollisionFilter{}, prod, nullptr, &err) == Status::InvalidGeometry);
+    }
 }
 
 }  // namespace
@@ -381,6 +468,7 @@ void test_producer_multiworld_speculative_and_clipping() {
 int main() {
     test_mesh_sdf_sampling_and_narrowphase();
     test_producer_multiworld_speculative_and_clipping();
+    test_mesh_sdf_validation_regressions();
     std::printf("test_mesh_sdf_and_producer: PASS\n");
     return 0;
 }

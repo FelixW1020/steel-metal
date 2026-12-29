@@ -287,11 +287,7 @@ extension SteelMetalSolver {
     }
 
     func updatePatchLeafFriction(_ friction: Float, shapes: Set<Int>, worlds: Set<Int>) {
-        // Materializing lazy patch-leaf defaults does not alter dynamics or mass parameters;
-        // preserve `modelRevision` so pre-installed compiled hooks are not spuriously invalidated.
-        let savedRevision = modelRevision
         model.preparePatchLeafDefaults()
-        modelRevision = savedRevision
         let packed = externalPatchLeafSupport?.contents().assumingMemoryBound(to: SIMD4<Float>.self)
         if model.contactBodyOfShapeIsGlobal {
             for s in shapes {

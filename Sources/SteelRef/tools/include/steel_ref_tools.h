@@ -13,8 +13,7 @@ extern "C" {
 /* ── Opaque Handles ─────────────────────────────────────────────────────── */
 
 typedef struct steel_ref_tape steel_ref_tape;
-typedef struct steel_ref_solver_dynamics_trace steel_ref_solver_dynamics_trace;
-typedef struct steel_ref_staged_dynamics steel_ref_staged_dynamics;
+typedef struct steel_ref_staged_art_metal steel_ref_staged_art_metal;
 
 /* ── Enums (ABI-aligned with steel_ref C++ Specialization & Codegen) ────── */
 
@@ -94,6 +93,10 @@ typedef struct steel_ref_compilation_decision {
 
 steel_ref_bake_config steel_ref_bake_config_default(void);
 
+/* Returns the shared compiler version tag string (e.g. "steel-compiler-v5")
+ * mixed into world/articulation compilation hashes and binary cache keys. */
+const char* steel_ref_tools_compiler_version_tag(void);
+
 /* ── Stage Hook Callback Signature ──────────────────────────────────────── */
 
 typedef int32_t (*steel_ref_stage_hook_fn)(
@@ -127,14 +130,16 @@ steel_ref_tape* steel_ref_trace_solver_articulation_dynamics(
 );
 
 /* Traces a full world's Metal-ABI fused dynamics stage (reverse L^T L Cholesky,
- * body poses, COMs, motion subspace, v_hat, L, and body speeds). */
+ * body poses, COMs, motion subspace, v_hat, sparse ancestor-chain L, and body speeds).
+ * Callers must zero-initialize bL before first use and after any fallback to general dynamics. */
 steel_ref_tape* steel_ref_trace_solver_world_metal_dynamics(
     const steel_ref_solver* solver,
     int32_t world
 );
 
 /* Traces a full world's unconstrained fused substep (dynamics + integration) for
- * 1-thread-per-world Metal rollout execution. */
+ * 1-thread-per-world Metal rollout execution. Returns NULL if the world has any
+ * contacts, joint limits, velocity limits, joint friction, bounded drives, closures, or mimics. */
 steel_ref_tape* steel_ref_trace_solver_world_metal_full_step(
     const steel_ref_solver* solver,
     int32_t world
@@ -145,58 +150,6 @@ steel_ref_tape* steel_ref_trace_solver_world_full_step(
     int32_t world,
     const steel_ref_bake_config* config
 );
-
-steel_ref_tape* steel_ref_trace_solver_world_dynamics(
-    const steel_ref_solver* solver,
-    int32_t world,
-    const steel_ref_bake_config* config
-);
-
-steel_ref_solver_dynamics_trace* steel_ref_trace_solver_world_dynamics_layout(
-    const steel_ref_solver* solver,
-    int32_t world,
-    const steel_ref_bake_config* config
-);
-
-size_t steel_ref_solver_dynamics_trace_emit_metal(
-    const steel_ref_solver_dynamics_trace* trace,
-    const char* prefix,
-    char* out_buf,
-    size_t out_buf_cap
-);
-
-void steel_ref_solver_dynamics_trace_stats(
-    const steel_ref_solver_dynamics_trace* trace,
-    steel_ref_tape_stats* out_stats
-);
-
-void steel_ref_solver_dynamics_trace_destroy(
-    steel_ref_solver_dynamics_trace* trace
-);
-
-steel_ref_staged_dynamics* steel_ref_trace_solver_world_staged_dynamics(
-    const steel_ref_solver* solver,
-    int32_t world,
-    const steel_ref_bake_config* config
-);
-
-size_t steel_ref_staged_dynamics_emit_metal(
-    const steel_ref_staged_dynamics* plan,
-    const char* prefix,
-    bool schedule_live_range,
-    char* out_buf,
-    size_t out_buf_cap
-);
-
-void steel_ref_staged_dynamics_stats(
-    const steel_ref_staged_dynamics* plan,
-    steel_ref_tape_stats* out_stage0_stats,
-    steel_ref_tape_stats* out_stage1_stats,
-    int32_t* out_hnz_count,
-    int32_t* out_lnz_count
-);
-
-void steel_ref_staged_dynamics_destroy(steel_ref_staged_dynamics* plan);
 
 uint64_t steel_ref_solver_world_compilation_hash(
     const steel_ref_solver* solver,
@@ -224,7 +177,10 @@ size_t steel_ref_tape_emit_code(
     size_t out_buf_cap
 );
 
-/* Emits a standalone Metal compute kernel matching `SteelMetalDynamicsEncoder`. */
+/* Emits a standalone Metal compute kernel matching `SteelMetalDynamicsEncoder`.
+ * Only ancestor-chain lower-triangle entries of `L` are written (non-ancestor entries
+ * are structurally zero); callers must ensure `bL` is zero-initialized before first use
+ * and after any fallback to general dynamics. */
 size_t steel_ref_tape_emit_metal_dynamics_kernel(
     const steel_ref_tape* tape,
     const char* kernel_name,
@@ -251,6 +207,9 @@ steel_ref_tape* steel_ref_solver_trace_articulation_metal_dynamics(
     int32_t art
 );
 
+/* Emits a per-articulation-class parallel Metal dynamics kernel (`buffer(0..15)` ABI).
+ * Only ancestor-chain lower-triangle entries of `L` are written; callers must ensure `bL`
+ * is zero-initialized before first use and after any fallback to general dynamics. */
 size_t steel_ref_tape_emit_metal_articulation_dynamics_kernel(
     const steel_ref_tape* tape,
     const char* kernel_name,
@@ -263,13 +222,15 @@ size_t steel_ref_tape_emit_metal_articulation_dynamics_kernel(
     size_t out_buf_cap
 );
 
-typedef struct steel_ref_staged_art_metal steel_ref_staged_art_metal;
-
 steel_ref_staged_art_metal* steel_ref_solver_trace_articulation_metal_staged_dynamics(
     const steel_ref_solver* solver,
     int32_t art
 );
 
+/* Emits `<prefix>_stage0` and `<prefix>_stage1` in-place 2-stage fissioned Metal kernels.
+ * Requires `mass_matrix_interval == 1` (`refreshMass != 0`): stage0 writes ancestor-chain `H`
+ * entries into `bL` and stage1 overwrites every ancestor-chain entry with factored `L`.
+ * Callers must ensure `bL` is zero-initialized before first use / after general fallback. */
 size_t steel_ref_staged_art_metal_emit(
     const steel_ref_staged_art_metal* plan,
     const char* prefix,
@@ -304,18 +265,6 @@ size_t steel_ref_tape_emit_metal_world_step(
     const char* prefix,
     int32_t nq,
     int32_t nd,
-    bool schedule_live_range,
-    char* out_buf,
-    size_t out_buf_cap
-);
-
-size_t steel_ref_tape_emit_metal_world_dynamics(
-    const steel_ref_tape* tape,
-    const char* prefix,
-    int32_t nq,
-    int32_t nd,
-    int32_t nb,
-    int32_t lnz_count,
     bool schedule_live_range,
     char* out_buf,
     size_t out_buf_cap

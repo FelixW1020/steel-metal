@@ -11,19 +11,34 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace steel_ref;
 
 // ── ABI Layout Static Assertions ───────────────────────────────────────────
 
+static_assert(std::is_trivially_copyable_v<steel_ref_body_state> &&
+              std::is_trivially_copyable_v<BodyState>,
+              "BodyState types must be trivially copyable");
 static_assert(sizeof(steel_ref_vec2) == sizeof(Vec2f), "Vec2f ABI mismatch");
 static_assert(sizeof(steel_ref_vec3) == sizeof(Vec3f), "Vec3f ABI mismatch");
 static_assert(sizeof(steel_ref_quat) == sizeof(Quatf), "Quatf ABI mismatch");
 static_assert(sizeof(steel_ref_transform) == sizeof(Transformf), "Transformf ABI mismatch");
+static_assert(offsetof(steel_ref_transform, pos) == offsetof(Transformf, pos) &&
+              offsetof(steel_ref_transform, rot) == offsetof(Transformf, rot),
+              "Transformf offset mismatch");
 static_assert(sizeof(steel_ref_spatial_force) == sizeof(SpatialForce), "SpatialForce ABI mismatch");
+static_assert(offsetof(steel_ref_spatial_force, force) == offsetof(SpatialForce, force) &&
+              offsetof(steel_ref_spatial_force, torque) == offsetof(SpatialForce, torque),
+              "SpatialForce offset mismatch");
 static_assert(sizeof(steel_ref_body_state) == sizeof(BodyState), "BodyState ABI mismatch");
+static_assert(offsetof(steel_ref_body_state, pose) == offsetof(BodyState, pose) &&
+              offsetof(steel_ref_body_state, linear_velocity) == offsetof(BodyState, linear_velocity) &&
+              offsetof(steel_ref_body_state, angular_velocity) == offsetof(BodyState, angular_velocity),
+              "BodyState offset mismatch");
 static_assert(sizeof(steel_ref_contact_force) == sizeof(ContactForce), "ContactForce ABI mismatch");
 static_assert(offsetof(steel_ref_contact_force, wrench) == offsetof(ContactForce, wrench),
               "ContactForce::wrench offset mismatch");
@@ -54,7 +69,11 @@ void set_current_active_c_solver(steel_ref_solver* solver) noexcept {
 
 namespace {
 
-void ensure_closure_cable_alignment(ModelData& m, size_t n_before) {
+void ensure_closure_vector_alignment(ModelData& m, size_t n_before) {
+    if (m.closure_target_linear.size() < n_before) m.closure_target_linear.resize(n_before, Vec3f::zero());
+    if (m.closure_target_angular.size() < n_before) m.closure_target_angular.resize(n_before, Vec3f::zero());
+    if (m.closure_starts_released.size() < n_before) m.closure_starts_released.resize(n_before, 0);
+    if (m.closure_enabled.size() < n_before) m.closure_enabled.resize(n_before, 1);
     if (m.closure_is_cable.size() < n_before) m.closure_is_cable.resize(n_before, 0);
     if (m.closure_cable_parent_rot.size() < n_before) m.closure_cable_parent_rot.resize(n_before, Quatf::identity());
     if (m.closure_cable_child_rot.size() < n_before) m.closure_cable_child_rot.resize(n_before, Quatf::identity());
@@ -63,6 +82,23 @@ void ensure_closure_cable_alignment(ModelData& m, size_t n_before) {
     if (m.closure_cable_kd.size() < n_before * 6u) m.closure_cable_kd.resize(n_before * 6u, 0.0f);
     if (m.closure_cable_dahl_eps_max.size() < n_before) m.closure_cable_dahl_eps_max.resize(n_before, 0.0f);
     if (m.closure_cable_dahl_tau.size() < n_before) m.closure_cable_dahl_tau.resize(n_before, 0.0f);
+}
+
+inline steel_ref_spatial_force to_c_spatial_force(const SpatialForce& sf) noexcept {
+    return steel_ref_spatial_force{to_c_vec3(sf.force), to_c_vec3(sf.torque)};
+}
+
+inline steel_ref_contact_force to_c_contact_force(const ContactForce& cf) noexcept {
+    return steel_ref_contact_force{
+        cf.world, cf.body_a, cf.body_b, cf.shape_a, cf.shape_b, cf.feature,
+        to_c_vec3(cf.point), to_c_vec3(cf.normal), to_c_spatial_force(cf.wrench)};
+}
+
+inline steel_ref_body_state to_c_body_state(const BodyState& bs) noexcept {
+    return steel_ref_body_state{
+        to_c_transform(bs.pose),
+        to_c_vec3(bs.linear_velocity),
+        to_c_vec3(bs.angular_velocity)};
 }
 
 }  // namespace
@@ -168,7 +204,11 @@ void steel_ref_solver_config_init(steel_ref_solver_config* cfg) {
 // ── Model Construction & Population ────────────────────────────────────────
 
 steel_ref_model* steel_ref_model_create(void) {
-    return new steel_ref_model();
+    try {
+        return new steel_ref_model();
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 void steel_ref_model_destroy(steel_ref_model* model) {
@@ -201,6 +241,7 @@ int32_t steel_ref_model_set_counts_and_csr(
         body_count < 0 || joint_count < 0 || coord_count < 0 || dof_count < 0) {
         return STEEL_REF_INVALID_ARGUMENT;
     }
+    try {
     ModelData& m = model->data;
     const size_t nw = static_cast<size_t>(world_count);
     const size_t na = static_cast<size_t>(articulation_count);
@@ -319,6 +360,11 @@ int32_t steel_ref_model_set_counts_and_csr(
     m.initial_target_pos.assign(nd, 0.0f);
     m.initial_target_vel.assign(nd, 0.0f);
     return STEEL_REF_OK;
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_model_set_joint(
@@ -497,16 +543,22 @@ int32_t steel_ref_model_add_static_shape(
     float contact_gap
 ) {
     if (model == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    ModelData& m = model->data;
-    m.static_shapes.push_back(ShapeDesc{static_cast<ShapeType>(shape_type), from_c_vec3(shape_size)});
-    m.static_poses.push_back(from_c_transform(pose));
-    m.static_friction.push_back(friction);
-    m.static_restitution.push_back(restitution);
-    m.static_angular_friction.push_back(from_c_vec2(angular_friction));
-    m.static_adhesion.push_back(adhesion);
-    m.static_torsion_radius.push_back(torsion_radius);
-    m.static_contact_gap.push_back(contact_gap);
-    return STEEL_REF_OK;
+    try {
+        ModelData& m = model->data;
+        m.static_shapes.push_back(ShapeDesc{static_cast<ShapeType>(shape_type), from_c_vec3(shape_size)});
+        m.static_poses.push_back(from_c_transform(pose));
+        m.static_friction.push_back(friction);
+        m.static_restitution.push_back(restitution);
+        m.static_angular_friction.push_back(from_c_vec2(angular_friction));
+        m.static_adhesion.push_back(adhesion);
+        m.static_torsion_radius.push_back(torsion_radius);
+        m.static_contact_gap.push_back(contact_gap);
+        return STEEL_REF_OK;
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_model_add_closure(
@@ -530,45 +582,57 @@ int32_t steel_ref_model_add_closure(
     if (model == nullptr || world < 0 || world >= model->data.world_count) {
         return STEEL_REF_INVALID_ARGUMENT;
     }
-    ModelData& m = model->data;
-    const size_t n_before = m.closure_body_a.size();
-    ensure_closure_cable_alignment(m, n_before);
+    try {
+        ModelData& m = model->data;
+        const size_t n_before = m.closure_body_a.size();
+        ensure_closure_vector_alignment(m, n_before);
 
-    m.closure_body_a.push_back(body_a);
-    m.closure_body_b.push_back(body_b);
-    m.closure_r_a.push_back(from_c_vec3(r_a));
-    m.closure_r_b.push_back(from_c_vec3(r_b));
-    m.closure_rest_rot.push_back(from_c_quat(rest_rot));
-    m.closure_lock_rot.push_back(lock_rot);
-    m.closure_enabled.push_back(enabled ? 1u : 0u);
-    m.closure_hinge_axis_a.push_back(from_c_vec3(hinge_axis_a));
-    m.closure_hinge_axis_b.push_back(from_c_vec3(hinge_axis_b));
-    m.closure_armature.push_back(armature);
-    m.closure_damping.push_back(damping);
-    m.closure_fracture.push_back(fracture);
-    m.closure_fracture_linear.push_back(fracture_linear);
-    m.closure_starts_released.push_back(starts_released);
-    m.closure_target_linear.push_back(Vec3f::zero());
-    m.closure_target_angular.push_back(Vec3f::zero());
+        if (m.closure_world_start.size() < static_cast<size_t>(m.world_count + 1)) {
+            m.closure_world_start.assign(static_cast<size_t>(m.world_count + 1), 0);
+        }
+        const int32_t pos = m.closure_world_start[static_cast<size_t>(world + 1)];
+        if (pos < 0 || static_cast<size_t>(pos) > n_before) {
+            return STEEL_REF_INVALID_ARGUMENT;
+        }
+        const ptrdiff_t off = static_cast<ptrdiff_t>(pos);
+        const ptrdiff_t off6 = off * 6;
 
-    m.closure_is_cable.push_back(0);
-    m.closure_cable_parent_rot.push_back(Quatf::identity());
-    m.closure_cable_child_rot.push_back(Quatf::identity());
-    m.closure_cable_rest_q.push_back(Quatf::identity());
-    for (int k = 0; k < 6; ++k) {
-        m.closure_cable_ke.push_back(0.0f);
-        m.closure_cable_kd.push_back(0.0f);
-    }
-    m.closure_cable_dahl_eps_max.push_back(0.0f);
-    m.closure_cable_dahl_tau.push_back(0.0f);
+        m.closure_body_a.insert(m.closure_body_a.begin() + off, body_a);
+        m.closure_body_b.insert(m.closure_body_b.begin() + off, body_b);
+        m.closure_r_a.insert(m.closure_r_a.begin() + off, from_c_vec3(r_a));
+        m.closure_r_b.insert(m.closure_r_b.begin() + off, from_c_vec3(r_b));
+        m.closure_rest_rot.insert(m.closure_rest_rot.begin() + off, from_c_quat(rest_rot));
+        m.closure_lock_rot.insert(m.closure_lock_rot.begin() + off, lock_rot);
+        m.closure_enabled.insert(m.closure_enabled.begin() + off, enabled ? 1u : 0u);
+        m.closure_hinge_axis_a.insert(m.closure_hinge_axis_a.begin() + off, from_c_vec3(hinge_axis_a));
+        m.closure_hinge_axis_b.insert(m.closure_hinge_axis_b.begin() + off, from_c_vec3(hinge_axis_b));
+        m.closure_armature.insert(m.closure_armature.begin() + off, armature);
+        m.closure_damping.insert(m.closure_damping.begin() + off, damping);
+        m.closure_fracture.insert(m.closure_fracture.begin() + off, fracture);
+        m.closure_fracture_linear.insert(m.closure_fracture_linear.begin() + off, fracture_linear);
+        m.closure_starts_released.insert(m.closure_starts_released.begin() + off, starts_released);
+        m.closure_target_linear.insert(m.closure_target_linear.begin() + off, Vec3f::zero());
+        m.closure_target_angular.insert(m.closure_target_angular.begin() + off, Vec3f::zero());
 
-    if (m.closure_world_start.size() < static_cast<size_t>(m.world_count + 1)) {
-        m.closure_world_start.assign(static_cast<size_t>(m.world_count + 1), 0);
+        m.closure_is_cable.insert(m.closure_is_cable.begin() + off, 0);
+        m.closure_cable_parent_rot.insert(m.closure_cable_parent_rot.begin() + off, Quatf::identity());
+        m.closure_cable_child_rot.insert(m.closure_cable_child_rot.begin() + off, Quatf::identity());
+        m.closure_cable_rest_q.insert(m.closure_cable_rest_q.begin() + off, Quatf::identity());
+        const float zeros6[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        m.closure_cable_ke.insert(m.closure_cable_ke.begin() + off6, zeros6, zeros6 + 6);
+        m.closure_cable_kd.insert(m.closure_cable_kd.begin() + off6, zeros6, zeros6 + 6);
+        m.closure_cable_dahl_eps_max.insert(m.closure_cable_dahl_eps_max.begin() + off, 0.0f);
+        m.closure_cable_dahl_tau.insert(m.closure_cable_dahl_tau.begin() + off, 0.0f);
+
+        for (int32_t w = world + 1; w <= m.world_count; ++w) {
+            m.closure_world_start[static_cast<size_t>(w)] += 1;
+        }
+        return STEEL_REF_OK;
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
     }
-    for (int32_t w = world + 1; w <= m.world_count; ++w) {
-        m.closure_world_start[static_cast<size_t>(w)] += 1;
-    }
-    return STEEL_REF_OK;
 }
 
 int32_t steel_ref_model_add_cable_closure(
@@ -593,45 +657,56 @@ int32_t steel_ref_model_add_cable_closure(
         ke_6 == nullptr || kd_6 == nullptr) {
         return STEEL_REF_INVALID_ARGUMENT;
     }
-    ModelData& m = model->data;
-    const size_t n_before = m.closure_body_a.size();
-    ensure_closure_cable_alignment(m, n_before);
+    try {
+        ModelData& m = model->data;
+        const size_t n_before = m.closure_body_a.size();
+        ensure_closure_vector_alignment(m, n_before);
 
-    m.closure_body_a.push_back(body_a);
-    m.closure_body_b.push_back(body_b);
-    m.closure_r_a.push_back(from_c_vec3(r_a));
-    m.closure_r_b.push_back(from_c_vec3(r_b));
-    m.closure_rest_rot.push_back(from_c_quat(rest_q));
-    m.closure_lock_rot.push_back(1);
-    m.closure_enabled.push_back(enabled ? 1u : 0u);
-    m.closure_hinge_axis_a.push_back(Vec3f::zero());
-    m.closure_hinge_axis_b.push_back(Vec3f::zero());
-    m.closure_armature.push_back(0.0f);
-    m.closure_damping.push_back(0.0f);
-    m.closure_fracture.push_back(fracture);
-    m.closure_fracture_linear.push_back(fracture_linear);
-    m.closure_starts_released.push_back(0);
-    m.closure_target_linear.push_back(Vec3f::zero());
-    m.closure_target_angular.push_back(Vec3f::zero());
+        if (m.closure_world_start.size() < static_cast<size_t>(m.world_count + 1)) {
+            m.closure_world_start.assign(static_cast<size_t>(m.world_count + 1), 0);
+        }
+        const int32_t pos = m.closure_world_start[static_cast<size_t>(world + 1)];
+        if (pos < 0 || static_cast<size_t>(pos) > n_before) {
+            return STEEL_REF_INVALID_ARGUMENT;
+        }
+        const ptrdiff_t off = static_cast<ptrdiff_t>(pos);
+        const ptrdiff_t off6 = off * 6;
 
-    m.closure_is_cable.push_back(1);
-    m.closure_cable_parent_rot.push_back(from_c_quat(parent_rot));
-    m.closure_cable_child_rot.push_back(from_c_quat(child_rot));
-    m.closure_cable_rest_q.push_back(from_c_quat(rest_q));
-    for (int k = 0; k < 6; ++k) {
-        m.closure_cable_ke.push_back(ke_6[k]);
-        m.closure_cable_kd.push_back(kd_6[k]);
-    }
-    m.closure_cable_dahl_eps_max.push_back(dahl_eps_max);
-    m.closure_cable_dahl_tau.push_back(dahl_tau);
+        m.closure_body_a.insert(m.closure_body_a.begin() + off, body_a);
+        m.closure_body_b.insert(m.closure_body_b.begin() + off, body_b);
+        m.closure_r_a.insert(m.closure_r_a.begin() + off, from_c_vec3(r_a));
+        m.closure_r_b.insert(m.closure_r_b.begin() + off, from_c_vec3(r_b));
+        m.closure_rest_rot.insert(m.closure_rest_rot.begin() + off, from_c_quat(rest_q));
+        m.closure_lock_rot.insert(m.closure_lock_rot.begin() + off, 1);
+        m.closure_enabled.insert(m.closure_enabled.begin() + off, enabled ? 1u : 0u);
+        m.closure_hinge_axis_a.insert(m.closure_hinge_axis_a.begin() + off, Vec3f::zero());
+        m.closure_hinge_axis_b.insert(m.closure_hinge_axis_b.begin() + off, Vec3f::zero());
+        m.closure_armature.insert(m.closure_armature.begin() + off, 0.0f);
+        m.closure_damping.insert(m.closure_damping.begin() + off, 0.0f);
+        m.closure_fracture.insert(m.closure_fracture.begin() + off, fracture);
+        m.closure_fracture_linear.insert(m.closure_fracture_linear.begin() + off, fracture_linear);
+        m.closure_starts_released.insert(m.closure_starts_released.begin() + off, 0);
+        m.closure_target_linear.insert(m.closure_target_linear.begin() + off, Vec3f::zero());
+        m.closure_target_angular.insert(m.closure_target_angular.begin() + off, Vec3f::zero());
 
-    if (m.closure_world_start.size() < static_cast<size_t>(m.world_count + 1)) {
-        m.closure_world_start.assign(static_cast<size_t>(m.world_count + 1), 0);
+        m.closure_is_cable.insert(m.closure_is_cable.begin() + off, 1);
+        m.closure_cable_parent_rot.insert(m.closure_cable_parent_rot.begin() + off, from_c_quat(parent_rot));
+        m.closure_cable_child_rot.insert(m.closure_cable_child_rot.begin() + off, from_c_quat(child_rot));
+        m.closure_cable_rest_q.insert(m.closure_cable_rest_q.begin() + off, from_c_quat(rest_q));
+        m.closure_cable_ke.insert(m.closure_cable_ke.begin() + off6, ke_6, ke_6 + 6);
+        m.closure_cable_kd.insert(m.closure_cable_kd.begin() + off6, kd_6, kd_6 + 6);
+        m.closure_cable_dahl_eps_max.insert(m.closure_cable_dahl_eps_max.begin() + off, dahl_eps_max);
+        m.closure_cable_dahl_tau.insert(m.closure_cable_dahl_tau.begin() + off, dahl_tau);
+
+        for (int32_t w = world + 1; w <= m.world_count; ++w) {
+            m.closure_world_start[static_cast<size_t>(w)] += 1;
+        }
+        return STEEL_REF_OK;
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
     }
-    for (int32_t w = world + 1; w <= m.world_count; ++w) {
-        m.closure_world_start[static_cast<size_t>(w)] += 1;
-    }
-    return STEEL_REF_OK;
 }
 
 int32_t steel_ref_model_add_mimic(
@@ -645,9 +720,15 @@ int32_t steel_ref_model_add_mimic(
     bool enabled
 ) {
     if (model == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    model->data.mimics.push_back(MimicConstraint{
-        follower_dof, leader_dof, follower_coord, leader_coord, offset, scale, enabled});
-    return STEEL_REF_OK;
+    try {
+        model->data.mimics.push_back(MimicConstraint{
+            follower_dof, leader_dof, follower_coord, leader_coord, offset, scale, enabled});
+        return STEEL_REF_OK;
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_model_set_exclusions(
@@ -658,18 +739,24 @@ int32_t steel_ref_model_set_exclusions(
     int32_t static_pair_count,
     bool is_global
 ) {
-    if (model == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    ModelData& m = model->data;
-    m.collision_excluded.clear();
-    m.collision_excluded_static.clear();
-    m.collision_excluded_is_global = is_global;
-    if (body_pairs != nullptr && body_pair_count > 0) {
+    if (model == nullptr || body_pair_count < 0 || static_pair_count < 0 ||
+        (body_pair_count > 0 && body_pairs == nullptr) ||
+        (static_pair_count > 0 && static_pairs == nullptr)) {
+        return STEEL_REF_INVALID_ARGUMENT;
+    }
+    try {
+        ModelData& m = model->data;
+        m.collision_excluded.clear();
+        m.collision_excluded_static.clear();
+        m.collision_excluded_is_global = is_global;
         for (int32_t i = 0; i < body_pair_count; ++i) m.collision_excluded.insert(body_pairs[i]);
-    }
-    if (static_pairs != nullptr && static_pair_count > 0) {
         for (int32_t i = 0; i < static_pair_count; ++i) m.collision_excluded_static.insert(static_pairs[i]);
+        return STEEL_REF_OK;
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
     }
-    return STEEL_REF_OK;
 }
 
 int32_t steel_ref_model_set_contact_shape_map(
@@ -685,31 +772,43 @@ int32_t steel_ref_model_set_contact_shape_map(
     int32_t static_shape_count,
     int32_t ground_contact_shape
 ) {
-    if (model == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    ModelData& m = model->data;
-    if (body_of_shape != nullptr && shape_count > 0) {
-        m.contact_body_of_shape.assign(body_of_shape, body_of_shape + shape_count);
-    } else {
-        m.contact_body_of_shape.clear();
+    if (model == nullptr ||
+        shape_count < 0 || (shape_count > 0 && body_of_shape == nullptr) ||
+        shape_source_count < 0 || (shape_source_count > 0 && shape_sources == nullptr) ||
+        body_shape_count < 0 || (body_shape_count > 0 && shape_of_body == nullptr) ||
+        static_shape_count < 0 || (static_shape_count > 0 && shape_of_static == nullptr)) {
+        return STEEL_REF_INVALID_ARGUMENT;
     }
-    m.contact_body_of_shape_is_global = is_global;
-    if (shape_sources != nullptr && shape_source_count > 0) {
-        m.contact_shape_sources.assign(shape_sources, shape_sources + shape_source_count);
-    } else {
-        m.contact_shape_sources.clear();
+    try {
+        ModelData& m = model->data;
+        if (shape_count > 0) {
+            m.contact_body_of_shape.assign(body_of_shape, body_of_shape + shape_count);
+        } else {
+            m.contact_body_of_shape.clear();
+        }
+        m.contact_body_of_shape_is_global = is_global;
+        if (shape_source_count > 0) {
+            m.contact_shape_sources.assign(shape_sources, shape_sources + shape_source_count);
+        } else {
+            m.contact_shape_sources.clear();
+        }
+        if (body_shape_count > 0) {
+            m.contact_shape_of_body.assign(shape_of_body, shape_of_body + body_shape_count);
+        } else {
+            m.contact_shape_of_body.clear();
+        }
+        if (static_shape_count > 0) {
+            m.contact_shape_of_static.assign(shape_of_static, shape_of_static + static_shape_count);
+        } else {
+            m.contact_shape_of_static.clear();
+        }
+        m.ground_contact_shape = ground_contact_shape;
+        return STEEL_REF_OK;
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
     }
-    if (shape_of_body != nullptr && body_shape_count > 0) {
-        m.contact_shape_of_body.assign(shape_of_body, shape_of_body + body_shape_count);
-    } else {
-        m.contact_shape_of_body.clear();
-    }
-    if (shape_of_static != nullptr && static_shape_count > 0) {
-        m.contact_shape_of_static.assign(shape_of_static, shape_of_static + static_shape_count);
-    } else {
-        m.contact_shape_of_static.clear();
-    }
-    m.ground_contact_shape = ground_contact_shape;
-    return STEEL_REF_OK;
 }
 
 int32_t steel_ref_model_set_contact_shape_materials(
@@ -723,27 +822,47 @@ int32_t steel_ref_model_set_contact_shape_materials(
     const steel_ref_vec2* shape_angular_friction,
     int32_t angular_friction_count
 ) {
-    if (model == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    ModelData& m = model->data;
-    if (shape_gaps != nullptr && gap_count > 0) {
-        m.contact_shape_gaps.assign(shape_gaps, shape_gaps + gap_count);
+    if (model == nullptr ||
+        gap_count < 0 || (gap_count > 0 && shape_gaps == nullptr) ||
+        adhesion_count < 0 || (adhesion_count > 0 && shape_adhesion == nullptr) ||
+        torsion_count < 0 || (torsion_count > 0 && shape_torsion_radius == nullptr) ||
+        angular_friction_count < 0 || (angular_friction_count > 0 && shape_angular_friction == nullptr)) {
+        return STEEL_REF_INVALID_ARGUMENT;
     }
-    if (shape_adhesion != nullptr && adhesion_count > 0) {
-        m.contact_shape_adhesion.resize(static_cast<size_t>(adhesion_count));
-        for (int32_t i = 0; i < adhesion_count; ++i) {
-            m.contact_shape_adhesion[static_cast<size_t>(i)] = from_c_vec2(shape_adhesion[i]);
+    try {
+        ModelData& m = model->data;
+        if (gap_count > 0) {
+            m.contact_shape_gaps.assign(shape_gaps, shape_gaps + gap_count);
+        } else {
+            m.contact_shape_gaps.clear();
         }
-    }
-    if (shape_torsion_radius != nullptr && torsion_count > 0) {
-        m.contact_shape_torsion_radius.assign(shape_torsion_radius, shape_torsion_radius + torsion_count);
-    }
-    if (shape_angular_friction != nullptr && angular_friction_count > 0) {
-        m.contact_shape_angular_friction.resize(static_cast<size_t>(angular_friction_count));
-        for (int32_t i = 0; i < angular_friction_count; ++i) {
-            m.contact_shape_angular_friction[static_cast<size_t>(i)] = from_c_vec2(shape_angular_friction[i]);
+        if (adhesion_count > 0) {
+            m.contact_shape_adhesion.resize(static_cast<size_t>(adhesion_count));
+            for (int32_t i = 0; i < adhesion_count; ++i) {
+                m.contact_shape_adhesion[static_cast<size_t>(i)] = from_c_vec2(shape_adhesion[i]);
+            }
+        } else {
+            m.contact_shape_adhesion.clear();
         }
+        if (torsion_count > 0) {
+            m.contact_shape_torsion_radius.assign(shape_torsion_radius, shape_torsion_radius + torsion_count);
+        } else {
+            m.contact_shape_torsion_radius.clear();
+        }
+        if (angular_friction_count > 0) {
+            m.contact_shape_angular_friction.resize(static_cast<size_t>(angular_friction_count));
+            for (int32_t i = 0; i < angular_friction_count; ++i) {
+                m.contact_shape_angular_friction[static_cast<size_t>(i)] = from_c_vec2(shape_angular_friction[i]);
+            }
+        } else {
+            m.contact_shape_angular_friction.clear();
+        }
+        return STEEL_REF_OK;
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
     }
-    return STEEL_REF_OK;
 }
 
 int32_t steel_ref_model_set_gravity(steel_ref_model* model, steel_ref_vec3 g) {
@@ -757,12 +876,20 @@ int32_t steel_ref_model_set_world_gravities(
     const steel_ref_vec3* gravities,
     int32_t count
 ) {
-    if (model == nullptr || (count > 0 && gravities == nullptr)) return STEEL_REF_INVALID_ARGUMENT;
-    model->data.world_gravities.resize(static_cast<size_t>(std::max(count, 0)));
-    for (int32_t i = 0; i < count; ++i) {
-        model->data.world_gravities[static_cast<size_t>(i)] = from_c_vec3(gravities[i]);
+    if (model == nullptr || count < 0 || (count > 0 && gravities == nullptr)) {
+        return STEEL_REF_INVALID_ARGUMENT;
     }
-    return STEEL_REF_OK;
+    try {
+        model->data.world_gravities.resize(static_cast<size_t>(count));
+        for (int32_t i = 0; i < count; ++i) {
+            model->data.world_gravities[static_cast<size_t>(i)] = from_c_vec3(gravities[i]);
+        }
+        return STEEL_REF_OK;
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_model_set_art_gravities(
@@ -770,12 +897,20 @@ int32_t steel_ref_model_set_art_gravities(
     const steel_ref_vec3* gravities,
     int32_t count
 ) {
-    if (model == nullptr || (count > 0 && gravities == nullptr)) return STEEL_REF_INVALID_ARGUMENT;
-    model->data.art_gravities.resize(static_cast<size_t>(std::max(count, 0)));
-    for (int32_t i = 0; i < count; ++i) {
-        model->data.art_gravities[static_cast<size_t>(i)] = from_c_vec3(gravities[i]);
+    if (model == nullptr || count < 0 || (count > 0 && gravities == nullptr)) {
+        return STEEL_REF_INVALID_ARGUMENT;
     }
-    return STEEL_REF_OK;
+    try {
+        model->data.art_gravities.resize(static_cast<size_t>(count));
+        for (int32_t i = 0; i < count; ++i) {
+            model->data.art_gravities[static_cast<size_t>(i)] = from_c_vec3(gravities[i]);
+        }
+        return STEEL_REF_OK;
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_model_set_non_colliding_patch_radii(
@@ -783,13 +918,21 @@ int32_t steel_ref_model_set_non_colliding_patch_radii(
     const float* radii,
     int32_t count
 ) {
-    if (model == nullptr || (count > 0 && radii == nullptr)) return STEEL_REF_INVALID_ARGUMENT;
-    if (count > 0) {
-        model->data.non_colliding_patch_radii.assign(radii, radii + count);
-    } else {
-        model->data.non_colliding_patch_radii.clear();
+    if (model == nullptr || count < 0 || (count > 0 && radii == nullptr)) {
+        return STEEL_REF_INVALID_ARGUMENT;
     }
-    return STEEL_REF_OK;
+    try {
+        if (count > 0) {
+            model->data.non_colliding_patch_radii.assign(radii, radii + count);
+        } else {
+            model->data.non_colliding_patch_radii.clear();
+        }
+        return STEEL_REF_OK;
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_model_set_initial_state(
@@ -801,17 +944,64 @@ int32_t steel_ref_model_set_initial_state(
     const float* target_vel,
     int32_t dof_count
 ) {
-    if (model == nullptr || coord_count < 0 || dof_count < 0) return STEEL_REF_INVALID_ARGUMENT;
-    ModelData& m = model->data;
-    if (q != nullptr && coord_count > 0) m.initial_q.assign(q, q + coord_count);
-    else m.initial_q.assign(static_cast<size_t>(coord_count), 0.0f);
-    if (qd != nullptr && dof_count > 0) m.initial_qd.assign(qd, qd + dof_count);
-    else m.initial_qd.assign(static_cast<size_t>(dof_count), 0.0f);
-    if (target_pos != nullptr && dof_count > 0) m.initial_target_pos.assign(target_pos, target_pos + dof_count);
-    else m.initial_target_pos.assign(static_cast<size_t>(dof_count), 0.0f);
-    if (target_vel != nullptr && dof_count > 0) m.initial_target_vel.assign(target_vel, target_vel + dof_count);
-    else m.initial_target_vel.assign(static_cast<size_t>(dof_count), 0.0f);
-    return STEEL_REF_OK;
+    if (model == nullptr || coord_count < 0 || dof_count < 0 ||
+        (coord_count > 0 && q == nullptr) ||
+        (dof_count > 0 && (qd == nullptr || target_pos == nullptr || target_vel == nullptr))) {
+        return STEEL_REF_INVALID_ARGUMENT;
+    }
+    try {
+        ModelData& m = model->data;
+        if (coord_count > 0) m.initial_q.assign(q, q + coord_count);
+        else m.initial_q.clear();
+        if (dof_count > 0) {
+            m.initial_qd.assign(qd, qd + dof_count);
+            m.initial_target_pos.assign(target_pos, target_pos + dof_count);
+            m.initial_target_vel.assign(target_vel, target_vel + dof_count);
+        } else {
+            m.initial_qd.clear();
+            m.initial_target_pos.clear();
+            m.initial_target_vel.clear();
+        }
+        return STEEL_REF_OK;
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
+}
+
+int32_t steel_ref_model_set_authored_body_rotations(
+    steel_ref_model* model,
+    const float* rotations_xyzw,
+    int32_t body_count
+) {
+    if (model == nullptr || body_count < 0 || body_count != model->data.body_count ||
+        (body_count > 0 && rotations_xyzw == nullptr)) {
+        return STEEL_REF_INVALID_ARGUMENT;
+    }
+    try {
+        std::vector<Quatf> normalized(static_cast<size_t>(body_count));
+        for (int32_t b = 0; b < body_count; ++b) {
+            const float x = rotations_xyzw[b * 4 + 0];
+            const float y = rotations_xyzw[b * 4 + 1];
+            const float z = rotations_xyzw[b * 4 + 2];
+            const float w = rotations_xyzw[b * 4 + 3];
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(w)) {
+                return STEEL_REF_INVALID_ARGUMENT;
+            }
+            const float n2 = x * x + y * y + z * z + w * w;
+            if (!(n2 > 1.0e-12f)) {
+                return STEEL_REF_INVALID_ARGUMENT;
+            }
+            normalized[static_cast<size_t>(b)] = Quatf(x, y, z, w).normalized();
+        }
+        model->data.authored_body_rotation = std::move(normalized);
+        return STEEL_REF_OK;
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_model_set_authored_damping(
@@ -833,26 +1023,41 @@ int32_t steel_ref_model_add_kinematic_rotation(
     const int32_t* shape_indices,
     int32_t shape_index_count
 ) {
-    if (model == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    ModelData& m = model->data;
-    const int32_t kr_idx = static_cast<int32_t>(m.kinematic_rotations.size());
-    m.kinematic_rotations.push_back(KinematicRotation{
-        scene_body, from_c_transform(initial_pose), from_c_vec3(angular_velocity)});
-    if (shape_indices != nullptr && shape_index_count > 0) {
+    if (model == nullptr || shape_index_count < 0 ||
+        (shape_index_count > 0 && shape_indices == nullptr)) {
+        return STEEL_REF_INVALID_ARGUMENT;
+    }
+    try {
+        ModelData& m = model->data;
+        constexpr int32_t kMaxShapeIndex = 1000000;
         int32_t max_shape = static_cast<int32_t>(m.kinematic_rotation_of_shape.size()) - 1;
         for (int32_t i = 0; i < shape_index_count; ++i) {
-            if (shape_indices[i] > max_shape) max_shape = shape_indices[i];
+            const int32_t s = shape_indices[i];
+            if (s < 0 || s > kMaxShapeIndex) {
+                return STEEL_REF_INVALID_ARGUMENT;
+            }
+            if (!m.contact_body_of_shape.empty() &&
+                static_cast<size_t>(s) >= m.contact_body_of_shape.size()) {
+                return STEEL_REF_INVALID_ARGUMENT;
+            }
+            if (s > max_shape) max_shape = s;
         }
-        if (max_shape >= 0 && static_cast<size_t>(max_shape + 1) > m.kinematic_rotation_of_shape.size()) {
+        const int32_t kr_idx = static_cast<int32_t>(m.kinematic_rotations.size());
+        m.kinematic_rotations.push_back(KinematicRotation{
+            scene_body, from_c_transform(initial_pose), from_c_vec3(angular_velocity)});
+        if (shape_index_count > 0 && max_shape >= 0 &&
+            static_cast<size_t>(max_shape + 1) > m.kinematic_rotation_of_shape.size()) {
             m.kinematic_rotation_of_shape.resize(static_cast<size_t>(max_shape + 1), -1);
         }
         for (int32_t i = 0; i < shape_index_count; ++i) {
-            if (shape_indices[i] >= 0) {
-                m.kinematic_rotation_of_shape[static_cast<size_t>(shape_indices[i])] = kr_idx;
-            }
+            m.kinematic_rotation_of_shape[static_cast<size_t>(shape_indices[i])] = kr_idx;
         }
+        return STEEL_REF_OK;
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
     }
-    return STEEL_REF_OK;
 }
 
 int32_t steel_ref_model_set_contact_patch_leaves(
@@ -860,21 +1065,29 @@ int32_t steel_ref_model_set_contact_patch_leaves(
     const steel_ref_contact_patch_leaf* leaves,
     int32_t count
 ) {
-    if (model == nullptr || (count > 0 && leaves == nullptr)) return STEEL_REF_INVALID_ARGUMENT;
-    ModelData& m = model->data;
-    m.contact_patch_leaves.resize(static_cast<size_t>(std::max(count, 0)));
-    for (int32_t i = 0; i < count; ++i) {
-        ContactPatchLeaf& dst = m.contact_patch_leaves[static_cast<size_t>(i)];
-        dst.center = from_c_vec3(leaves[i].center);
-        dst.radius = leaves[i].radius;
-        dst.dynamic_friction = leaves[i].dynamic_friction;
-        dst.is_sphere = leaves[i].is_sphere;
-        dst.is_infinite_plane = leaves[i].is_infinite_plane;
-        dst.surface_margin = leaves[i].surface_margin;
-        dst.box_half_extents = from_c_vec3(leaves[i].box_half_extents);
-        dst.box_rotation = from_c_quat(leaves[i].box_rotation);
+    if (model == nullptr || count < 0 || (count > 0 && leaves == nullptr)) {
+        return STEEL_REF_INVALID_ARGUMENT;
     }
-    return STEEL_REF_OK;
+    try {
+        ModelData& m = model->data;
+        m.contact_patch_leaves.resize(static_cast<size_t>(count));
+        for (int32_t i = 0; i < count; ++i) {
+            ContactPatchLeaf& dst = m.contact_patch_leaves[static_cast<size_t>(i)];
+            dst.center = from_c_vec3(leaves[i].center);
+            dst.radius = leaves[i].radius;
+            dst.dynamic_friction = leaves[i].dynamic_friction;
+            dst.is_sphere = leaves[i].is_sphere;
+            dst.is_infinite_plane = leaves[i].is_infinite_plane;
+            dst.surface_margin = leaves[i].surface_margin;
+            dst.box_half_extents = from_c_vec3(leaves[i].box_half_extents);
+            dst.box_rotation = from_c_quat(leaves[i].box_rotation);
+        }
+        return STEEL_REF_OK;
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_model_set_reduction_groups(
@@ -882,10 +1095,18 @@ int32_t steel_ref_model_set_reduction_groups(
     const uint32_t* groups,
     int32_t count
 ) {
-    if (model == nullptr || (count > 0 && groups == nullptr)) return STEEL_REF_INVALID_ARGUMENT;
-    if (count > 0) model->data.contact_reduction_groups.assign(groups, groups + count);
-    else model->data.contact_reduction_groups.clear();
-    return STEEL_REF_OK;
+    if (model == nullptr || count < 0 || (count > 0 && groups == nullptr)) {
+        return STEEL_REF_INVALID_ARGUMENT;
+    }
+    try {
+        if (count > 0) model->data.contact_reduction_groups.assign(groups, groups + count);
+        else model->data.contact_reduction_groups.clear();
+        return STEEL_REF_OK;
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 // ── Solver Lifecycle ───────────────────────────────────────────────────────
@@ -900,25 +1121,33 @@ steel_ref_solver* steel_ref_solver_create(
         write_c_error(err, Status::InvalidArgument, "model pointer is null");
         return nullptr;
     }
-    steel_ref_solver_config defaults{};
-    steel_ref_solver_config_init(&defaults);
-    const steel_ref_solver_config& cfg = (config != nullptr) ? *config : defaults;
-    Registry* base_reg = cfg.registry != nullptr ? &cfg.registry->reg : nullptr;
-    auto impl = std::make_unique<RefSolver>(
-        model->data,
-        from_c_options(&cfg.options),
-        from_c_capacity(&cfg.capacity),
-        static_cast<ContactStorageMode>(cfg.contact_storage),
-        static_cast<ContactResponse>(cfg.contact_response),
-        base_reg,
-        cfg.strict_validation);
-    if (!impl->is_valid()) {
-        write_c_error(err, impl->init_status(), impl->init_error());
+    try {
+        steel_ref_solver_config defaults{};
+        steel_ref_solver_config_init(&defaults);
+        const steel_ref_solver_config& cfg = (config != nullptr) ? *config : defaults;
+        Registry* base_reg = cfg.registry != nullptr ? &cfg.registry->reg : nullptr;
+        auto impl = std::make_unique<RefSolver>(
+            model->data,
+            from_c_options(&cfg.options),
+            from_c_capacity(&cfg.capacity),
+            static_cast<ContactStorageMode>(cfg.contact_storage),
+            static_cast<ContactResponse>(cfg.contact_response),
+            base_reg,
+            cfg.strict_validation);
+        if (!impl->is_valid()) {
+            write_c_error(err, impl->init_status(), impl->init_error());
+            return nullptr;
+        }
+        auto handle = std::make_unique<steel_ref_solver>();
+        handle->impl = std::move(impl);
+        return handle.release();
+    } catch (const std::bad_alloc&) {
+        write_c_error(err, Status::CapacityExceeded, "out of memory creating solver");
+        return nullptr;
+    } catch (...) {
+        write_c_error(err, Status::InternalError, "internal error creating solver");
         return nullptr;
     }
-    auto* handle = new steel_ref_solver();
-    handle->impl = std::move(impl);
-    return handle;
 }
 
 void steel_ref_solver_destroy(steel_ref_solver* solver) {
@@ -927,8 +1156,13 @@ void steel_ref_solver_destroy(steel_ref_solver* solver) {
 
 int32_t steel_ref_solver_set_options(steel_ref_solver* solver, const steel_ref_options* opt) {
     if (solver == nullptr || opt == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    solver->impl->set_options(from_c_options(opt));
-    return STEEL_REF_OK;
+    try {
+        return static_cast<int32_t>(solver->impl->set_options(from_c_options(opt)));
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 void steel_ref_solver_set_registry(steel_ref_solver* solver, steel_ref_registry* registry) {
@@ -951,12 +1185,20 @@ int32_t steel_ref_step(
         write_c_error(err, Status::InvalidArgument, "solver or state is null");
         return STEEL_REF_INVALID_ARGUMENT;
     }
-    ActiveCSolverScope scope(solver);
-    StateView sv = from_c_state(state);
-    std::string msg;
-    const Status st = solver->impl->step(sv, dt, checked, &msg);
-    if (st != Status::Ok) write_c_error(err, st, msg);
-    return static_cast<int32_t>(st);
+    try {
+        ActiveCSolverScope scope(solver);
+        StateView sv = from_c_state(state);
+        std::string msg;
+        const Status st = solver->impl->step(sv, dt, checked, &msg);
+        if (st != Status::Ok) write_c_error(err, st, msg);
+        return static_cast<int32_t>(st);
+    } catch (const std::bad_alloc&) {
+        write_c_error(err, Status::CapacityExceeded, "out of memory during step");
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        write_c_error(err, Status::InternalError, "internal error during step");
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_step_with_contacts(
@@ -971,13 +1213,21 @@ int32_t steel_ref_step_with_contacts(
         write_c_error(err, Status::InvalidArgument, "solver, state, or contacts is null");
         return STEEL_REF_INVALID_ARGUMENT;
     }
-    ActiveCSolverScope scope(solver);
-    StateView sv = from_c_state(state);
-    const ContactStreamView csv = from_c_stream(contacts);
-    std::string msg;
-    const Status st = solver->impl->step_with_contacts(sv, csv, dt, &msg);
-    if (st != Status::Ok) write_c_error(err, st, msg);
-    return static_cast<int32_t>(st);
+    try {
+        ActiveCSolverScope scope(solver);
+        StateView sv = from_c_state(state);
+        const ContactStreamView csv = from_c_stream(contacts);
+        std::string msg;
+        const Status st = solver->impl->step_with_contacts(sv, csv, dt, &msg);
+        if (st != Status::Ok) write_c_error(err, st, msg);
+        return static_cast<int32_t>(st);
+    } catch (const std::bad_alloc&) {
+        write_c_error(err, Status::CapacityExceeded, "out of memory during step_with_contacts");
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        write_c_error(err, Status::InternalError, "internal error during step_with_contacts");
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 // ── Queries ────────────────────────────────────────────────────────────────
@@ -989,13 +1239,19 @@ int32_t steel_ref_get_world_body_states(
     int32_t max_bodies
 ) {
     if (solver == nullptr || state == nullptr) return 0;
-    const std::vector<BodyState> states = solver->impl->world_body_states(from_c_state(state));
-    const int32_t n = static_cast<int32_t>(states.size());
-    if (out_states != nullptr && max_bodies > 0) {
-        const int32_t copy_n = std::min(n, max_bodies);
-        std::memcpy(out_states, states.data(), static_cast<size_t>(copy_n) * sizeof(steel_ref_body_state));
+    try {
+        const std::vector<BodyState> states = solver->impl->world_body_states(from_c_state(state));
+        const int32_t n = static_cast<int32_t>(states.size());
+        if (out_states != nullptr && max_bodies > 0) {
+            const int32_t copy_n = std::min(n, max_bodies);
+            for (int32_t i = 0; i < copy_n; ++i) {
+                out_states[i] = to_c_body_state(states[static_cast<size_t>(i)]);
+            }
+        }
+        return n;
+    } catch (...) {
+        return 0;
     }
-    return n;
 }
 
 const steel_ref_contact_force* steel_ref_get_contact_forces(
@@ -1006,9 +1262,18 @@ const steel_ref_contact_force* steel_ref_get_contact_forces(
         if (out_count != nullptr) *out_count = 0;
         return nullptr;
     }
-    const auto& v = solver->impl->contact_forces();
-    if (out_count != nullptr) *out_count = static_cast<int32_t>(v.size());
-    return reinterpret_cast<const steel_ref_contact_force*>(v.data());
+    try {
+        const auto& v = solver->impl->contact_forces();
+        solver->c_contact_forces.resize(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            solver->c_contact_forces[i] = to_c_contact_force(v[i]);
+        }
+        if (out_count != nullptr) *out_count = static_cast<int32_t>(solver->c_contact_forces.size());
+        return solver->c_contact_forces.empty() ? nullptr : solver->c_contact_forces.data();
+    } catch (...) {
+        if (out_count != nullptr) *out_count = 0;
+        return nullptr;
+    }
 }
 
 const steel_ref_spatial_force* steel_ref_get_body_parent_forces(
@@ -1019,9 +1284,18 @@ const steel_ref_spatial_force* steel_ref_get_body_parent_forces(
         if (out_count != nullptr) *out_count = 0;
         return nullptr;
     }
-    const auto& v = solver->impl->body_parent_forces();
-    if (out_count != nullptr) *out_count = static_cast<int32_t>(v.size());
-    return reinterpret_cast<const steel_ref_spatial_force*>(v.data());
+    try {
+        const auto& v = solver->impl->body_parent_forces();
+        solver->c_body_parent_forces.resize(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            solver->c_body_parent_forces[i] = to_c_spatial_force(v[i]);
+        }
+        if (out_count != nullptr) *out_count = static_cast<int32_t>(solver->c_body_parent_forces.size());
+        return solver->c_body_parent_forces.empty() ? nullptr : solver->c_body_parent_forces.data();
+    } catch (...) {
+        if (out_count != nullptr) *out_count = 0;
+        return nullptr;
+    }
 }
 
 int32_t steel_ref_get_body_awake(
@@ -1136,6 +1410,26 @@ int32_t steel_ref_get_body_mass_properties(
     return STEEL_REF_OK;
 }
 
+int32_t steel_ref_get_joint_frames(
+    const steel_ref_solver* solver,
+    steel_ref_transform* joint_xp_out,
+    steel_ref_transform* joint_xc_out,
+    int32_t joint_count
+) {
+    if (solver == nullptr) return STEEL_REF_INVALID_ARGUMENT;
+    const ModelData& m = solver->impl->model();
+    if (joint_count != m.joint_count) return STEEL_REF_INVALID_ARGUMENT;
+    if (joint_count > 0 && joint_xp_out == nullptr && joint_xc_out == nullptr) {
+        return STEEL_REF_INVALID_ARGUMENT;
+    }
+    for (int32_t j = 0; j < joint_count; ++j) {
+        const size_t ji = static_cast<size_t>(j);
+        if (joint_xp_out != nullptr) joint_xp_out[j] = to_c_transform(m.joint_xp[ji]);
+        if (joint_xc_out != nullptr) joint_xc_out[j] = to_c_transform(m.joint_xc[ji]);
+    }
+    return STEEL_REF_OK;
+}
+
 void steel_ref_get_active_masks(
     const steel_ref_solver* solver,
     uint8_t* out_art_active,
@@ -1168,7 +1462,13 @@ int32_t steel_ref_reset_history_masked(
     int32_t count
 ) {
     if (solver == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    return static_cast<int32_t>(solver->impl->reset_history_masked(mask, count));
+    try {
+        return static_cast<int32_t>(solver->impl->reset_history_masked(mask, count));
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 void steel_ref_invalidate_mass_matrix(steel_ref_solver* solver) {
@@ -1182,13 +1482,19 @@ void steel_ref_invalidate_mass_matrix_worlds(
     int32_t count
 ) {
     if (solver == nullptr || worlds == nullptr || count <= 0) return;
-    std::vector<int32_t> vec(worlds, worlds + count);
-    solver->impl->invalidate_mass_matrix_worlds(vec);
+    try {
+        std::vector<int32_t> vec(worlds, worlds + count);
+        solver->impl->invalidate_mass_matrix_worlds(vec);
+    } catch (...) {
+    }
 }
 
 void steel_ref_set_gravity(steel_ref_solver* solver, steel_ref_vec3 g) {
     if (solver == nullptr) return;
-    solver->impl->set_uniform_gravity(from_c_vec3(g));
+    try {
+        solver->impl->set_uniform_gravity(from_c_vec3(g));
+    } catch (...) {
+    }
 }
 
 int32_t steel_ref_set_world_gravity(
@@ -1197,9 +1503,15 @@ int32_t steel_ref_set_world_gravity(
     int32_t count
 ) {
     if (solver == nullptr || vectors == nullptr || count <= 0) return STEEL_REF_INVALID_ARGUMENT;
-    std::vector<Vec3f> v(static_cast<size_t>(count));
-    for (int32_t i = 0; i < count; ++i) v[static_cast<size_t>(i)] = from_c_vec3(vectors[i]);
-    return static_cast<int32_t>(solver->impl->set_world_gravity(v.data(), count));
+    try {
+        std::vector<Vec3f> v(static_cast<size_t>(count));
+        for (int32_t i = 0; i < count; ++i) v[static_cast<size_t>(i)] = from_c_vec3(vectors[i]);
+        return static_cast<int32_t>(solver->impl->set_world_gravity(v.data(), count));
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_set_art_activity(
@@ -1208,17 +1520,35 @@ int32_t steel_ref_set_art_activity(
     int32_t count
 ) {
     if (solver == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    return static_cast<int32_t>(solver->impl->set_articulation_activity(active, count));
+    try {
+        return static_cast<int32_t>(solver->impl->set_articulation_activity(active, count));
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_set_art_active(steel_ref_solver* solver, int32_t art, bool active) {
     if (solver == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    return static_cast<int32_t>(solver->impl->set_articulation_active(art, active));
+    try {
+        return static_cast<int32_t>(solver->impl->set_articulation_active(art, active));
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_set_body_active(steel_ref_solver* solver, int32_t body, bool active) {
     if (solver == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    return static_cast<int32_t>(solver->impl->set_body_active(body, active));
+    try {
+        return static_cast<int32_t>(solver->impl->set_body_active(body, active));
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_update_link_frames(
@@ -1229,11 +1559,17 @@ int32_t steel_ref_update_link_frames(
     const steel_ref_transform* child
 ) {
     if (solver == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    Transformf p_val, c_val;
-    if (parent != nullptr) p_val = from_c_transform(*parent);
-    if (child != nullptr) c_val = from_c_transform(*child);
-    return static_cast<int32_t>(solver->impl->update_link_frames(
-        bodies, count, parent != nullptr ? &p_val : nullptr, child != nullptr ? &c_val : nullptr));
+    try {
+        Transformf p_val, c_val;
+        if (parent != nullptr) p_val = from_c_transform(*parent);
+        if (child != nullptr) c_val = from_c_transform(*child);
+        return static_cast<int32_t>(solver->impl->update_link_frames(
+            bodies, count, parent != nullptr ? &p_val : nullptr, child != nullptr ? &c_val : nullptr));
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_update_shape_material(
@@ -1245,7 +1581,13 @@ int32_t steel_ref_update_shape_material(
     const float* restitution
 ) {
     if (solver == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    return static_cast<int32_t>(solver->impl->update_shape_material(body, slot, world, friction, restitution));
+    try {
+        return static_cast<int32_t>(solver->impl->update_shape_material(body, slot, world, friction, restitution));
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_update_joint_dofs(
@@ -1259,8 +1601,14 @@ int32_t steel_ref_update_joint_dofs(
     const float* friction
 ) {
     if (solver == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    return static_cast<int32_t>(
-        solver->impl->update_joint_dofs(dofs, count, armature, ke, kd, effort, friction));
+    try {
+        return static_cast<int32_t>(
+            solver->impl->update_joint_dofs(dofs, count, armature, ke, kd, effort, friction));
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_set_body_inertia(
@@ -1271,8 +1619,14 @@ int32_t steel_ref_set_body_inertia(
     steel_ref_vec3 principal_inertia
 ) {
     if (solver == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    return static_cast<int32_t>(
-        solver->impl->set_body_inertia(bodies, count, mass, from_c_vec3(principal_inertia)));
+    try {
+        return static_cast<int32_t>(
+            solver->impl->set_body_inertia(bodies, count, mass, from_c_vec3(principal_inertia)));
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_set_body_mass_properties(
@@ -1284,20 +1638,26 @@ int32_t steel_ref_set_body_mass_properties(
     const float* inertia_3x3_row_major
 ) {
     if (solver == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    Vec3f com_val;
-    Mat3f inertia_val;
-    if (com != nullptr) com_val = from_c_vec3(*com);
-    if (inertia_3x3_row_major != nullptr) {
-        for (int r = 0; r < 3; ++r) {
-            for (int c = 0; c < 3; ++c) {
-                inertia_val.m[r][c] = inertia_3x3_row_major[r * 3 + c];
+    try {
+        Vec3f com_val;
+        Mat3f inertia_val;
+        if (com != nullptr) com_val = from_c_vec3(*com);
+        if (inertia_3x3_row_major != nullptr) {
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    inertia_val.m[r][c] = inertia_3x3_row_major[r * 3 + c];
+                }
             }
         }
+        return static_cast<int32_t>(solver->impl->set_body_mass_properties(
+            world, body, mass,
+            com != nullptr ? &com_val : nullptr,
+            inertia_3x3_row_major != nullptr ? &inertia_val : nullptr));
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
     }
-    return static_cast<int32_t>(solver->impl->set_body_mass_properties(
-        world, body, mass,
-        com != nullptr ? &com_val : nullptr,
-        inertia_3x3_row_major != nullptr ? &inertia_val : nullptr));
 }
 
 int32_t steel_ref_set_body_mass_properties_batch(
@@ -1309,19 +1669,25 @@ int32_t steel_ref_set_body_mass_properties_batch(
     const float* inertia_3x3_row_major
 ) {
     if (solver == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    const Vec3f com_val = com != nullptr ? from_c_vec3(*com) : Vec3f::zero();
-    Mat3f inertia_val = Mat3f::zero();
-    if (inertia_3x3_row_major != nullptr) {
-        for (int r = 0; r < 3; ++r) {
-            for (int c = 0; c < 3; ++c) {
-                inertia_val.m[r][c] = inertia_3x3_row_major[r * 3 + c];
+    try {
+        const Vec3f com_val = com != nullptr ? from_c_vec3(*com) : Vec3f::zero();
+        Mat3f inertia_val = Mat3f::zero();
+        if (inertia_3x3_row_major != nullptr) {
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    inertia_val.m[r][c] = inertia_3x3_row_major[r * 3 + c];
+                }
             }
         }
+        return static_cast<int32_t>(solver->impl->set_body_mass_properties_batch(
+            bodies, count, mass,
+            com != nullptr ? &com_val : nullptr,
+            inertia_3x3_row_major != nullptr ? &inertia_val : nullptr));
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
     }
-    return static_cast<int32_t>(solver->impl->set_body_mass_properties_batch(
-        bodies, count, mass,
-        com != nullptr ? &com_val : nullptr,
-        inertia_3x3_row_major != nullptr ? &inertia_val : nullptr));
 }
 
 int32_t steel_ref_set_grasp(
@@ -1334,9 +1700,15 @@ int32_t steel_ref_set_grasp(
     steel_ref_quat rest_rot
 ) {
     if (solver == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    return static_cast<int32_t>(solver->impl->set_grasp(
-        closure_idx, parent_body, child_body,
-        from_c_vec3(r_a), from_c_vec3(r_b), from_c_quat(rest_rot)));
+    try {
+        return static_cast<int32_t>(solver->impl->set_grasp(
+            closure_idx, parent_body, child_body,
+            from_c_vec3(r_a), from_c_vec3(r_b), from_c_quat(rest_rot)));
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_update_grasp(
@@ -1410,9 +1782,14 @@ steel_ref_snapshot* steel_ref_snapshot_capture(
     int32_t count
 ) {
     if (solver == nullptr || state == nullptr) return nullptr;
-    auto* snap = new steel_ref_snapshot();
-    snap->data = solver->impl->snapshot(from_c_state(state), worlds, count);
-    return snap;
+    try {
+        auto snap = std::make_unique<steel_ref_snapshot>();
+        snap->data = solver->impl->snapshot(from_c_state(state), worlds, count);
+        if (snap->data.world_ids.empty()) return nullptr;
+        return snap.release();
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 void steel_ref_snapshot_destroy(steel_ref_snapshot* snap) {
@@ -1427,8 +1804,14 @@ int32_t steel_ref_snapshot_restore(
     int32_t count
 ) {
     if (solver == nullptr || snap == nullptr || state == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    StateView sv = from_c_state(state);
-    return static_cast<int32_t>(solver->impl->restore(snap->data, sv, target_worlds, count));
+    try {
+        StateView sv = from_c_state(state);
+        return static_cast<int32_t>(solver->impl->restore(snap->data, sv, target_worlds, count));
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 int32_t steel_ref_branch(
@@ -1439,8 +1822,14 @@ int32_t steel_ref_branch(
     int32_t count
 ) {
     if (solver == nullptr || state == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    StateView sv = from_c_state(state);
-    return static_cast<int32_t>(solver->impl->branch(sv, source_world, targets, count));
+    try {
+        StateView sv = from_c_state(state);
+        return static_cast<int32_t>(solver->impl->branch(sv, source_world, targets, count));
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
 }
 
 // ── Contact Reduction ──────────────────────────────────────────────────────
@@ -1457,7 +1846,7 @@ int32_t steel_ref_reduce_contact_indices(
     int32_t max_indices
 ) {
     if (contacts == nullptr || count <= 0) return 0;
-
+    try {
     std::vector<ReducibleContact> native_contacts(static_cast<size_t>(count));
     for (int32_t i = 0; i < count; ++i) {
         const steel_ref_reducible_contact& src = contacts[i];
@@ -1498,6 +1887,9 @@ int32_t steel_ref_reduce_contact_indices(
         }
     }
     return total;
+    } catch (...) {
+        return 0;
+    }
 }
 
 }  // extern "C"

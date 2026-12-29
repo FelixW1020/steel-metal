@@ -27,7 +27,7 @@ void finalize_closure_row_group(
 /// Factor local Schur complements (rank-aware in-place Cholesky) for unfactored closure
 /// blocks in `world` (or all worlds when `world < 0`).
 void prepare_closure_factors(
-    const ModelData& m, const Options& opt, Workspace& ws, RowStorage& rows,
+    const ModelData& m, const Options& opt, float dt, Workspace& ws, RowStorage& rows,
     int32_t world, bool seed_warm);
 
 /// Coupled 3x3 / 5x5 / 6x6 Schur block sweep over unfactored closure blocks in `world`.

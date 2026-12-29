@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <unistd.h>
@@ -30,6 +31,41 @@
 namespace {
 
 using namespace steel_ref;
+
+#ifndef STEEL_REF_TEST_CXX
+#define STEEL_REF_TEST_CXX "c++"
+#endif
+
+std::string shell_quote(const std::string& s) {
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') {
+            out += "'\\''";
+        } else {
+            out += c;
+        }
+    }
+    out += "'";
+    return out;
+}
+
+std::string make_temp_test_path(const std::string& stem, const std::string& ext) {
+    const std::string pid_suffix = std::to_string(static_cast<long long>(getpid()));
+    return (std::filesystem::temp_directory_path() / (stem + "_" + pid_suffix + ext)).string();
+}
+
+int compile_shared_test_lib(const std::string& cpp_path, const std::string& lib_path) {
+    std::string cmd = shell_quote(STEEL_REF_TEST_CXX) + " -std=c++20 ";
+#if defined(STEEL_REF_TEST_SYSROOT)
+    const std::string sysroot(STEEL_REF_TEST_SYSROOT);
+    if (!sysroot.empty()) {
+        cmd += "-isysroot " + shell_quote(sysroot) + " ";
+    }
+#endif
+    cmd += "-O2 -shared -fPIC -Wall -Wextra -Wpedantic ";
+    cmd += shell_quote(cpp_path) + " -o " + shell_quote(lib_path);
+    return std::system(cmd.c_str());
+}
 
 int g_passed = 0;
 int g_failed = 0;
@@ -630,9 +666,13 @@ void test_end_to_end_auto_compilation_and_jit() {
 
     // 4. Live JIT compile C++20 kernel, dlopen + dlsym, inject by morphology_hash, run 20 steps w/ StageVerifier
     {
-        const std::string pid_suffix = std::to_string(static_cast<long long>(getpid()));
-        const std::string cpp_path = "/tmp/steel_ref_jit_kernel_" + pid_suffix + ".cpp";
-        const std::string dylib_path = "/tmp/steel_ref_jit_kernel_" + pid_suffix + ".dylib";
+#if defined(__APPLE__)
+        const std::string lib_ext = ".dylib";
+#else
+        const std::string lib_ext = ".so";
+#endif
+        const std::string cpp_path = make_temp_test_path("steel_ref_jit_kernel", ".cpp");
+        const std::string dylib_path = make_temp_test_path("steel_ref_jit_kernel", lib_ext);
 
         CodegenOptions cg_cpp;
         cg_cpp.function_name = "jit_mixed_robot_prepare";
@@ -652,12 +692,7 @@ void test_end_to_end_auto_compilation_and_jit() {
             ofs << cpp_src;
         }
 
-        const std::string cmd =
-            "DEVELOPER_DIR=/Library/Developer/CommandLineTools clang++ -std=c++20 "
-            "-isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk "
-            "-O2 -shared -fPIC -Wall -Wextra -Wpedantic " +
-            cpp_path + " -o " + dylib_path;
-        const int rc = std::system(cmd.c_str());
+        const int rc = compile_shared_test_lib(cpp_path, dylib_path);
         CHECK(rc == 0);
 
         void* dl = dlopen(dylib_path.c_str(), RTLD_NOW);
@@ -1802,9 +1837,10 @@ void test_tier1_algebraic_rewrites_and_intrinsics() {
     CHECK_NEAR(yout[2], 9.5f * 4.0f, 1e-5);
     CHECK_NEAR(yout[3], std::sin(0.73f) + 2.0f * std::cos(0.73f), 1e-6);
 
-    // 2. Verify arbitrary unit-axis single-joint revolute FK has ZERO sqrt AND ZERO rsqrt
-    //    (sin^2+cos^2=1 folds (0.6*s)^2 + (0.8*s)^2 + c^2 -> 1.0), and 4-DOF chain FK has ZERO
-    //    sqrt and only 3 rsqrts (all 5 redundant identity/idempotent normalizations eliminated!).
+    // 2. Verify cardinal unit-axis single-joint revolute FK has ZERO sqrt AND ZERO rsqrt
+    //    (sin^2+cos^2=1 folds exactly within 1e-12), and 4-DOF chain FK has ZERO sqrt and
+    //    eliminates all redundant identity/idempotent normalizations (joint 1 uses float32 (0.6f,0.8f,0)
+    //    whose double-precision squared norm differs from 1.0 by 4.77e-8 > 1e-12, so it is NOT snapped).
     {
         ModelData single;
         single.world_count = 1; single.articulation_count = 1; single.body_count = 1;
@@ -1818,7 +1854,7 @@ void test_tier1_algebraic_rewrites_and_intrinsics() {
         single.joint_parent = {-1}; single.joint_child = {0}; single.joint_ancestor = {-1}; single.joint_art = {0};
         single.joint_xp = {Transformf(Vec3f(0.0f, 0.0f, 1.0f), Quatf::identity())};
         single.joint_xc = {Transformf::identity()};
-        single.joint_axis = {Vec3f(0.6f, 0.8f, 0.0f)};
+        single.joint_axis = {Vec3f(0.0f, 1.0f, 0.0f)};
         single.joint_dof_axis = single.joint_axis;
         single.body_mass = {1.0f}; single.body_inertia = {Vec3f(0.05f, 0.05f, 0.05f)};
         single.body_com = {Vec3f(0.0f, 0.0f, -0.1f)};
@@ -1844,7 +1880,7 @@ void test_tier1_algebraic_rewrites_and_intrinsics() {
         if (n.op == TraceOp::Rsqrt) ++rsqrt_count;
     }
     CHECK(sqrt_count == 0u);
-    CHECK(rsqrt_count <= 3u);
+    CHECK(rsqrt_count <= 4u);
 }
 
 void test_tier1_dynamic_parameter_masks() {
@@ -2116,7 +2152,7 @@ void test_tier1_dynamic_parameter_masks() {
     }
 
     // 6. Dynamic mass/inertia on an anisotropic free body with mass_matrix_relative_load > 0
-    //    (verifies both trace_world_full_step AND trace_world_dynamics gyroscopic parity!).
+    //    (verifies trace_world_full_step gyroscopic parity!).
     {
         ModelData free_m = build_single_free_box_model(/*ground_enabled=*/false, /*init_z=*/2.0f);
         const Quatf q0 = Quatf::from_axis_angle(normalized(Vec3f(1.0f, -0.5f, 0.7f)), 0.85f);
@@ -2133,7 +2169,6 @@ void test_tier1_dynamic_parameter_masks() {
         mi_cfg.use_reverse_cholesky = true;
         mi_cfg.dynamic_mask = BAKE_DYNAMIC_MASS_INERTIA;
         const TraceTape full_tape = trace_world_full_step(free_m, gyro_opt, 0, mi_cfg);
-        const TraceTape dyn_free_tape = trace_world_dynamics(free_m, gyro_opt, 0, mi_cfg);
 
         ModelData mod = free_m;
         mod.body_mass = {3.5f};
@@ -2159,13 +2194,6 @@ void test_tier1_dynamic_parameter_masks() {
         full_tape.evaluate(ins, full_outs);
         for (int i = 0; i < 7; ++i) CHECK_NEAR(q_out[i], st.q[static_cast<size_t>(i)], 5e-5);
         for (int i = 0; i < 6; ++i) CHECK_NEAR(qd_out[i], st.qd[static_cast<size_t>(i)], 2e-4);
-
-        float bpos[3] = {}, brot[4] = {}, lnz[21] = {}, vhat[6] = {};
-        float* dyn_outs[4] = {bpos, brot, lnz, vhat};
-        dyn_free_tape.evaluate(ins, dyn_outs);
-        for (int i = 0; i < 6; ++i) {
-            CHECK_NEAR(vhat[i], ref.workspace().v_hat[static_cast<size_t>(i)], 2e-4);
-        }
     }
 
     // 7. Cable joint (`JointType::Cable`) material linearization with BAKE_DYNAMIC_DAMPING
@@ -2245,12 +2273,19 @@ void test_tier2_structured_loop_rolled_pgs_and_opaque_calls() {
     CHECK(msl.find("for (uint lp0_it = 0u; lp0_it < 16u; ++lp0_it)") != std::string::npos);
     CHECK(std::count(msl.begin(), msl.end(), '{') == std::count(msl.begin(), msl.end(), '}'));
 
-    // Multi-step rollout parity (20 steps)
+    // Multi-step rollout parity (20 steps, threading drive_lam warm-start across steps)
+    CHECK(rolled.input_slots().size() == 8u);
+    CHECK(rolled.output_slots().size() == 3u);
+    CHECK(unrolled.input_slots().size() == 8u);
+    CHECK(unrolled.output_slots().size() == 3u);
+    const size_t n_warm = rolled.input_slots()[7].size;
+    CHECK(n_warm == 4u);
+
     RefSolver ref(m, opt);
     OwnedState st_ref(ref.model());
-    std::vector<float> q_roll = m.initial_q, qd_roll = m.initial_qd;
-    std::vector<float> q_unr = m.initial_q, qd_unr = m.initial_qd;
-    std::vector<float> q_tmp(4), qd_tmp(4), atau(4, 0.0f);
+    std::vector<float> q_roll = m.initial_q, qd_roll = m.initial_qd, lam_roll(n_warm, 0.0f);
+    std::vector<float> q_unr = m.initial_q, qd_unr = m.initial_qd, lam_unr(n_warm, 0.0f);
+    std::vector<float> q_tmp(4), qd_tmp(4), lam_tmp(n_warm, 0.0f), atau(4, 0.0f);
     const float grav[3] = {0.0f, 0.0f, -9.81f};
     const float dt = 0.004f;
     float dt_arr[1] = {dt};
@@ -2259,19 +2294,21 @@ void test_tier2_structured_loop_rolled_pgs_and_opaque_calls() {
         StateView sv = st_ref.view();
         CHECK(ref.step(sv, dt) == Status::Ok);
 
-        const float* in_r[7] = {q_roll.data(), qd_roll.data(), m.initial_target_pos.data(),
-                                m.initial_target_vel.data(), atau.data(), grav, dt_arr};
-        float* out_r[2] = {q_tmp.data(), qd_tmp.data()};
+        const float* in_r[8] = {q_roll.data(), qd_roll.data(), m.initial_target_pos.data(),
+                                m.initial_target_vel.data(), atau.data(), grav, dt_arr, lam_roll.data()};
+        float* out_r[3] = {q_tmp.data(), qd_tmp.data(), lam_tmp.data()};
         rolled.evaluate(in_r, out_r);
         q_roll = q_tmp;
         qd_roll = qd_tmp;
+        lam_roll = lam_tmp;
 
-        const float* in_u[7] = {q_unr.data(), qd_unr.data(), m.initial_target_pos.data(),
-                                m.initial_target_vel.data(), atau.data(), grav, dt_arr};
-        float* out_u[2] = {q_tmp.data(), qd_tmp.data()};
+        const float* in_u[8] = {q_unr.data(), qd_unr.data(), m.initial_target_pos.data(),
+                                m.initial_target_vel.data(), atau.data(), grav, dt_arr, lam_unr.data()};
+        float* out_u[3] = {q_tmp.data(), qd_tmp.data(), lam_tmp.data()};
         unrolled.evaluate(in_u, out_u);
         q_unr = q_tmp;
         qd_unr = qd_tmp;
+        lam_unr = lam_tmp;
     }
     for (int i = 0; i < 4; ++i) {
         CHECK_NEAR(q_roll[static_cast<size_t>(i)], q_unr[static_cast<size_t>(i)], 1e-6);
@@ -2319,13 +2356,15 @@ void test_tier2_structured_loop_rolled_pgs_and_opaque_calls() {
         CHECK(ref_no_pre.step(sv_no_pre, dt) == Status::Ok);
 
         float q_rl[4] = {}, qd_rl[4] = {}, q_un[4] = {}, qd_un[4] = {};
-        const float* in_lim[7] = {
+        std::vector<float> zero_lam(lim_rolled.input_slots().size() == 8u ? lim_rolled.input_slots()[7].size : 1u, 0.0f);
+        std::vector<float> lam_rl(zero_lam.size(), 0.0f), lam_un(zero_lam.size(), 0.0f);
+        const float* in_lim[8] = {
             lim_m.initial_q.data(), lim_m.initial_qd.data(),
             lim_m.initial_target_pos.data(), lim_m.initial_target_vel.data(),
-            atau.data(), grav, dt_arr,
+            atau.data(), grav, dt_arr, zero_lam.data(),
         };
-        float* out_rl[2] = {q_rl, qd_rl};
-        float* out_un[2] = {q_un, qd_un};
+        float* out_rl[3] = {q_rl, qd_rl, lam_rl.data()};
+        float* out_un[3] = {q_un, qd_un, lam_un.data()};
         lim_rolled.evaluate(in_lim, out_rl);
         lim_unrolled.evaluate(in_lim, out_un);
 
@@ -2394,19 +2433,18 @@ void test_tier3_live_range_scheduler_fission_and_cost_model() {
     cfg.fission_dof_threshold = 28;
 
     // 1. Live-range scheduler never increases peak live values on monolithic tape,
-    //    and dramatically slashes peak live values on 2-stage fissioned Stage 0 (limb clustering).
-    const TraceTape mono = trace_world_dynamics(tree30, opt, 0, cfg);
+    //    and slashes peak live values on 2-stage fissioned Stage 0 (limb clustering).
+    const TraceTape mono = trace_articulation_metal_dynamics(tree30, opt, 0);
     const TraceTapeStats mono_st = compute_tape_stats(mono);
     CHECK(mono_st.scheduled_peak_live_values <= mono_st.peak_live_values);
 
-    // 2. 2-stage DAG fission exact parity vs monolithic trace_world_dynamics
-    const StagedDynamicsPlan staged = trace_world_staged_dynamics(tree30, opt, 0, cfg);
-    const TraceTapeStats s0 = compute_tape_stats(staged.stage0_fk_rnea_crba);
-    const TraceTapeStats s1 = compute_tape_stats(staged.stage1_factor_predict);
+    // 2. 2-stage articulation DAG fission exact parity vs single-stage metal dynamics
+    const StagedArticulationMetalDynamics staged = trace_articulation_metal_staged_dynamics(tree30, opt, 0);
+    const TraceTapeStats s0 = compute_tape_stats(staged.stage0_fk_id_crba);
+    const TraceTapeStats s1 = compute_tape_stats(staged.stage1_cholesky_predict);
     CHECK(s0.total_nodes > 0u);
     CHECK(s1.total_nodes > 0u);
-    CHECK(staged.hnz_count > 0);
-    CHECK(staged.hnz_count == staged.lnz_count);
+    CHECK(!staged.h_l_indices.empty());
     CHECK(s0.scheduled_peak_live_values < s0.peak_live_values);
     CHECK(std::max(s0.scheduled_peak_live_values, s1.scheduled_peak_live_values) < mono_st.peak_live_values);
 
@@ -2414,28 +2452,35 @@ void test_tier3_live_range_scheduler_fission_and_cost_model() {
     const float dt = 0.004f;
     float dt_arr[1] = {dt};
     std::vector<float> zero_tau(30, 0.0f);
-    std::vector<float> pos_m(75), rot_m(100), lnz_m(static_cast<size_t>(staged.lnz_count)), vhat_m(30);
-    std::vector<float> pos_s(75), rot_s(100), lnz_s(static_cast<size_t>(staged.lnz_count)), vhat_s(30);
+    std::vector<float> rad_nb(25, 0.1f);
+    std::vector<float> bq_m(25 * 8), bc_m(25 * 4), ao_m(4), js_m(30 * 6), qdw_m(30),
+        vhat_m(30), l_m(30 * 30, 0.0f), sp_m(25), mo_m(25 * 6);
+    std::vector<float> bq_s(25 * 8), bc_s(25 * 4), ao_s(4), js_s(30 * 6), qdw_s(30),
+        tau_s(30), hnz_s(staged.h_l_indices.size()), sp_s(25), mo_s(25 * 6);
+    std::vector<float> lnz_s(staged.h_l_indices.size()), vhat_s(30);
 
-    const float* ins[7] = {
+    const float* ins[8] = {
         tree30.initial_q.data(), tree30.initial_qd.data(),
         tree30.initial_target_pos.data(), tree30.initial_target_vel.data(),
-        zero_tau.data(), grav, dt_arr,
+        zero_tau.data(), grav, dt_arr, rad_nb.data(),
     };
-    float* outs_m[4] = {pos_m.data(), rot_m.data(), lnz_m.data(), vhat_m.data()};
+    float* outs_m[9] = {bq_m.data(), bc_m.data(), ao_m.data(), js_m.data(), qdw_m.data(),
+                        vhat_m.data(), l_m.data(), sp_m.data(), mo_m.data()};
     mono.evaluate(ins, outs_m);
-    staged.evaluate(
-        tree30.initial_q.data(), tree30.initial_qd.data(),
-        tree30.initial_target_pos.data(), tree30.initial_target_vel.data(),
-        zero_tau.data(), grav, dt,
-        pos_s.data(), rot_s.data(), lnz_s.data(), vhat_s.data());
 
-    for (size_t i = 0; i < pos_m.size(); ++i) CHECK_NEAR(pos_s[i], pos_m[i], 1e-6);
-    for (size_t i = 0; i < rot_m.size(); ++i) CHECK_NEAR(rot_s[i], rot_m[i], 1e-6);
-    for (size_t i = 0; i < lnz_m.size(); ++i) CHECK_NEAR(lnz_s[i], lnz_m[i], 1e-5);
+    float* outs_s0[9] = {bq_s.data(), bc_s.data(), ao_s.data(), js_s.data(), qdw_s.data(),
+                         tau_s.data(), hnz_s.data(), sp_s.data(), mo_s.data()};
+    staged.stage0_fk_id_crba.evaluate(ins, outs_s0);
+    const float* ins_s1[5] = {hnz_s.data(), tau_s.data(), qdw_s.data(), bq_s.data(), dt_arr};
+    float* outs_s1[2] = {lnz_s.data(), vhat_s.data()};
+    staged.stage1_cholesky_predict.evaluate(ins_s1, outs_s1);
+
+    for (size_t i = 0; i < bq_m.size(); ++i) CHECK_NEAR(bq_s[i], bq_m[i], 1e-6);
+    for (size_t i = 0; i < staged.h_l_indices.size(); ++i) CHECK_NEAR(lnz_s[i], l_m[staged.h_l_indices[i]], 1e-5);
     for (size_t i = 0; i < vhat_m.size(); ++i) CHECK_NEAR(vhat_s[i], vhat_m[i], 1e-5);
 
-    const std::string staged_msl = emit_metal_staged_dynamics(staged, "tree30", true);
+    const std::string staged_msl = emit_metal_articulation_staged_dynamics_kernels(
+        staged, "tree30", 31u, 30u, 25u, 1u, 900u);
     CHECK(staged_msl.find("kernel void tree30_stage0(") != std::string::npos);
     CHECK(staged_msl.find("kernel void tree30_stage1(") != std::string::npos);
 
@@ -2454,8 +2499,8 @@ void test_tier3_live_range_scheduler_fission_and_cost_model() {
     const CompilationDecision d_fallback = choose_compilation_plan(hetero, opt, 3, true, cfg);
     CHECK(d_fallback.strategy == CompilationStrategy::FallbackGeneral);
 
-    // 4. StagedDynamicsPlan parity against RefSolver & trace_world_dynamics on an isolated
-    //    anisotropic free body (verifies P0-4 single-joint L_nz layout AND gyroscopic v_hat!).
+    // 4. StagedArticulationMetalDynamics parity against RefSolver & single-stage on an isolated
+    //    anisotropic free body (verifies single-joint L_nz layout AND gyroscopic v_hat!).
     {
         ModelData free_m = build_single_free_box_model(/*ground_enabled=*/false, /*init_z=*/2.0f);
         const Quatf q0 = Quatf::from_axis_angle(normalized(Vec3f(0.4f, 0.8f, -0.5f)), 1.05f);
@@ -2470,9 +2515,9 @@ void test_tier3_live_range_scheduler_fission_and_cost_model() {
         Options gyro_opt = opt;
         gyro_opt.mass_matrix_relative_load = 0.03f;
 
-        const TraceTape mono_free = trace_world_dynamics(free_m, gyro_opt, 0, cfg);
-        const StagedDynamicsPlan staged_free = trace_world_staged_dynamics(free_m, gyro_opt, 0, cfg);
-        CHECK(staged_free.lnz_count == 21);
+        const TraceTape mono_free = trace_articulation_metal_dynamics(free_m, gyro_opt, 0);
+        const StagedArticulationMetalDynamics staged_free = trace_articulation_metal_staged_dynamics(free_m, gyro_opt, 0);
+        CHECK(staged_free.h_l_indices.size() == 21u);
 
         RefSolver ref_free(free_m, gyro_opt);
         OwnedState st_free(ref_free.model());
@@ -2480,35 +2525,31 @@ void test_tier3_live_range_scheduler_fission_and_cost_model() {
         CHECK(ref_free.prepare_step(sv_free, dt) == Status::Ok);
 
         std::vector<float> ztau(6, 0.0f);
-        std::vector<float> pm(3), rm(4), lm(21), vm(6);
-        std::vector<float> ps(3), rs(4), ls(21), vs(6);
-        const float* fins[7] = {
+        float rad1[1] = {0.1f};
+        std::vector<float> bq_fm(8), bc_fm(4), ao_fm(4), js_fm(36), qdw_fm(6), vm(6), lm(36, 0.0f), sp_fm(1), mo_fm(6);
+        std::vector<float> bq_fs(8), bc_fs(4), ao_fs(4), js_fs(36), qdw_fs(6), tau_fs(6), hnz_fs(21), sp_fs(1), mo_fs(6);
+        std::vector<float> ls(21), vs(6);
+        const float* fins[8] = {
             free_m.initial_q.data(), free_m.initial_qd.data(),
             free_m.initial_target_pos.data(), free_m.initial_target_vel.data(),
-            ztau.data(), grav, dt_arr,
+            ztau.data(), grav, dt_arr, rad1,
         };
-        float* fouts[4] = {pm.data(), rm.data(), lm.data(), vm.data()};
-        mono_free.evaluate(fins, fouts);
-        staged_free.evaluate(
-            free_m.initial_q.data(), free_m.initial_qd.data(),
-            free_m.initial_target_pos.data(), free_m.initial_target_vel.data(),
-            ztau.data(), grav, dt,
-            ps.data(), rs.data(), ls.data(), vs.data());
+        float* fouts_m[9] = {bq_fm.data(), bc_fm.data(), ao_fm.data(), js_fm.data(), qdw_fm.data(),
+                             vm.data(), lm.data(), sp_fm.data(), mo_fm.data()};
+        mono_free.evaluate(fins, fouts_m);
 
-        for (size_t i = 0; i < 21; ++i) CHECK_NEAR(ls[i], lm[i], 1e-5);
-        for (size_t i = 0; i < 6; ++i) {
+        float* fouts_s0[9] = {bq_fs.data(), bc_fs.data(), ao_fs.data(), js_fs.data(), qdw_fs.data(),
+                              tau_fs.data(), hnz_fs.data(), sp_fs.data(), mo_fs.data()};
+        staged_free.stage0_fk_id_crba.evaluate(fins, fouts_s0);
+        const float* fins_s1[5] = {hnz_fs.data(), tau_fs.data(), qdw_fs.data(), bq_fs.data(), dt_arr};
+        float* fouts_s1[2] = {ls.data(), vs.data()};
+        staged_free.stage1_cholesky_predict.evaluate(fins_s1, fouts_s1);
+
+        for (size_t i = 0; i < 21u; ++i) CHECK_NEAR(ls[i], lm[staged_free.h_l_indices[i]], 1e-5);
+        for (size_t i = 0; i < 6u; ++i) {
             CHECK_NEAR(vs[i], vm[i], 1e-4);
             CHECK_NEAR(vs[i], ref_free.workspace().v_hat[i], 2e-4);
         }
-
-        // Staged & solver-dynamics reject dynamic_mask != 0 cleanly (empty tapes, no silent ignore).
-        BakeConfig dyn_cfg = cfg;
-        dyn_cfg.dynamic_mask = BAKE_DYNAMIC_MASS_INERTIA;
-        const StagedDynamicsPlan empty_staged = trace_world_staged_dynamics(free_m, gyro_opt, 0, dyn_cfg);
-        CHECK(empty_staged.stage0_fk_rnea_crba.outputs().empty());
-        CHECK(empty_staged.stage1_factor_predict.outputs().empty());
-        const SolverDynamicsTraceResult empty_sdyn = trace_world_solver_dynamics(free_m, gyro_opt, 0, dyn_cfg);
-        CHECK(empty_sdyn.tape.outputs().empty());
     }
 
     // 5. Eligibility guards in choose_compilation_plan (P0-3 / P1-5 regressions).
@@ -2841,9 +2882,13 @@ void test_compiler_hardening_regressions() {
         CHECK(simd_src.find("simd_eval_kernel(") != std::string::npos);
         CHECK(std::count(simd_src.begin(), simd_src.end(), '{') == std::count(simd_src.begin(), simd_src.end(), '}'));
 
-        const std::string pid_suffix = std::to_string(static_cast<long long>(getpid()));
-        const std::string cpp_path = "/tmp/steel_ref_simd_kernel_" + pid_suffix + ".cpp";
-        const std::string dylib_path = "/tmp/steel_ref_simd_kernel_" + pid_suffix + ".dylib";
+#if defined(__APPLE__)
+        const std::string lib_ext = ".dylib";
+#else
+        const std::string lib_ext = ".so";
+#endif
+        const std::string cpp_path = make_temp_test_path("steel_ref_simd_kernel", ".cpp");
+        const std::string dylib_path = make_temp_test_path("steel_ref_simd_kernel", lib_ext);
         {
             std::ofstream ofs(cpp_path, std::ios::binary | std::ios::trunc);
             CHECK(ofs.good());
@@ -2852,12 +2897,7 @@ void test_compiler_hardening_regressions() {
                 << "    simd_eval_kernel<float>(in_x, out_y);\n"
                 << "}\n";
         }
-        const std::string cmd =
-            "DEVELOPER_DIR=/Library/Developer/CommandLineTools clang++ -std=c++20 "
-            "-isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk "
-            "-O2 -shared -fPIC -Wall -Wextra -Wpedantic " +
-            cpp_path + " -o " + dylib_path;
-        CHECK(std::system(cmd.c_str()) == 0);
+        CHECK(compile_shared_test_lib(cpp_path, dylib_path) == 0);
         void* dl = dlopen(dylib_path.c_str(), RTLD_NOW);
         CHECK(dl != nullptr);
         if (dl != nullptr) {
@@ -2927,12 +2967,14 @@ void test_mimic_and_closure_compilation() {
 
         const float grav[3] = {m.gravity.x, m.gravity.y, m.gravity.z};
         const float dt_arr[1] = {dt};
-        const float* ins[7] = {
+        std::vector<float> zero_lam(tape.input_slots().size() == 8u ? tape.input_slots()[7].size : 1u, 0.0f);
+        std::vector<float> lam_out(zero_lam.size(), 0.0f);
+        const float* ins[8] = {
             s.q.data(), s.qd.data(), s.target_pos.data(),
-            s.target_vel.data(), s.applied_tau.data(), grav, dt_arr,
+            s.target_vel.data(), s.applied_tau.data(), grav, dt_arr, zero_lam.data(),
         };
         std::vector<float> q_out(4, 0.0f), qd_out(4, 0.0f);
-        float* outs[2] = {q_out.data(), qd_out.data()};
+        float* outs[3] = {q_out.data(), qd_out.data(), lam_out.data()};
         tape.evaluate(ins, outs);
 
         for (int i = 0; i < 4; ++i) {
@@ -3035,6 +3077,434 @@ void test_articulation_class_staged_and_sparse_response_codegen() {
     CHECK(resp_hdr.find("steel_compiled_sparse_backsolve_pair") != std::string::npos);
 }
 
+void test_pr_review_regressions() {
+    std::printf("Running test_pr_review_regressions...\n");
+
+    // P0-1: Compiler version tag + hash completeness (world & articulation Metal hashes).
+    {
+        const char* tag_c = steel_ref_tools_compiler_version_tag();
+        const char* tag_cpp = compiler_version_tag();
+        CHECK(tag_c != nullptr && tag_cpp != nullptr);
+        CHECK(std::strcmp(tag_c, tag_cpp) == 0);
+        CHECK(std::strlen(tag_c) > 0u);
+
+        const ModelData chain = build_constrained_4dof_chain();
+        Options opt;
+
+        // Articulation Metal hash must change when velocity-limit fusion or closure_direct_solve flips.
+        const uint64_t ha_base = compute_articulation_metal_hash(chain, opt, 0);
+        Options opt_no_fuse = opt;
+        opt_no_fuse.fuse_joint_velocity_limits = !opt.fuse_joint_velocity_limits;
+        CHECK(compute_articulation_metal_hash(chain, opt_no_fuse, 0) != ha_base);
+
+        Options opt_inf_frac = opt;
+        opt_inf_frac.velocity_limit_activation_fraction = std::numeric_limits<float>::infinity();
+        CHECK(compute_articulation_metal_hash(chain, opt_inf_frac, 0) != ha_base);
+
+        Options opt_cl_direct = opt;
+        opt_cl_direct.closure_direct_solve = !opt.closure_direct_solve;
+        CHECK(compute_articulation_metal_hash(chain, opt_cl_direct, 0) != ha_base);
+
+        // World compilation hash must still mix body_com under BAKE_DYNAMIC_MASS_INERTIA,
+        // and must reflect closure presence + closure_direct_solve.
+        BakeConfig cfg_mi;
+        cfg_mi.dynamic_mask = BAKE_DYNAMIC_MASS_INERTIA;
+        const uint64_t hw_base = compute_world_compilation_hash(chain, opt, 0, cfg_mi);
+        ModelData chain_com = chain;
+        chain_com.body_com[0].z -= 0.05f;
+        chain_com.finalize_integrated();
+        CHECK(compute_world_compilation_hash(chain_com, opt, 0, cfg_mi) != hw_base);
+
+        ModelData chain_cl = chain;
+        chain_cl.closure_body_a = {0};
+        chain_cl.closure_body_b = {3};
+        const uint64_t hw_cl = compute_world_compilation_hash(chain_cl, opt, 0, cfg_mi);
+        CHECK(hw_cl != hw_base);
+        CHECK(compute_world_compilation_hash(chain_cl, opt_cl_direct, 0, cfg_mi) != hw_cl);
+    }
+
+    // P0-2 & P0-3: Sparse-L ancestor-chain zero-store safety + no refreshMass==0 corruption in staged kernels.
+    {
+        // Build a 2-joint chain with orthogonal axes (X then Y) and zero COM offset on child so H[1,0] == 0
+        // symbolically, YET (r=1, c=0) is on the ancestor chain and MUST still emit an explicit oL store!
+        ModelData ortho;
+        ortho.world_count = 1; ortho.articulation_count = 1; ortho.body_count = 2;
+        ortho.joint_count = 2; ortho.coord_count = 2; ortho.dof_count = 2;
+        ortho.is_uniform_world_layout = true;
+        ortho.ground_enabled = false;
+        ortho.world_art_start = {0, 1}; ortho.world_body_start = {0, 2};
+        ortho.world_joint_start = {0, 2}; ortho.world_coord_start = {0, 2}; ortho.world_dof_start = {0, 2};
+        ortho.art_joint_start = {0, 2}; ortho.art_dof_start = {0, 2};
+        ortho.art_world = {0}; ortho.art_dof_count = {2}; ortho.art_root_is_free = {0};
+        ortho.joint_q_start = {0, 1, 2}; ortho.joint_qd_start = {0, 1, 2};
+        ortho.joint_type = {static_cast<int32_t>(JointType::Revolute), static_cast<int32_t>(JointType::Revolute)};
+        ortho.joint_parent = {-1, 0}; ortho.joint_child = {0, 1}; ortho.joint_ancestor = {-1, 0};
+        ortho.joint_art = {0, 0};
+        ortho.joint_xp = {Transformf::identity(), Transformf::identity()};
+        ortho.joint_xc = {Transformf::identity(), Transformf::identity()};
+        ortho.joint_axis = {Vec3f(1.0f, 0.0f, 0.0f), Vec3f(0.0f, 1.0f, 0.0f)};
+        ortho.joint_dof_axis = ortho.joint_axis;
+        ortho.body_mass = {1.0f, 1.0f};
+        ortho.body_inertia = {Vec3f(0.1f, 0.1f, 0.1f), Vec3f(0.1f, 0.1f, 0.1f)};
+        ortho.body_com = {Vec3f::zero(), Vec3f::zero()};
+        ortho.body_shape = {ShapeDesc{}, ShapeDesc{}};
+        ortho.body_world = {0, 0};
+        ortho.initial_q = {0.0f, 0.0f}; ortho.initial_qd = {0.0f, 0.0f};
+        ortho.initial_target_pos = {0.0f, 0.0f}; ortho.initial_target_vel = {0.0f, 0.0f};
+        ortho.finalize_integrated();
+
+        Options opt;
+        const TraceTape wd = trace_world_metal_dynamics(ortho, opt, 0);
+        const std::string wd_msl = emit_metal_dynamics_kernel(wd, "ortho_wd");
+        // Lower-triangular ancestor entry (r=1, c=0) -> flat index 1*2 + 0 = 2 MUST be written!
+        CHECK(wd_msl.find("oL[2] =") != std::string::npos);
+        // Strict upper-triangular non-ancestor entry (r=0, c=1) -> index 1 must NOT be written.
+        CHECK(wd_msl.find("oL[1] =") == std::string::npos);
+
+        const TraceTape ad = trace_articulation_metal_dynamics(ortho, opt, 0);
+        const std::string ad_msl = emit_metal_articulation_dynamics_kernel(ad, "ortho_ad", 2u, 2u, 2u, 1u, 4u);
+        CHECK(ad_msl.find("oL[2] =") != std::string::npos);
+        CHECK(ad_msl.find("oL[1] =") == std::string::npos);
+
+        const StagedArticulationMetalDynamics st = trace_articulation_metal_staged_dynamics(ortho, opt, 0);
+        const std::string st_msl = emit_metal_articulation_staged_dynamics_kernels(st, "ortho_st", 2u, 2u, 2u, 1u, 4u);
+        CHECK(st_msl.find("oL[2] =") != std::string::npos);
+        // P0-3: staged kernels must NOT have partial `P.refreshMass` guards around oL stores!
+        CHECK(st_msl.find("P.refreshMass") == std::string::npos);
+    }
+
+    // P0-4: emit_metal_sparse_response_helpers uniformity, cross-world check, class cap, sentinel default.
+    {
+        // Multi-class model (2 distinct classes in 1 world) exercises switch + sentinel default.
+        ModelData two_cls;
+        two_cls.world_count = 1; two_cls.articulation_count = 2;
+        two_cls.body_count = 3; two_cls.joint_count = 3;
+        two_cls.coord_count = 3; two_cls.dof_count = 3;
+        two_cls.is_uniform_world_layout = true;
+        two_cls.world_art_start = {0, 2}; two_cls.world_body_start = {0, 3};
+        two_cls.world_joint_start = {0, 3}; two_cls.world_coord_start = {0, 3}; two_cls.world_dof_start = {0, 3};
+        two_cls.art_joint_start = {0, 1, 3}; two_cls.art_dof_start = {0, 1, 3};
+        two_cls.art_world = {0, 0}; two_cls.art_dof_count = {1, 2}; two_cls.art_root_is_free = {0, 0};
+        two_cls.joint_q_start = {0, 1, 2, 3}; two_cls.joint_qd_start = {0, 1, 2, 3};
+        two_cls.joint_type = {
+            static_cast<int32_t>(JointType::Revolute),
+            static_cast<int32_t>(JointType::Revolute),
+            static_cast<int32_t>(JointType::Revolute),
+        };
+        two_cls.joint_parent = {-1, -1, 1}; two_cls.joint_child = {0, 1, 2};
+        two_cls.joint_ancestor = {-1, -1, 1}; two_cls.joint_art = {0, 1, 1};
+        const std::string hdr = emit_metal_sparse_response_helpers(two_cls, 0);
+        CHECK(!hdr.empty());
+        CHECK(hdr.find("default: return STEEL_COMPILED_MAX_ART_DOF;") != std::string::npos);
+        CHECK(hdr.find("if (art < 0) return STEEL_COMPILED_MAX_ART_DOF;") != std::string::npos);
+
+        // Negative art_dof_count must be rejected safely.
+        ModelData neg_nd = two_cls;
+        neg_nd.art_dof_count[0] = -1;
+        CHECK(emit_metal_sparse_response_helpers(neg_nd, 0).empty());
+
+        // Non-uniform multi-world layout must return "".
+        ModelData non_unif = build_heterogeneous_3world_scene();
+        non_unif.is_uniform_world_layout = false;
+        CHECK(emit_metal_sparse_response_helpers(non_unif, 0).empty());
+
+        // Even if is_uniform_world_layout is erroneously true, differing world topologies must return ""!
+        non_unif.is_uniform_world_layout = true;
+        CHECK(emit_metal_sparse_response_helpers(non_unif, 0).empty());
+
+        // Exceeding 12 distinct classes must return "".
+        ModelData many_classes;
+        many_classes.world_count = 1;
+        many_classes.articulation_count = 13;
+        many_classes.is_uniform_world_layout = true;
+        many_classes.world_art_start = {0, 13};
+        int32_t j_cursor = 0;
+        for (int32_t a = 0; a < 13; ++a) {
+            const int32_t nd_a = a + 1;  // 13 distinct DOF counts (1..13)
+            many_classes.art_joint_start.push_back(j_cursor);
+            many_classes.art_dof_start.push_back(j_cursor);
+            many_classes.art_dof_count.push_back(nd_a);
+            many_classes.art_world.push_back(0);
+            many_classes.art_root_is_free.push_back(0);
+            for (int32_t k = 0; k < nd_a; ++k) {
+                many_classes.joint_q_start.push_back(j_cursor + k);
+                many_classes.joint_qd_start.push_back(j_cursor + k);
+                many_classes.joint_type.push_back(static_cast<int32_t>(JointType::Revolute));
+                many_classes.joint_parent.push_back(k == 0 ? -1 : (j_cursor + k - 1));
+                many_classes.joint_child.push_back(j_cursor + k);
+                many_classes.joint_ancestor.push_back(k == 0 ? -1 : (j_cursor + k - 1));
+                many_classes.joint_art.push_back(a);
+            }
+            j_cursor += nd_a;
+        }
+        many_classes.art_joint_start.push_back(j_cursor);
+        many_classes.art_dof_start.push_back(j_cursor);
+        many_classes.joint_q_start.push_back(j_cursor);
+        many_classes.joint_qd_start.push_back(j_cursor);
+        many_classes.body_count = j_cursor;
+        many_classes.joint_count = j_cursor;
+        many_classes.coord_count = j_cursor;
+        many_classes.dof_count = j_cursor;
+        many_classes.world_body_start = {0, j_cursor};
+        many_classes.world_joint_start = {0, j_cursor};
+        many_classes.world_coord_start = {0, j_cursor};
+        many_classes.world_dof_start = {0, j_cursor};
+        CHECK(emit_metal_sparse_response_helpers(many_classes, 0).empty());
+    }
+
+    // P1-1: Unified velocity prescaling parity (ke > 0, kd == 0 at dt == 0 vs dt > 0, and closures).
+    {
+        ModelData pm = build_constrained_4dof_chain();
+        pm.target_ke = {100.0f, 0.0f, 0.0f, 0.0f};
+        pm.target_kd = {0.0f, 0.0f, 0.0f, 0.0f};
+        pm.effort_limit = {10.0f, std::numeric_limits<float>::infinity(),
+                           std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
+        pm.velocity_limit = {1.0f, std::numeric_limits<float>::infinity(),
+                             std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
+        pm.initial_qd = {4.0f, 2.0f, 0.0f, 0.0f};
+        pm.finalize_integrated();
+
+        Options opt;
+        opt.fuse_joint_velocity_limits = true;
+
+        // At dt == 0, ke*dt + kd == 0 -> bounded_drive is FALSE -> DOF 0 is NOT fused -> prescales whole art!
+        // At dt > 0, ke*dt + kd > 0 -> bounded_drive is TRUE -> DOF 0 IS fused -> does NOT prescale DOF 1!
+        const TraceTape t = trace_articulation_metal_dynamics(pm, opt, 0);
+        const float grav[3] = {0.0f, 0.0f, -9.81f};
+        std::vector<float> z4(4, 0.0f), rad4(4, 0.1f);
+        for (float dt_val : {0.0f, 0.004f}) {
+            RefSolver ref(pm, opt);
+            OwnedState st(ref.model());
+            StateView sv = st.view();
+            if (dt_val > 0.0f) {
+                CHECK(ref.prepare_step(sv, dt_val) == Status::Ok);
+            }
+            float dt_arr[1] = {dt_val};
+            const float* ins8[8] = {
+                pm.initial_q.data(), pm.initial_qd.data(), pm.initial_target_pos.data(),
+                pm.initial_target_vel.data(), z4.data(), grav, dt_arr, rad4.data(),
+            };
+            std::vector<float> bq(32), bc(16), ao(4), js(24), qdw(4), vh(4), l(16), sp(4), mo(24);
+            float* outs9[9] = {bq.data(), bc.data(), ao.data(), js.data(), qdw.data(),
+                               vh.data(), l.data(), sp.data(), mo.data()};
+            t.evaluate(ins8, outs9);
+            if (dt_val == 0.0f) {
+                // Prescaled by 1.0 / 4.0 = 0.25 -> qdw[0] == 1.0, qdw[1] == 0.5!
+                CHECK_NEAR(qdw[0], 1.0f, 1e-5);
+                CHECK_NEAR(qdw[1], 0.5f, 1e-5);
+            } else {
+                // Fused -> no articulation prescale -> qdw matches RefSolver's qd_work!
+                CHECK_NEAR(qdw[0], ref.workspace().qd_work[0], 1e-5);
+                CHECK_NEAR(qdw[1], ref.workspace().qd_work[1], 1e-5);
+                CHECK_NEAR(qdw[1], 2.0f, 1e-5);
+            }
+        }
+
+        // With closures + closure_direct_solve == true, fused is disabled -> prescales even at dt > 0!
+        ModelData pm_cl = pm;
+        pm_cl.closure_body_a = {0};
+        pm_cl.closure_body_b = {3};
+        Options opt_cd = opt;
+        opt_cd.closure_direct_solve = true;
+        const TraceTape t_cl = trace_world_metal_dynamics(pm_cl, opt_cd, 0);
+        float dt_pos[1] = {0.004f};
+        const float* ins_cl[8] = {
+            pm_cl.initial_q.data(), pm_cl.initial_qd.data(), pm_cl.initial_target_pos.data(),
+            pm_cl.initial_target_vel.data(), z4.data(), grav, dt_pos, rad4.data(),
+        };
+        std::vector<float> bq(32), bc(16), ao(4), js(24), qdw(4), vh(4), l(16), sp(4), mo(24);
+        float* outs_cl[9] = {bq.data(), bc.data(), ao.data(), js.data(), qdw.data(),
+                             vh.data(), l.data(), sp.data(), mo.data()};
+        t_cl.evaluate(ins_cl, outs_cl);
+        CHECK_NEAR(qdw[0], 1.0f, 1e-5);
+        CHECK_NEAR(qdw[1], 0.5f, 1e-5);
+    }
+
+    // P1-2: Multi-step finite-effort drive warm-start parity at low iteration count (iterations=2).
+    {
+        const ModelData m = build_constrained_4dof_chain();
+        Options low_opt;
+        low_opt.iterations = 2;
+        BakeConfig cfg;
+        cfg.loop_rolled_pgs = true;
+        const TraceTape tape = trace_world_full_step(m, low_opt, 0, cfg);
+        CHECK(tape.input_slots().size() == 8u);
+        CHECK(tape.output_slots().size() == 3u);
+
+        const std::string msl = emit_metal_batched_world_step(tape, "warm_test", 4, 4, true);
+        CHECK(msl.find("float rlam[4]") != std::string::npos);
+
+        RefSolver ref(m, low_opt);
+        OwnedState st(ref.model());
+        std::vector<float> q = m.initial_q, qd = m.initial_qd, lam(4, 0.0f);
+        std::vector<float> q_n(4), qd_n(4), lam_n(4), z4(4, 0.0f);
+        const float grav[3] = {0.0f, 0.0f, -9.81f};
+        float dt_arr[1] = {0.004f};
+        for (int step = 0; step < 10; ++step) {
+            StateView sv = st.view();
+            CHECK(ref.step(sv, 0.004f) == Status::Ok);
+            const float* ins[8] = {q.data(), qd.data(), m.initial_target_pos.data(),
+                                   m.initial_target_vel.data(), z4.data(), grav, dt_arr, lam.data()};
+            float* outs[3] = {q_n.data(), qd_n.data(), lam_n.data()};
+            tape.evaluate(ins, outs);
+            q = q_n; qd = qd_n; lam = lam_n;
+        }
+        for (int i = 0; i < 4; ++i) {
+            CHECK_NEAR(q[static_cast<size_t>(i)], st.q[static_cast<size_t>(i)], 5e-5);
+            CHECK_NEAR(qd[static_cast<size_t>(i)], st.qd[static_cast<size_t>(i)], 2e-4);
+        }
+    }
+
+    // P1-3: trace_world_metal_full_step rejects every constraint feature in C++!
+    {
+        ModelData base;
+        base.world_count = 1; base.articulation_count = 1; base.body_count = 1;
+        base.joint_count = 1; base.coord_count = 1; base.dof_count = 1;
+        base.is_uniform_world_layout = true; base.ground_enabled = false;
+        base.world_art_start = {0, 1}; base.world_body_start = {0, 1};
+        base.world_joint_start = {0, 1}; base.world_coord_start = {0, 1}; base.world_dof_start = {0, 1};
+        base.art_joint_start = {0, 1}; base.art_dof_start = {0, 1};
+        base.art_world = {0}; base.art_dof_count = {1}; base.art_root_is_free = {0};
+        base.joint_q_start = {0, 1}; base.joint_qd_start = {0, 1};
+        base.joint_type = {static_cast<int32_t>(JointType::Revolute)};
+        base.joint_parent = {-1}; base.joint_child = {0}; base.joint_ancestor = {-1}; base.joint_art = {0};
+        base.joint_xp = {Transformf::identity()}; base.joint_xc = {Transformf::identity()};
+        base.joint_axis = {Vec3f(0.0f, 1.0f, 0.0f)}; base.joint_dof_axis = base.joint_axis;
+        base.body_mass = {1.0f}; base.body_inertia = {Vec3f(0.05f, 0.05f, 0.05f)};
+        base.body_com = {Vec3f::zero()}; base.body_shape = {ShapeDesc{}}; base.body_world = {0};
+        base.initial_q = {0.1f}; base.initial_qd = {0.0f};
+        base.initial_target_pos = {0.0f}; base.initial_target_vel = {0.0f};
+        base.finalize_integrated();
+        Options opt;
+        CHECK(!trace_world_metal_full_step(base, opt, 0).outputs().empty());
+
+        auto check_rejected = [&](auto mutator) {
+            ModelData m = base;
+            mutator(m);
+            m.finalize_integrated();
+            CHECK(trace_world_metal_full_step(m, opt, 0).outputs().empty());
+        };
+        check_rejected([](ModelData& m) { m.limit_lower[0] = -0.5f; });
+        check_rejected([](ModelData& m) { m.velocity_limit[0] = 2.0f; });
+        check_rejected([](ModelData& m) { m.joint_friction[0] = 0.2f; });
+        check_rejected([](ModelData& m) { m.target_ke[0] = 10.0f; m.effort_limit[0] = 5.0f; });
+        check_rejected([](ModelData& m) { m.ground_enabled = true; m.body_shape[0] = ShapeDesc{ShapeType::Sphere, Vec3f(0.1f, 0.0f, 0.0f)}; });
+        check_rejected([](ModelData& m) { m.body_max_linear_speed[0] = 10.0f; });
+        check_rejected([](ModelData& m) { m.closure_body_a = {0}; m.closure_body_b = {0}; });
+        check_rejected([](ModelData& m) {
+            MimicConstraint mc; mc.follower_dof = 0; mc.leader_dof = 0; mc.follower_coord = 0; mc.leader_coord = 0;
+            m.mimics.push_back(mc);
+        });
+    }
+
+    // P1-5 & P2: Dimension/slot validation in Metal emitters + solver_full_step_only default & SOA zero-init.
+    {
+        const ModelData m = build_constrained_4dof_chain();
+        Options opt;
+        const TraceTape step_tape = trace_world_full_step(m, opt, 0);
+        // Mismatched nq/nd must return "".
+        CHECK(emit_metal_batched_world_step(step_tape, "bad_dim", 5, 4, true).empty());
+        CHECK(emit_metal_batched_world_step(step_tape, "bad_dim", 4, 5, true).empty());
+        // Default solver_full_step_only == true omits the 4 dead AoS/SoA variants.
+        const std::string slim = emit_metal_batched_world_step(step_tape, "slim", 4, 4, true);
+        CHECK(slim.find("slim_solver_full_step") != std::string::npos);
+        CHECK(slim.find("slim_substep_aos") == std::string::npos);
+        // Opt-in solver_full_step_only == false emits zero-initialized SOA scratch arrays.
+        const std::string full = emit_metal_batched_world_step(step_tape, "full", 4, 4, true, true, false);
+        CHECK(full.find("full_substep_soa") != std::string::npos);
+        CHECK(full.find("= {0.0f};") != std::string::npos);
+
+        // Articulation & staged Metal emitters reject world dimensions smaller than the articulation cleanly.
+        const TraceTape ad = trace_articulation_metal_dynamics(m, opt, 0);
+        CHECK(emit_metal_articulation_dynamics_kernel(ad, "bad_ad", 2u, 4u, 4u, 1u, 16u).empty());
+        CHECK(emit_metal_articulation_dynamics_kernel(ad, "bad_ad", 4u, 4u, 4u, 1u, 4u).empty());
+        const StagedArticulationMetalDynamics st = trace_articulation_metal_staged_dynamics(m, opt, 0);
+        CHECK(emit_metal_articulation_staged_dynamics_kernels(st, "bad_st", 4u, 2u, 4u, 1u, 16u).empty());
+        CHECK(emit_metal_articulation_staged_dynamics_kernels(st, "bad_st", 4u, 4u, 4u, 1u, 4u).empty());
+    }
+
+    // P1-6: Tight Pythagorean tolerance (1e-12) + is_provably_nonneg soundness on Sqrt/Rsqrt.
+    {
+        TraceTape t;
+        {
+            TraceTape::Scope sc(t);
+            const uint32_t sx = t.add_input_slot("x", 2u);
+            const uint32_t sy = t.add_output_slot("y", 3u);
+            const TraceScalar a = TraceScalar::input(sx, 0u);
+            const TraceScalar x = TraceScalar::input(sx, 1u);
+            const TraceScalar s = ops::sin(a);
+            const TraceScalar c = ops::cos(a);
+            // Must NOT snap 2e-7 perturbation to constant 1.0!
+            const TraceScalar y0 = TraceScalar(1.0 + 2e-7) * (s * s) + (c * c);
+            // abs(sqrt(x)) must NOT fold away abs() when x may be negative (or misclassify NaN)!
+            const TraceScalar sq = ops::sqrt(x);
+            const TraceScalar y1 = ops::select(ops::ge(sq, TraceScalar(0.0)), TraceScalar(1.0), TraceScalar(0.0));
+            const TraceScalar rsq = TraceScalar(1.0) / ops::sqrt(x);
+            const TraceScalar y2 = ops::select(ops::ge(rsq, TraceScalar(0.0)), TraceScalar(1.0), TraceScalar(0.0));
+            t.record_output(sy, 0u, y0.id);
+            t.record_output(sy, 1u, y1.id);
+            t.record_output(sy, 2u, y2.id);
+            t.compact_dce();
+        }
+        CHECK(t.nodes()[t.outputs()[0].node_id].op != TraceOp::Const);
+        double xin[2] = {1.5707963267948966, -1.0};
+        double yout[3] = {};
+        const double* ins[1] = {xin};
+        double* outs[1] = {yout};
+        t.evaluate(ins, outs);
+        CHECK_NEAR(yout[0], 1.0 + 2e-7, 1e-12);
+        // For x = -1: sqrt(-1) is NaN, NaN >= 0 is false -> y1 == 0.0, y2 == 0.0!
+        CHECK_NEAR(yout[1], 0.0, 1e-12);
+        CHECK_NEAR(yout[2], 0.0, 1e-12);
+    }
+
+    // P1-7: compact_dce drops invalid & shadowed duplicate outputs and cleans dead producers.
+    {
+        TraceTape t;
+        {
+            TraceTape::Scope sc(t);
+            const uint32_t sx = t.add_input_slot("x", 1u);
+            const uint32_t sy = t.add_output_slot("y", 1u);
+            const TraceScalar x = TraceScalar::input(sx, 0u);
+            const TraceScalar dead_val = ops::sin(x) + ops::cos(x);
+            const TraceScalar live_val = x * TraceScalar(3.0);
+            t.record_output(sy, 0u, dead_val.id);
+            t.record_output(sy, 0u, live_val.id);  // Shadows previous write to (sy, 0)!
+            t.record_output(sy, 0u, 999999u);      // Out-of-range invalid node_id!
+            t.compact_dce();
+        }
+        CHECK(t.outputs().size() == 1u);
+        for (const auto& n : t.nodes()) {
+            CHECK(n.op != TraceOp::Sin && n.op != TraceOp::Cos);
+        }
+        float xin[1] = {2.5f}, yout[1] = {};
+        const float* ins[1] = {xin};
+        float* outs[1] = {yout};
+        t.evaluate(ins, outs);
+        CHECK_NEAR(yout[0], 7.5f, 1e-6);
+    }
+
+    // P2: Unified STEEL_COMPILED_MATH_HELPERS guard for expm1/log1p in MetalSL.
+    {
+        TraceTape t;
+        {
+            TraceTape::Scope sc(t);
+            const uint32_t sx = t.add_input_slot("x", 1u);
+            const uint32_t sy = t.add_output_slot("y", 2u);
+            const TraceScalar x = TraceScalar::input(sx, 0u);
+            t.record_output(sy, 0u, ops::expm1(x).id);
+            t.record_output(sy, 1u, ops::log1p(x).id);
+            t.compact_dce();
+        }
+        CodegenOptions cg;
+        cg.function_name = "math_helper_test";
+        cg.target = CodegenTarget::MetalSL;
+        const std::string msl = emit_kernel(t, cg);
+        CHECK(msl.find("#ifndef STEEL_COMPILED_MATH_HELPERS") != std::string::npos);
+        CHECK(msl.find("!isfinite(x)") != std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3052,6 +3522,7 @@ int main() {
     test_compiler_hardening_regressions();
     test_mimic_and_closure_compilation();
     test_articulation_class_staged_and_sparse_response_codegen();
+    test_pr_review_regressions();
 
     std::printf("test_tracing_and_specialization: %d checks passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

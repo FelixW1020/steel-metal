@@ -32,22 +32,21 @@ inline float bits_to_float(uint32_t u) noexcept {
 }
 
 inline int32_t joint_of_body(const ModelData& m, int32_t body) noexcept {
-    if (body < 0 || body >= m.body_count) return -1;
-    if (body < m.joint_count &&
-        static_cast<size_t>(body) < m.joint_child.size() &&
-        m.joint_child[static_cast<size_t>(body)] == body) {
-        return body;
-    }
-    for (int32_t j = 0; j < m.joint_count; ++j) {
-        if (m.joint_child[static_cast<size_t>(j)] == body) return j;
-    }
-    return -1;
+    return m.joint_of_body(body);
 }
 
 inline int32_t art_of_body(const ModelData& m, int32_t body) noexcept {
-    const int32_t j = joint_of_body(m, body);
-    if (j < 0 || static_cast<size_t>(j) >= m.joint_art.size()) return -1;
-    return m.joint_art[static_cast<size_t>(j)];
+    return m.art_of_body(body);
+}
+
+inline size_t shape_table_offset(
+    size_t table_size, size_t shape_count, int32_t world, int32_t world_count
+) noexcept {
+    if (shape_count > 0 && world_count > 1 &&
+        table_size == shape_count * static_cast<size_t>(world_count)) {
+        return static_cast<size_t>(world) * shape_count;
+    }
+    return 0;
 }
 
 inline void world_art_range(const ModelData& m, int32_t world, int32_t& out_a0, int32_t& out_a1) noexcept {
@@ -121,10 +120,6 @@ inline int32_t pair_world(const ModelData& m, int32_t a, int32_t b) noexcept {
     const int32_t body = a >= 0 ? a : b;
     if (body < 0 || static_cast<size_t>(body) >= m.body_world.size()) return 0;
     return m.body_world[static_cast<size_t>(body)];
-}
-
-inline bool is_vec3_finite(const Vec3f& v) noexcept {
-    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
 
 inline bool is_quat_unit(const Quatf& q, float tol = 1.0e-4f) noexcept {

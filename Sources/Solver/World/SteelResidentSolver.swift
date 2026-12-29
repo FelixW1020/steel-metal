@@ -1477,12 +1477,15 @@ public final class SteelResidentSolver {
                     usedFullStepInRun = true
                     lastRunUsedSpecializedFullStep = true
                     solver.lastStepUsedSpecializedDynamics = false
+                    solver.lastStepUsedSpecializedResponse = false
+                    solver.lastStepUsedSpecializedGsSolve = false
+                    solver.factorBufferZeroedForCompiled = false
                     solver.stepCounter += remaining
                     solver.simulationTime += Double(remaining) * Double(dt)
                     // Full-step encoders do not populate `bL`; force mass refresh if a later run falls back.
                     solver.massFactorTimeStep = nil
-                } else if remaining == 1 {
-                    // Avoid invoking the same 1-step full-step hook a second time immediately below.
+                } else {
+                    // Avoid re-invoking a declining full-step hook on every remaining substep.
                     skipPerStepFullStep = true
                 }
             }
@@ -1516,6 +1519,9 @@ public final class SteelResidentSolver {
                         usedFullStepInRun = true
                         lastRunUsedSpecializedFullStep = true
                         solver.lastStepUsedSpecializedDynamics = false
+                        solver.lastStepUsedSpecializedResponse = false
+                        solver.lastStepUsedSpecializedGsSolve = false
+                        solver.factorBufferZeroedForCompiled = false
                         solver.massFactorTimeStep = nil
                         stepContacts = .primitives
                         recordedInterval?.index = 0
@@ -1560,6 +1566,7 @@ public final class SteelResidentSolver {
                     // Without a stage callback encodeStep retains this encoder.
                     // End it before discarding the unsubmitted command.
                     encoder.endEncoding()
+                    solver.factorBufferZeroedForCompiled = false
                     throw error
                 }
                 solver.massFactorTimeStep = dt

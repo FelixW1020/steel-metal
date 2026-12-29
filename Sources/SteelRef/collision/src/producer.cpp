@@ -319,6 +319,7 @@ Status CollisionProducer::verify_broadphase(
     }
 
     if (hooks.verifier.reports != nullptr) {
+        std::lock_guard<std::mutex> lock(hooks.verifier_mutex);
         hooks.verifier.reports->push_back(report);
     }
     if (!report.passed && hooks.verifier.abort_on_failure) {
@@ -458,6 +459,7 @@ Status CollisionProducer::verify_narrowphase(
     }
 
     if (hooks.verifier.reports != nullptr) {
+        std::lock_guard<std::mutex> lock(hooks.verifier_mutex);
         hooks.verifier.reports->push_back(report);
     }
     if (!report.passed && hooks.verifier.abort_on_failure) {
@@ -531,7 +533,8 @@ Status CollisionProducer::detect(
             return Status::DuplicateBodyPose;
         }
         const float norm_sq = record.rotation.norm_sq();
-        if (!is_finite_vec(record.position) || !std::isfinite(norm_sq) || !(norm_sq > 1e-12f)) {
+        if (!is_finite_vec(record.position) || !std::isfinite(norm_sq) || !(norm_sq > 1e-12f) ||
+            !is_finite_vec(record.linear_velocity) || !is_finite_vec(record.angular_velocity)) {
             set_error(err, "body-pose stream contains an invalid pose for body " + std::to_string(record.body));
             return Status::InvalidPose;
         }
@@ -597,6 +600,16 @@ Status CollisionProducer::detect(
         const ColliderDesc& col_b = scene_.colliders[static_cast<size_t>(col_b_idx)];
         const int32_t owner_a = col_a.body;
         const int32_t owner_b = col_b.body;
+        if (col_a_idx == col_b_idx || owner_a == owner_b) {
+            continue;
+        }
+        if (!scene_.bodies[static_cast<size_t>(owner_a)].is_dynamic &&
+            !scene_.bodies[static_cast<size_t>(owner_b)].is_dynamic) {
+            continue;
+        }
+        if (!policy_.pair_allowed(col_a_idx, col_b_idx, owner_a, owner_b)) {
+            continue;
+        }
 
         const float gap_a = std::isnan(col_a.contact_gap) ? (contact_margin * 0.5f) : col_a.contact_gap;
         const float gap_b = std::isnan(col_b.contact_gap) ? (contact_margin * 0.5f) : col_b.contact_gap;
@@ -640,8 +653,9 @@ Status CollisionProducer::detect(
                 col_a_idx, col_b_idx, effective_shape_kind(col_a), effective_shape_kind(col_b));
         }
 
+        const bool used_custom_hook = (hook != nullptr && hook->fn != nullptr);
         Status np_st = Status::Ok;
-        if (hook != nullptr && hook->fn != nullptr) {
+        if (used_custom_hook) {
             np_out.contacts.clear();
             np_out.basis_n = Vec3f::zero();
             np_out.basis_t1 = Vec3f::zero();
@@ -679,13 +693,17 @@ Status CollisionProducer::detect(
         const float radius_b = col_b.contact_core_radius();
 
         for (const RawContactPoint& contact : np_out.contacts) {
-            const Vec3f normal = contact.has_normal_ab ? contact.normal_ab : -np_out.basis_n;
-            const float normal_len_sq = length_sq(normal);
+            const Vec3f raw_normal = contact.has_normal_ab ? contact.normal_ab : -np_out.basis_n;
+            const float normal_len_sq = length_sq(raw_normal);
             if (!std::isfinite(normal_len_sq) || !(normal_len_sq > 1e-12f)) {
                 set_error(err, "contact manifold for colliders " + std::to_string(col_a_idx) +
                           "/" + std::to_string(col_b_idx) + " has a non-finite or zero normal");
                 return Status::InvalidContactNormal;
             }
+            const Vec3f normal =
+                (used_custom_hook || std::fabs(normal_len_sq - 1.0f) > 1e-6f)
+                    ? (raw_normal * (1.0f / std::sqrt(normal_len_sq)))
+                    : raw_normal;
 
             const Vec3f surface_a = witness_world(contact.r_a, col_a);
             const Vec3f surface_b = witness_world(contact.r_b, col_b);

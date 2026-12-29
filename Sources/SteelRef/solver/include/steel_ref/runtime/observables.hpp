@@ -37,12 +37,4 @@ std::vector<SpatialForce> indexed_contact_forces(
     const int32_t* keys_xyzw, int32_t count
 );
 
-namespace stages {
-
-/// Pipeline Stage 13: computes requested force observables (`kObserveContactForce`,
-/// `kObserveBodyParentForce`) and updates island sleeping state.
-Status sleep_and_observables(StepContext& ctx, void* user_ctx = nullptr);
-
-}  // namespace stages
-
 }  // namespace steel_ref

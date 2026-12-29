@@ -20,8 +20,10 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -63,11 +65,6 @@ struct steel_ref_col_producer {
 
 namespace {
 
-struct CBroadphaseTrampolineCtx {
-    steel_ref_col_broadphase_fn fn = nullptr;
-    void* user_ctx = nullptr;
-};
-
 struct CNarrowphaseTrampolineCtx {
     steel_ref_col_narrowphase_pair_fn fn = nullptr;
     void* user_ctx = nullptr;
@@ -75,9 +72,13 @@ struct CNarrowphaseTrampolineCtx {
 
 struct CCollisionRegistryState {
     std::vector<CollisionVerificationReport> reports;
-    CBroadphaseTrampolineCtx bp_hook{};
-    std::vector<std::unique_ptr<CNarrowphaseTrampolineCtx>> np_hooks;
+    std::unordered_map<uint64_t, std::unique_ptr<CNarrowphaseTrampolineCtx>> shape_pair_hooks;
 };
+
+inline uint64_t pack_shape_pair_key(int32_t kind_a, int32_t kind_b) noexcept {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(kind_a)) << 32) |
+           static_cast<uint64_t>(static_cast<uint32_t>(kind_b));
+}
 
 CCollisionRegistryState& ensure_c_state(steel_ref_registry* reg) {
     if (!reg->reg.collision_c_state) {
@@ -222,54 +223,6 @@ inline const BodyPoseRecord* convert_c_poses(
     return storage.data();
 }
 
-void c_broadphase_trampoline(
-    const BroadphaseContext& ctx, std::vector<CandidatePair>& out_pairs, void* user_ctx
-) {
-    auto* hook = static_cast<CBroadphaseTrampolineCtx*>(user_ctx);
-    if (hook == nullptr || hook->fn == nullptr) {
-        broadphase_sap_1d(ctx, out_pairs, nullptr);
-        return;
-    }
-
-    const int32_t n = ctx.active_count;
-    const size_t un = static_cast<size_t>(std::max<int32_t>(0, n));
-    std::vector<int32_t> bodies(un);
-    std::vector<uint8_t> dynamics(un);
-    std::vector<steel_ref_col_world_aabb> c_aabbs(un);
-    for (int32_t i = 0; i < n; ++i) {
-        const int32_t col_idx = ctx.active_collider_indices[i];
-        const int32_t body_idx = ctx.scene.colliders[static_cast<size_t>(col_idx)].body;
-        bodies[static_cast<size_t>(i)] = body_idx;
-        dynamics[static_cast<size_t>(i)] = ctx.scene.bodies[static_cast<size_t>(body_idx)].is_dynamic ? 1u : 0u;
-        c_aabbs[static_cast<size_t>(i)] = steel_ref_col_world_aabb{
-            to_c_vec3(ctx.aabbs[i].min),
-            to_c_vec3(ctx.aabbs[i].max)};
-    }
-
-    steel_ref_col_broadphase_view view{};
-    view.active_collider_indices = ctx.active_collider_indices;
-    view.active_collider_bodies = bodies.empty() ? nullptr : bodies.data();
-    view.active_collider_dynamic = dynamics.empty() ? nullptr : dynamics.data();
-    view.aabbs = c_aabbs.empty() ? nullptr : c_aabbs.data();
-    view.active_count = n;
-    view.broad_margin = ctx.broad_margin;
-
-    int32_t cap = std::max<int32_t>(64, n * 8);
-    std::vector<steel_ref_col_candidate_pair> buf(static_cast<size_t>(cap));
-    int32_t needed = hook->fn(&view, buf.data(), cap, hook->user_ctx);
-    if (needed > cap) {
-        buf.resize(static_cast<size_t>(needed));
-        needed = hook->fn(&view, buf.data(), needed, hook->user_ctx);
-    }
-
-    const int32_t count = std::max<int32_t>(0, std::min<int32_t>(needed, static_cast<int32_t>(buf.size())));
-    out_pairs.resize(static_cast<size_t>(count));
-    for (int32_t i = 0; i < count; ++i) {
-        out_pairs[static_cast<size_t>(i)] = CandidatePair{buf[static_cast<size_t>(i)].proxy_a,
-                                                          buf[static_cast<size_t>(i)].proxy_b};
-    }
-}
-
 Status c_narrowphase_trampoline(
     const NarrowphasePairContext& ctx, NarrowphasePairOutput& out, void* user_ctx
 ) {
@@ -373,7 +326,11 @@ void steel_ref_col_convex_options_init(steel_ref_col_convex_options* opt) {
 // ── Scene & MeshSDF Construction ───────────────────────────────────────────
 
 steel_ref_col_scene* steel_ref_col_scene_create(void) {
-    return new steel_ref_col_scene{};
+    try {
+        return new steel_ref_col_scene{};
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 void steel_ref_col_scene_destroy(steel_ref_col_scene* scene) {
@@ -465,47 +422,55 @@ steel_ref_col_mesh_sdf* steel_ref_col_mesh_sdf_create(
     if (support_vertex_count > 0 && support_vertex_indices == nullptr) return nullptr;
     if (contact_edge_count > 0 && contact_edges == nullptr) return nullptr;
 
-    auto sdf = std::make_shared<MeshSDFData>();
-    sdf->center = from_c_vec3(center);
-    sdf->size = from_c_vec3(size);
-    sdf->origin = from_c_vec3(origin);
-    sdf->voxel_size = voxel_size;
-    sdf->cell_size = from_c_vec3(cell_size);
-    for (int i = 0; i < 3; ++i) {
-        sdf->dims[i] = dims[i];
-        sdf->brick_dims[i] = brick_dims[i];
-        sdf->coarse_dims[i] = coarse_dims[i];
-    }
-    if (coarse_distance_count > 0) {
-        sdf->coarse_distances.assign(coarse_distances, coarse_distances + coarse_distance_count);
-    }
-    if (brick_table_count > 0) {
-        sdf->brick_table.assign(brick_table, brick_table + brick_table_count);
-    }
-    if (brick_distance_count > 0) {
-        sdf->brick_distances.assign(brick_distances, brick_distances + brick_distance_count);
-    }
-    sdf->vertices.resize(vertex_count);
-    for (size_t i = 0; i < vertex_count; ++i) {
-        sdf->vertices[i] = from_c_vec3(vertices[i]);
-    }
-    if (triangle_index_count > 0) {
-        sdf->triangles.assign(triangles, triangles + triangle_index_count);
-    }
-    if (support_vertex_count > 0) {
-        sdf->support_vertex_indices.assign(
-            support_vertex_indices, support_vertex_indices + support_vertex_count);
-    }
-    sdf->contact_edges.resize(contact_edge_count);
-    for (size_t i = 0; i < contact_edge_count; ++i) {
-        sdf->contact_edges[i].v0 = from_c_vec3(contact_edges[i].v0);
-        sdf->contact_edges[i].v1 = from_c_vec3(contact_edges[i].v1);
-        sdf->contact_edges[i].owned = contact_edges[i].owned;
-    }
+    try {
+        auto sdf = std::make_shared<MeshSDFData>();
+        sdf->center = from_c_vec3(center);
+        sdf->size = from_c_vec3(size);
+        sdf->origin = from_c_vec3(origin);
+        sdf->voxel_size = voxel_size;
+        sdf->cell_size = from_c_vec3(cell_size);
+        for (int i = 0; i < 3; ++i) {
+            sdf->dims[i] = dims[i];
+            sdf->brick_dims[i] = brick_dims[i];
+            sdf->coarse_dims[i] = coarse_dims[i];
+        }
+        if (coarse_distance_count > 0) {
+            sdf->coarse_distances.assign(coarse_distances, coarse_distances + coarse_distance_count);
+        }
+        if (brick_table_count > 0) {
+            sdf->brick_table.assign(brick_table, brick_table + brick_table_count);
+        }
+        if (brick_distance_count > 0) {
+            sdf->brick_distances.assign(brick_distances, brick_distances + brick_distance_count);
+        }
+        sdf->vertices.resize(vertex_count);
+        for (size_t i = 0; i < vertex_count; ++i) {
+            sdf->vertices[i] = from_c_vec3(vertices[i]);
+        }
+        if (triangle_index_count > 0) {
+            sdf->triangles.assign(triangles, triangles + triangle_index_count);
+        }
+        if (support_vertex_count > 0) {
+            sdf->support_vertex_indices.assign(
+                support_vertex_indices, support_vertex_indices + support_vertex_count);
+        }
+        sdf->contact_edges.resize(contact_edge_count);
+        for (size_t i = 0; i < contact_edge_count; ++i) {
+            sdf->contact_edges[i].v0 = from_c_vec3(contact_edges[i].v0);
+            sdf->contact_edges[i].v1 = from_c_vec3(contact_edges[i].v1);
+            sdf->contact_edges[i].owned = contact_edges[i].owned;
+        }
 
-    auto* handle = new steel_ref_col_mesh_sdf{};
-    handle->data = std::move(sdf);
-    return handle;
+        if (!validate_mesh_sdf_data(*sdf)) {
+            return nullptr;
+        }
+
+        auto* handle = new steel_ref_col_mesh_sdf{};
+        handle->data = std::move(sdf);
+        return handle;
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 void steel_ref_col_mesh_sdf_destroy(steel_ref_col_mesh_sdf* sdf) {
@@ -573,34 +538,39 @@ steel_ref_col_producer* steel_ref_col_producer_create(
         return nullptr;
     }
 
-    CollisionFilter filter{};
-    filter.group_rule = static_cast<GroupRuleKind>(group_rule);
-    if (newton_group_count > 0) {
-        filter.newton_groups.assign(newton_groups, newton_groups + newton_group_count);
-    }
-    if (excluded_shape_pair_count > 0) {
-        filter.excluded_shape_pairs.resize(excluded_shape_pair_count);
-        for (size_t i = 0; i < excluded_shape_pair_count; ++i) {
-            filter.excluded_shape_pairs[i] = PairIndex{excluded_shape_pairs[i].a, excluded_shape_pairs[i].b};
+    try {
+        CollisionFilter filter{};
+        filter.group_rule = static_cast<GroupRuleKind>(group_rule);
+        if (newton_group_count > 0) {
+            filter.newton_groups.assign(newton_groups, newton_groups + newton_group_count);
         }
-    }
+        if (excluded_shape_pair_count > 0) {
+            filter.excluded_shape_pairs.resize(excluded_shape_pair_count);
+            for (size_t i = 0; i < excluded_shape_pair_count; ++i) {
+                filter.excluded_shape_pairs[i] = PairIndex{excluded_shape_pairs[i].a, excluded_shape_pairs[i].b};
+            }
+        }
 
-    std::unique_ptr<CollisionProducer> impl;
-    std::string err_msg;
-    const Status st = CollisionProducer::create(
-        scene->data,
-        std::move(filter),
-        impl,
-        registry != nullptr ? &registry->reg : nullptr,
-        &err_msg);
-    if (st != Status::Ok) {
-        set_err(err, static_cast<int32_t>(st), err_msg);
+        std::unique_ptr<CollisionProducer> impl;
+        std::string err_msg;
+        const Status st = CollisionProducer::create(
+            scene->data,
+            std::move(filter),
+            impl,
+            registry != nullptr ? &registry->reg : nullptr,
+            &err_msg);
+        if (st != Status::Ok) {
+            set_err(err, static_cast<int32_t>(st), err_msg);
+            return nullptr;
+        }
+
+        auto* handle = new steel_ref_col_producer{};
+        handle->impl = std::move(impl);
+        return handle;
+    } catch (...) {
+        set_err(err, STEEL_REF_CAPACITY_EXCEEDED, "out of memory creating collision producer");
         return nullptr;
     }
-
-    auto* handle = new steel_ref_col_producer{};
-    handle->impl = std::move(impl);
-    return handle;
 }
 
 void steel_ref_col_producer_destroy(steel_ref_col_producer* producer) {
@@ -918,46 +888,7 @@ steel_ref_vec3 steel_ref_col_stable_convex_support_center(
     return to_c_vec3(base + sum / static_cast<float>(vertex_count));
 }
 
-// ── Standalone MeshSDF ─────────────────────────────────────────────────────
-
-bool steel_ref_col_mesh_sdf_sample(
-    const steel_ref_col_mesh_sdf* sdf,
-    steel_ref_vec3 point,
-    float* out_dist,
-    steel_ref_vec3* out_grad
-) {
-    if (sdf == nullptr || sdf->data == nullptr) return false;
-    float dist = 0.0f;
-    Vec3f grad = Vec3f::zero();
-    if (!mesh_sdf_sample(*sdf->data, from_c_vec3(point), dist, grad)) {
-        return false;
-    }
-    if (out_dist != nullptr) *out_dist = dist;
-    if (out_grad != nullptr) *out_grad = to_c_vec3(grad);
-    return true;
-}
-
 // ── Collision Registry Hooks & Verifier (on shared steel_ref_registry) ─────
-
-int32_t steel_ref_col_registry_register_broadphase(
-    steel_ref_registry* reg,
-    steel_ref_col_broadphase_fn fn,
-    void* user_ctx
-) {
-    if (reg == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    CCollisionRegistryState& state = ensure_c_state(reg);
-    CollisionHooks& hooks = collision_hooks(reg->reg);
-    if (fn == nullptr) {
-        state.bp_hook.fn = nullptr;
-        state.bp_hook.user_ctx = nullptr;
-        hooks.register_broadphase(nullptr, nullptr);
-        return STEEL_REF_OK;
-    }
-    state.bp_hook.fn = fn;
-    state.bp_hook.user_ctx = user_ctx;
-    hooks.register_broadphase(c_broadphase_trampoline, &state.bp_hook);
-    return STEEL_REF_OK;
-}
 
 int32_t steel_ref_col_registry_register_shape_pair(
     steel_ref_registry* reg,
@@ -967,46 +898,37 @@ int32_t steel_ref_col_registry_register_shape_pair(
     void* user_ctx,
     const char* name
 ) {
-    if (reg == nullptr || fn == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    CCollisionRegistryState& state = ensure_c_state(reg);
-    CollisionHooks& hooks = collision_hooks(reg->reg);
-    auto ctx = std::make_unique<CNarrowphaseTrampolineCtx>();
-    ctx->fn = fn;
-    ctx->user_ctx = user_ctx;
-    CNarrowphaseTrampolineCtx* raw = ctx.get();
-    state.np_hooks.push_back(std::move(ctx));
-    hooks.register_shape_pair(
-        static_cast<ShapeKind>(kind_a),
-        static_cast<ShapeKind>(kind_b),
-        c_narrowphase_trampoline,
-        raw,
-        name != nullptr ? std::string(name) : std::string("shape_pair"));
-    return STEEL_REF_OK;
-}
-
-int32_t steel_ref_col_registry_register_collider_pair(
-    steel_ref_registry* reg,
-    int32_t col_a,
-    int32_t col_b,
-    steel_ref_col_narrowphase_pair_fn fn,
-    void* user_ctx,
-    const char* name
-) {
-    if (reg == nullptr || fn == nullptr) return STEEL_REF_INVALID_ARGUMENT;
-    CCollisionRegistryState& state = ensure_c_state(reg);
-    CollisionHooks& hooks = collision_hooks(reg->reg);
-    auto ctx = std::make_unique<CNarrowphaseTrampolineCtx>();
-    ctx->fn = fn;
-    ctx->user_ctx = user_ctx;
-    CNarrowphaseTrampolineCtx* raw = ctx.get();
-    state.np_hooks.push_back(std::move(ctx));
-    hooks.register_collider_pair(
-        col_a,
-        col_b,
-        c_narrowphase_trampoline,
-        raw,
-        name != nullptr ? std::string(name) : std::string("collider_pair"));
-    return STEEL_REF_OK;
+    if (reg == nullptr) return STEEL_REF_INVALID_ARGUMENT;
+    try {
+        CCollisionRegistryState& state = ensure_c_state(reg);
+        CollisionHooks& hooks = collision_hooks(reg->reg);
+        std::lock_guard<std::mutex> lock(hooks.verifier_mutex);
+        const uint64_t key = pack_shape_pair_key(kind_a, kind_b);
+        if (fn == nullptr) {
+            hooks.register_shape_pair(
+                static_cast<ShapeKind>(kind_a),
+                static_cast<ShapeKind>(kind_b),
+                nullptr,
+                nullptr);
+            state.shape_pair_hooks.erase(key);
+            return STEEL_REF_OK;
+        }
+        auto& slot = state.shape_pair_hooks[key];
+        if (!slot) {
+            slot = std::make_unique<CNarrowphaseTrampolineCtx>();
+        }
+        slot->fn = fn;
+        slot->user_ctx = user_ctx;
+        hooks.register_shape_pair(
+            static_cast<ShapeKind>(kind_a),
+            static_cast<ShapeKind>(kind_b),
+            c_narrowphase_trampoline,
+            slot.get(),
+            name != nullptr ? std::string(name) : std::string("shape_pair"));
+        return STEEL_REF_OK;
+    } catch (...) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    }
 }
 
 void steel_ref_col_registry_enable_verifier(
@@ -1019,6 +941,7 @@ void steel_ref_col_registry_enable_verifier(
     if (reg == nullptr) return;
     CCollisionRegistryState& state = ensure_c_state(reg);
     CollisionHooks& hooks = collision_hooks(reg->reg);
+    std::lock_guard<std::mutex> lock(hooks.verifier_mutex);
     hooks.verifier.enabled = enabled;
     hooks.verifier.point_tol = point_tol;
     hooks.verifier.normal_tol = normal_tol;
@@ -1031,31 +954,45 @@ void steel_ref_col_registry_enable_verifier(
 
 size_t steel_ref_col_registry_verifier_report_count(const steel_ref_registry* reg) {
     if (reg == nullptr) return 0;
-    if (const CCollisionRegistryState* state = find_c_state(reg)) {
-        return state->reports.size();
-    }
-    if (const CollisionHooks* hooks = find_collision_hooks(&reg->reg)) {
+    const CollisionHooks* hooks = find_collision_hooks(&reg->reg);
+    if (hooks != nullptr) {
+        std::lock_guard<std::mutex> lock(hooks->verifier_mutex);
+        if (const CCollisionRegistryState* state = find_c_state(reg)) {
+            return state->reports.size();
+        }
         if (hooks->verifier.reports != nullptr) {
             return hooks->verifier.reports->size();
         }
+        return 0;
+    }
+    if (const CCollisionRegistryState* state = find_c_state(reg)) {
+        return state->reports.size();
     }
     return 0;
 }
 
 size_t steel_ref_col_registry_verifier_failure_count(const steel_ref_registry* reg) {
     if (reg == nullptr) return 0;
-    const std::vector<CollisionVerificationReport>* reports = nullptr;
+    const CollisionHooks* hooks = find_collision_hooks(&reg->reg);
+    auto count_failures = [](const std::vector<CollisionVerificationReport>* reports) -> size_t {
+        if (reports == nullptr) return 0;
+        size_t failures = 0;
+        for (const CollisionVerificationReport& r : *reports) {
+            if (!r.passed) ++failures;
+        }
+        return failures;
+    };
+    if (hooks != nullptr) {
+        std::lock_guard<std::mutex> lock(hooks->verifier_mutex);
+        if (const CCollisionRegistryState* state = find_c_state(reg)) {
+            return count_failures(&state->reports);
+        }
+        return count_failures(hooks->verifier.reports);
+    }
     if (const CCollisionRegistryState* state = find_c_state(reg)) {
-        reports = &state->reports;
-    } else if (const CollisionHooks* hooks = find_collision_hooks(&reg->reg)) {
-        reports = hooks->verifier.reports;
+        return count_failures(&state->reports);
     }
-    if (reports == nullptr) return 0;
-    size_t failures = 0;
-    for (const CollisionVerificationReport& r : *reports) {
-        if (!r.passed) ++failures;
-    }
-    return failures;
+    return 0;
 }
 
 }  // extern "C"

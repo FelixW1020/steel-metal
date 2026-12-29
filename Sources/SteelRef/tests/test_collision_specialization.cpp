@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace steel_ref;
@@ -343,11 +344,180 @@ void test_c_api_collision_registry_and_producer() {
     steel_ref_col_scene_destroy(scene);
 }
 
+// P1.2: Custom broadphase pair filtering, custom narrowphase normal normalization,
+// and concurrent verifier mutex safety.
+void unfiltered_broadphase_hook(
+    const BroadphaseContext& /*ctx*/,
+    std::vector<CandidatePair>& out_pairs,
+    void* /*user_ctx*/
+) {
+    out_pairs.clear();
+    // 0 & 1 are same dynamic body (must be rejected)
+    out_pairs.push_back(CandidatePair{0, 1});
+    // 2 & 3 are both static bodies (must be rejected)
+    out_pairs.push_back(CandidatePair{2, 3});
+    // 0 & 4 are excluded via excluded_body_pairs (must be rejected)
+    out_pairs.push_back(CandidatePair{0, 4});
+    // 0 & 2 is the ONLY allowed dynamic-static pair
+    out_pairs.push_back(CandidatePair{0, 2});
+}
+
+Status unnormalized_sphere_sphere_hook(
+    const NarrowphasePairContext& ctx,
+    NarrowphasePairOutput& out,
+    void* /*user_ctx*/
+) {
+    const float ra = ctx.scene.colliders[static_cast<size_t>(ctx.collider_a)].size.x * 0.5f;
+    const float rb = ctx.scene.colliders[static_cast<size_t>(ctx.collider_b)].size.x * 0.5f;
+    const Vec3f delta = ctx.body_a.position - ctx.body_b.position;
+    const float dist = length(delta);
+    if (dist > ra + rb + ctx.margin) {
+        out.contacts.clear();
+        return Status::Ok;
+    }
+    const Vec3f n_unit = dist > 1e-9f ? (delta / dist) : Vec3f(1.0f, 0.0f, 0.0f);
+    // Deliberately return non-unit normal (length = 5.0)
+    out.basis_n = n_unit * 5.0f;
+    out.contacts.clear();
+    out.contacts.push_back(RawContactPoint{0, -n_unit * ra, n_unit * rb, false, Vec3f::zero()});
+    return Status::Ok;
+}
+
+void test_broadphase_filtering_normal_norm_and_thread_safety() {
+    // 1. Broadphase hook filtering (same-body, static-static, policy-excluded dropped)
+    {
+        CollisionScene s{};
+        s.settings.collision_margin = 0.05f;
+        // Body 0 (dynamic), Body 1 (static), Body 2 (static), Body 3 (dynamic, excluded from body 0)
+        s.bodies.push_back(BodyDesc{true, Vec3f(0.0f, 0.0f, 0.0f), Quatf::identity()});
+        s.bodies.push_back(BodyDesc{false, Vec3f(0.8f, 0.0f, 0.0f), Quatf::identity()});
+        s.bodies.push_back(BodyDesc{false, Vec3f(0.85f, 0.0f, 0.0f), Quatf::identity()});
+        s.bodies.push_back(BodyDesc{true, Vec3f(0.5f, 0.0f, 0.0f), Quatf::identity()});
+
+        auto add_sph = [&](int32_t body) {
+            ColliderDesc c{};
+            c.body = body;
+            c.shape = ShapeKind::Sphere;
+            c.size = Vec3f(1.0f, 0.0f, 0.0f);
+            s.colliders.push_back(c);
+        };
+        add_sph(0);  // col 0 (body 0)
+        add_sph(0);  // col 1 (body 0 - same body!)
+        add_sph(1);  // col 2 (body 1 - static)
+        add_sph(2);  // col 3 (body 2 - static)
+        add_sph(3);  // col 4 (body 3 - excluded from body 0)
+        s.excluded_body_pairs.push_back(PairIndex{0, 3});
+
+        CollisionFilter filter{};
+        Registry reg{};
+        collision_hooks(reg).register_broadphase(unfiltered_broadphase_hook, nullptr);
+
+        std::unique_ptr<CollisionProducer> prod;
+        std::string err;
+        CHECK(CollisionProducer::create(s, filter, prod, &reg, &err) == Status::Ok);
+
+        BodyPoseRecord poses[2]{};
+        poses[0].body = 0; poses[0].position = Vec3f(0.0f, 0.0f, 0.0f); poses[0].rotation = Quatf::identity();
+        poses[1].body = 3; poses[1].position = Vec3f(0.5f, 0.0f, 0.0f); poses[1].rotation = Quatf::identity();
+
+        ContactStream stream{};
+        const float nan_f = std::numeric_limits<float>::quiet_NaN();
+        CHECK(prod->detect(poses, 2, 16, nan_f, nan_f, stream, &err) == Status::Ok);
+        // Only pair (0, 2) must survive!
+        CHECK(stream.count == 1);
+        CHECK(stream.records[0].shape_a == 0 && stream.records[0].shape_b == 2);
+    }
+
+    // 2. Unnormalized custom narrowphase normal gets normalized before margin/retraction
+    {
+        CollisionScene s{};
+        s.settings.collision_margin = 0.02f;
+        s.bodies.push_back(BodyDesc{true, Vec3f(0.0f, 0.0f, 0.0f), Quatf::identity()});
+        s.bodies.push_back(BodyDesc{true, Vec3f(0.95f, 0.0f, 0.0f), Quatf::identity()});
+        ColliderDesc c0{};
+        c0.body = 0; c0.shape = ShapeKind::Sphere; c0.size = Vec3f(1.0f, 0.0f, 0.0f);
+        ColliderDesc c1 = c0; c1.body = 1;
+        s.colliders.push_back(c0);
+        s.colliders.push_back(c1);
+
+        Registry reg{};
+        collision_hooks(reg).register_shape_pair(
+            ShapeKind::Sphere, ShapeKind::Sphere,
+            unnormalized_sphere_sphere_hook, nullptr, "unnorm_sph");
+
+        std::unique_ptr<CollisionProducer> prod;
+        std::string err;
+        CHECK(CollisionProducer::create(s, CollisionFilter{}, prod, &reg, &err) == Status::Ok);
+
+        BodyPoseRecord poses[2]{};
+        poses[0].body = 0; poses[0].position = Vec3f(0.0f, 0.0f, 0.0f); poses[0].rotation = Quatf::identity();
+        poses[1].body = 1; poses[1].position = Vec3f(0.95f, 0.0f, 0.0f); poses[1].rotation = Quatf::identity();
+
+        ContactStream stream{};
+        const float nan_f = std::numeric_limits<float>::quiet_NaN();
+        CHECK(prod->detect(poses, 2, 8, nan_f, nan_f, stream, &err) == Status::Ok);
+        CHECK(stream.count == 1);
+        const float nlen = std::sqrt(
+            stream.records[0].normal[0] * stream.records[0].normal[0] +
+            stream.records[0].normal[1] * stream.records[0].normal[1] +
+            stream.records[0].normal[2] * stream.records[0].normal[2]);
+        CHECK_NEAR(nlen, 1.0f, 1e-5);
+        CHECK_NEAR(stream.records[0].thickness_a, 0.5f, 1e-5);
+        CHECK_NEAR(stream.records[0].thickness_b, 0.5f, 1e-5);
+    }
+
+    // 3. Concurrent verifier report appends across two producers sharing one Registry
+    {
+        CollisionScene s{};
+        s.settings.collision_margin = 0.02f;
+        s.bodies.push_back(BodyDesc{true, Vec3f(0.0f, 0.0f, 0.0f), Quatf::identity()});
+        s.bodies.push_back(BodyDesc{true, Vec3f(0.95f, 0.0f, 0.0f), Quatf::identity()});
+        ColliderDesc c0{};
+        c0.body = 0; c0.shape = ShapeKind::Sphere; c0.size = Vec3f(1.0f, 0.0f, 0.0f);
+        ColliderDesc c1 = c0; c1.body = 1;
+        s.colliders.push_back(c0);
+        s.colliders.push_back(c1);
+
+        Registry reg{};
+        std::vector<CollisionVerificationReport> reports;
+        auto& hooks = collision_hooks(reg);
+        hooks.register_shape_pair(
+            ShapeKind::Sphere, ShapeKind::Sphere,
+            unnormalized_sphere_sphere_hook, nullptr, "concurrent_sph");
+        hooks.verifier.enabled = true;
+        hooks.verifier.reports = &reports;
+
+        std::unique_ptr<CollisionProducer> p1, p2;
+        std::string err1, err2;
+        CHECK(CollisionProducer::create(s, CollisionFilter{}, p1, &reg, &err1) == Status::Ok);
+        CHECK(CollisionProducer::create(s, CollisionFilter{}, p2, &reg, &err2) == Status::Ok);
+
+        auto worker = [](CollisionProducer* prod) {
+            BodyPoseRecord poses[2]{};
+            poses[0].body = 0; poses[0].position = Vec3f(0.0f, 0.0f, 0.0f); poses[0].rotation = Quatf::identity();
+            poses[1].body = 1; poses[1].position = Vec3f(0.95f, 0.0f, 0.0f); poses[1].rotation = Quatf::identity();
+            ContactStream stream{};
+            std::string e;
+            const float nan_f = std::numeric_limits<float>::quiet_NaN();
+            for (int k = 0; k < 25; ++k) {
+                (void)prod->detect(poses, 2, 8, nan_f, nan_f, stream, &e);
+            }
+        };
+
+        std::thread t1(worker, p1.get());
+        std::thread t2(worker, p2.get());
+        t1.join();
+        t2.join();
+        CHECK(reports.size() == 50u);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_cpp_unified_registry_and_hooks();
     test_c_api_collision_registry_and_producer();
+    test_broadphase_filtering_normal_norm_and_thread_safety();
     std::printf("test_collision_specialization: PASS\n");
     return 0;
 }

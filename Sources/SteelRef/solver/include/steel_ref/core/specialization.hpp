@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -157,8 +158,9 @@ struct Workspace {
     }
 
     bool body_is_asleep(const ModelData& m, int32_t body) const noexcept {
-        if (body < 0 || body >= m.body_count) return false;
-        return art_is_asleep(m.joint_art[static_cast<size_t>(body)]);
+        const int32_t art = m.art_of_body(body);
+        if (art < 0) return false;
+        return art_is_asleep(art);
     }
 };
 
@@ -334,6 +336,7 @@ public:
     std::vector<SceneSpecializationRule> scene_rules;
     VerificationConfig verifier{};
     std::vector<StageCheckpoint>* checkpoint_sink = nullptr;
+    mutable std::mutex verifier_mutex;
 
     void register_stage(StageId id, StageFn fn, void* ctx = nullptr) {
         global_stage_ops.set(id, fn, ctx);

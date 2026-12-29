@@ -212,7 +212,7 @@ public final class RigidContactCPUProducer {
 
     /// Attach or detach a shared `SteelRef` specialization & differential verification registry
     /// (`steel_ref_registry*`, non-owning).
-    public func setSpecializationRegistry(_ registry: OpaquePointer?) {
+    package func setSpecializationRegistry(_ registry: OpaquePointer?) {
         steel_ref_col_producer_set_registry(producer, registry)
     }
 

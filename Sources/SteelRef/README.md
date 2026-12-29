@@ -76,18 +76,20 @@ Collision and solver share a single canonical contact stream definition in `base
 | `steel_ref_base.h` | `steel_ref_base` | Public. Unified `steel_ref_status`, `steel_ref_error`, math PODs, 64B contact stream ABI, `steel_ref_registry` lifecycle. |
 | `steel_ref_collision.h` | `steel_ref_collision` | Public. `steel_ref_col_scene`, `steel_ref_col_producer`, standalone convex/MeshSDF queries, collision registry hooks & verifier. |
 | `steel_ref.h` | `steel_ref_solver` | Public. Model builder, `steel_ref_solver_config` (`strict_validation`), `step` / `step_with_contacts`, observables, live edits, grasps, snapshots/branching, `steel_ref_reduce_contact_indices`. |
-| `steel_ref_internal.h` | `steel_ref_solver` | Internal / Swift bridge. Stage-by-stage entry points (`prepare_step`, `forward_kinematics`, ..., `integrate`), zero-copy buffer & `steel_ref_row_view` accessors, `steel_ref_debug_snapshot`. |
+| `steel_ref_internal.h` | `steel_ref_solver` | Internal / Swift bridge. Stage-by-stage entry points (`prepare_step`, `forward_kinematics`, ..., `integrate`), buffer & `steel_ref_row_view_mut` accessors, `steel_ref_debug_snapshot`. |
 | `steel_ref_tools.h` | `steel_ref_tools` | Optional public. Runtime-`dt` symbolic FK/dynamics tracing, C++20/MetalSL/CUDA codegen, solver stage hooks & differential verifier controls. |
 
 A single `steel_ref_registry` (`steel_ref::Registry`) can be shared across both a `CollisionProducer` (`collision_hooks(reg)`) and a `RefSolver` (`solver_registry(reg)`).
 
 ---
 
-## Stage Pipeline & Differential Verification
+## Stage Pipeline, Sleep Timing, Differential Verification & Thread Safety
 
 `RefSolver::step` and `RefSolver::step_with_contacts` execute 14 explicit `StageId` stages (`PrescaleVelocities`, `ForwardKinematics`, `InverseDynamics`, `ComputeTau`, `MassMatrix`, `Factorize`, `Predictor`, `CollideAndReduce`, `BuildRows`, `ComputeResponses`, `ComputeRhs`, `SolveConstraints`, `Integrate`, `SleepAndObservables`).
 
-When `SpecializationRegistry::verifier.enabled` is true, any specialized stage override, scene-conditional rule, or per-articulation kernel is shadow-checked against the unspecialized reference across all 14 stages (including contacts, assembled rows, responses, RHS, impulses, integration state, observables, and sleep state). Setting `abort_on_failure = true` returns `Status::InternalError` immediately on any mismatch.
+- **Sleep-island timing**: When `Options::sleep_enabled` is true, sleep islands are evaluated immediately after Stage 7 (`CollideAndReduce`) and before Stage 8 (`BuildRows`) so waking collisions emit contact rows on the same step while sleeping islands skip row assembly. Sleeping non-kinematic articulations are frozen across Stage 12 (`Integrate`) (bit-exact `q`, zero `qd`, skipping Dahl updates and twist carry). Stage 13 (`SleepAndObservables`) computes post-step force observables (`compute_contact_forces` and `compute_body_parent_forces`).
+- **Differential verification scope**: When `SpecializationRegistry::verifier.enabled` is true, specialized stage overrides, scene-conditional rules, per-articulation kernels (including hybrid `any_fused` fallback articulations), and `fused_prepare` kernels (including `body_q`, `body_com_world`, `H`, `L`, `tau`, `v_hat`, `v_out`, and `v_snap`) are shadow-checked against the unspecialized reference across all 14 stages. Setting `abort_on_failure = true` returns `Status::InternalError` immediately on any mismatch.
+- **Registry thread safety**: A shared `steel_ref::Registry` (`CollisionHooks` and `SpecializationRegistry`) guards concurrent verifier report and stage-checkpoint appends with internal mutexes (`verifier_mutex`). Registering, replacing, or unregistering hooks and kernels is not synchronized against active `detect()` or `step()` calls and must complete before concurrent execution (or be externally synchronized).
 
 ---
 

@@ -31,40 +31,6 @@ typedef enum steel_ref_row_type {
 
 /* ── Internal Inspection PODs ───────────────────────────────────────────── */
 
-/* Direct zero-copy view of one world's sparse two-block constraint rows. */
-typedef struct steel_ref_row_view {
-    int32_t max_rows;
-    int32_t block_dofs;
-    int32_t stride;
-    int32_t count;
-    int32_t limit_end;
-    int32_t closure_end;
-    int32_t contact_end;
-
-    const int32_t* block_start;
-    const int32_t* block_width;
-    const int32_t* slot_body;
-    const float* J;
-    const float* Y;
-    const float* Y_split;
-    const float* diag;
-    const float* diag_split;
-    const float* rhs;
-    const float* rhs_unbiased;
-    const float* lambda;
-    const int32_t* type;
-    const int32_t* parent;
-    const float* mu;
-    const float* phi;
-    const float* restitution;
-    const float* depenetration;
-    const float* target_velocity;
-    const uint8_t* contact_flags;
-    const uint8_t* is_propagation;
-    const int32_t* friction_load;
-    const int32_t* row_identity;
-} steel_ref_row_view;
-
 /* Direct zero-copy mutable view of one world's sparse two-block constraint rows. */
 typedef struct steel_ref_row_view_mut {
     int32_t max_rows;
@@ -221,7 +187,6 @@ const float* steel_ref_get_L_ptr(const steel_ref_solver* solver, int32_t art, in
 const float* steel_ref_get_warm_lambda(const steel_ref_solver* solver, int32_t* out_count);
 float* steel_ref_get_warm_lambda_mut(steel_ref_solver* solver, int32_t* out_count);
 const uint8_t* steel_ref_get_closure_broken(const steel_ref_solver* solver, int32_t* out_count);
-int32_t steel_ref_get_row_view(const steel_ref_solver* solver, int32_t world, steel_ref_row_view* out_view);
 int32_t steel_ref_get_row_view_mut(steel_ref_solver* solver, int32_t world, steel_ref_row_view_mut* out_view);
 void steel_ref_get_pair_bodies(
     const steel_ref_solver* solver,

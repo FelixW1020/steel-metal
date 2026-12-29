@@ -241,12 +241,13 @@ public enum ConvexNarrowPhase {
         default: alg = .gjk
         }
 
-        let count = Int(cManifold.contact_count)
+        let maxContacts = Int(STEEL_REF_COL_MAX_CONVEX_CONTACTS)
+        let count = min(max(Int(cManifold.contact_count), 0), maxContacts)
         var contacts: [Contact] = []
         contacts.reserveCapacity(count)
         withUnsafePointer(to: &cManifold.contacts) { tuplePtr in
             tuplePtr.withMemoryRebound(
-                to: steel_ref_col_convex_contact.self, capacity: Int(STEEL_REF_COL_MAX_CONVEX_CONTACTS)
+                to: steel_ref_col_convex_contact.self, capacity: maxContacts
             ) { ptr in
                 for i in 0..<count {
                     let c = ptr[i]

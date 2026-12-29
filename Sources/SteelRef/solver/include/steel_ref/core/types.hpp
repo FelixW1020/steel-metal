@@ -536,6 +536,7 @@ struct ModelData {
     std::vector<float> initial_target_vel;
 
     // ── Derived topological metadata (computed in finalize_integrated) ─────
+    std::vector<int32_t> body_joint;
     std::vector<int32_t> art_of_dof;
     std::vector<int32_t> dof_joint;
     std::vector<int32_t> dof_parent_local;
@@ -573,9 +574,37 @@ struct ModelData {
         return joint_dof_axis[static_cast<size_t>(d)];
     }
 
+    int32_t joint_of_body(int32_t body) const noexcept {
+        if (body < 0 || body >= body_count) return -1;
+        if (static_cast<size_t>(body) < body_joint.size()) {
+            return body_joint[static_cast<size_t>(body)];
+        }
+        if (body < joint_count &&
+            static_cast<size_t>(body) < joint_child.size() &&
+            joint_child[static_cast<size_t>(body)] == body) {
+            return body;
+        }
+        for (int32_t j = 0; j < joint_count; ++j) {
+            if (static_cast<size_t>(j) < joint_child.size() &&
+                joint_child[static_cast<size_t>(j)] == body) {
+                return j;
+            }
+        }
+        return -1;
+    }
+
+    int32_t art_of_body(int32_t body) const noexcept {
+        const int32_t j = joint_of_body(body);
+        if (j < 0 || static_cast<size_t>(j) >= joint_art.size()) return -1;
+        return joint_art[static_cast<size_t>(j)];
+    }
+
     bool uses_free_rigid_route(int32_t body) const noexcept {
-        if (body < 0 || body >= body_count) return false;
-        const int32_t art = joint_art[static_cast<size_t>(body)];
+        const int32_t art = art_of_body(body);
+        if (art < 0 || static_cast<size_t>(art) >= art_root_is_free.size() ||
+            static_cast<size_t>(art + 1) >= art_joint_start.size()) {
+            return false;
+        }
         return art_root_is_free[static_cast<size_t>(art)] != 0 &&
                (art_joint_start[static_cast<size_t>(art + 1)] - art_joint_start[static_cast<size_t>(art)]) == 1;
     }

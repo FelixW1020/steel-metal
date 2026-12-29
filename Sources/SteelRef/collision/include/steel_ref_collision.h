@@ -403,36 +403,13 @@ steel_ref_vec3 steel_ref_col_stable_convex_support_center(
     size_t vertex_count
 );
 
-/* ── Standalone MeshSDF ─────────────────────────────────────────────────── */
-
-bool steel_ref_col_mesh_sdf_sample(
-    const steel_ref_col_mesh_sdf* sdf,
-    steel_ref_vec3 point,
-    float* out_dist,
-    steel_ref_vec3* out_grad
-);
-
 /* ── Collision Registry Hooks & Verifier (on shared steel_ref_registry) ─── */
 
-int32_t steel_ref_col_registry_register_broadphase(
-    steel_ref_registry* reg,
-    steel_ref_col_broadphase_fn fn,
-    void* user_ctx
-);
-
+/* Pass fn == NULL to unregister an existing shape-pair narrowphase hook. */
 int32_t steel_ref_col_registry_register_shape_pair(
     steel_ref_registry* reg,
     int32_t kind_a,
     int32_t kind_b,
-    steel_ref_col_narrowphase_pair_fn fn,
-    void* user_ctx,
-    const char* name
-);
-
-int32_t steel_ref_col_registry_register_collider_pair(
-    steel_ref_registry* reg,
-    int32_t col_a,
-    int32_t col_b,
     steel_ref_col_narrowphase_pair_fn fn,
     void* user_ctx,
     const char* name

@@ -57,7 +57,7 @@ func steelClassify(_ error: Error) -> steel_status {
     case is SceneCompileError: return steel_status(STEEL_ERROR_UNSUPPORTED_FEATURE)
     case is SceneDescriptionError: return steel_status(STEEL_ERROR_INVALID_ARGUMENT)
     case is SteelMetalModelError: return steel_status(STEEL_ERROR_UNSUPPORTED)
-    case is SteelInputError: return steel_status(STEEL_ERROR_INVALID_ARGUMENT)
+    case is SteelInputError, is SteelRefInvalidArgumentError: return steel_status(STEEL_ERROR_INVALID_ARGUMENT)
     case is SteelShaderResourceError: return steel_status(STEEL_ERROR_METAL)
     default: return steel_status(STEEL_ERROR_METAL)
     }
@@ -908,23 +908,16 @@ final class SteelSimulation {
         if familyLimits?.propagation != nil && response != .propagation {
             throw SteelCError.invalid("propagation_constraint_max requires the propagation response")
         }
-        articulatedResponse = response
         var options = requestedOptions
         options.iterations = Int(desc.iterations)
         options.velocityIterations = Int(desc.velocity_iterations)
         func compileImported(_ imported: SteelImportedModel, worlds: Int, contacts: SceneContactSource) throws -> CompiledScene {
-            let compiled = try SteelImportedModel.compile(imported.description, worlds: worlds, contacts: contacts,
-                                                         lenient: imported.lenient, options: options, response: response, mode: mode)
-            return compiled
+            try SteelImportedModel.compile(
+                imported.description, worlds: worlds, contacts: contacts,
+                lenient: imported.lenient, options: options, response: response, mode: mode)
         }
         observables = options.observables
-        let policy: SteelResidentFailurePolicy
-        switch desc.failure_policy {
-        case steel_failure_policy(STEEL_FAILURE_STRICT): policy = .strict
-        case steel_failure_policy(STEEL_FAILURE_ISOLATE): policy = .isolate
-        case steel_failure_policy(STEEL_FAILURE_AUTO_RESET): policy = .autoReset
-        default: throw SteelCError.invalid("unknown failure policy \(desc.failure_policy)")
-        }
+        let policy = try Self.resolveFailurePolicy(desc.failure_policy)
         let configuration = SteelSolverConfiguration(solveMode: mode, articulatedContactResponse: response)
         let probedDevice = MTLCreateSystemDefaultDevice()
         let resolvedBackend: steel_backend
@@ -950,187 +943,20 @@ final class SteelSimulation {
                     ? auto.maxContactPairsPerWorld : Int(desc.max_contact_pairs_per_world),
                 constraintFamilies: familyLimits)
         }
-        if resolvedBackend == steel_backend(STEEL_BACKEND_CPU) {
+        let isCPU = resolvedBackend == steel_backend(STEEL_BACKEND_CPU)
+        if isCPU {
             guard mode == .serial else {
                 throw SteelCError(
                     Int32(STEEL_ERROR_UNSUPPORTED),
                     "colored solve_mode is only supported on the Metal backend; use solve_mode='serial' with backend='cpu'")
             }
-            if let imported = builder.imported {
-                let contacts: SceneContactSource
-                switch desc.contacts {
-                case steel_contacts(STEEL_CONTACTS_AUTO): contacts = .automatic
-                case steel_contacts(STEEL_CONTACTS_BUILT_IN): contacts = .builtIn
-                case steel_contacts(STEEL_CONTACTS_PIPELINE): contacts = .producer
-                default: throw SteelCError.invalid("unknown contacts \(desc.contacts)")
-                }
-                if imported.description.worldCount > 1 {
-                    throw SteelCError(
-                        Int32(STEEL_ERROR_UNSUPPORTED),
-                        "multi-world heterogeneous scenes require the Metal backend; load a single world with world=0..<\(imported.description.worldCount) for backend='cpu'")
-                }
-                let compiled = try compileImported(imported, worlds: worlds, contacts: contacts)
-                var model = compiled.model
-                principalRotation = compiled.principalRotation
-                let linkFriction = try Self.applyWorldParameters(desc, to: &model)
-                options = compiled.options
-                let capacity = resolvedCapacity(for: model)
-                let cpuSim: SteelCPUSimulation
-                if let binding = compiled.contacts {
-                    model.setContactPatchLinkFriction(linkFriction)
-                    let pipeline = try SteelCPUSimulation.makeExternalPipeline(
-                        binding: binding, linkFriction: linkFriction)
-                    cpuSim = try SteelCPUSimulation(
-                        model: model, options: options, configuration: configuration,
-                        capacity: capacity, worlds: worlds, dt: desc.dt,
-                        failurePolicy: policy, contacts: steel_contacts(STEEL_CONTACTS_PIPELINE),
-                        principalRotations: compiled.principalRotation,
-                        externalProducer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
-                        device: probedDevice)
-                } else {
-                    guard collisionPairBudget == nil else {
-                        throw SteelCError.invalid("collision_pair_budget requires the collision pipeline")
-                    }
-                    cpuSim = try SteelCPUSimulation(
-                        model: model, options: options, configuration: configuration,
-                        capacity: capacity, worlds: worlds, dt: desc.dt,
-                        failurePolicy: policy, contacts: steel_contacts(STEEL_CONTACTS_BUILT_IN),
-                        principalRotations: compiled.principalRotation,
-                        device: probedDevice)
-                }
-                backend = .cpu(cpuSim)
-                links = builder.links
-                shapeLinks = builder.shapeLinks
-                names = builder.names
-                self.metalDevice = probedDevice
-                self.model = cpuSim.model
-                self.worlds = worlds
-                coordsPerWorld = cpuSim.coordsPerWorld
-                dofsPerWorld = cpuSim.dofsPerWorld
-                linksPerWorld = cpuSim.linksPerWorld
-                dt = desc.dt
-                return
+        } else {
+            guard probedDevice != nil else {
+                throw SteelCError(Int32(STEEL_ERROR_METAL), "no Metal device")
             }
-            let obstacle = builder.builtInObstacle
-            let hasCableLinks = builder.links.contains { $0.desc.joint_type == STEEL_JOINT_CABLE }
-            let usePipeline: Bool
-            switch desc.contacts {
-            case steel_contacts(STEEL_CONTACTS_AUTO):
-                usePipeline = obstacle != nil || (hasCableLinks && builder.links.count > 48)
-            case steel_contacts(STEEL_CONTACTS_BUILT_IN):
-                if let obstacle {
-                    throw SteelCError(
-                        Int32(STEEL_ERROR_UNSUPPORTED),
-                        "the built-in narrow phase cannot represent this model: \(obstacle); use the collision pipeline")
-                }
-                usePipeline = false
-            case steel_contacts(STEEL_CONTACTS_PIPELINE):
-                usePipeline = true
-            default:
-                throw SteelCError.invalid("unknown contacts \(desc.contacts)")
-            }
-            guard usePipeline || collisionPairBudget == nil else {
-                throw SteelCError.invalid("collision_pair_budget requires the collision pipeline")
-            }
-            var model = try builder.makeModel(worlds: worlds, builtInShapes: !usePipeline)
-            let resolvedConfiguration: SteelSolverConfiguration
-            if desc.contact_response == steel_contact_response(STEEL_RESPONSE_AUTO),
-               mode == .serial, hasCableLinks,
-               model.closureBodyA.isEmpty
-            {
-                resolvedConfiguration = SteelSolverConfiguration(articulatedContactResponse: .propagation)
-            } else {
-                resolvedConfiguration = configuration
-            }
-            let linkFriction = try Self.applyWorldParameters(desc, to: &model)
-            let cpuSim: SteelCPUSimulation
-            if usePipeline {
-                let geometry = SteelCollisionGeometry(builder)
-                let pipeline = try SteelCPUSimulation.makeExternalPipeline(
-                    builder: geometry, worlds: worlds, dt: desc.dt,
-                    margin: options.contactMargin, linkFriction: linkFriction)
-                model.contactBodyOfShape = pipeline.contactBodyOfShape
-                model.contactPatchLeaves = pipeline.patchLeaves
-                model.setContactPatchLinkFriction(linkFriction)
-                if options.speculativeContactGapMax != nil || builder.groundContactGap != nil
-                    || builder.shapes.contains(where: { $0.contactGap != nil })
-                {
-                    let fallback = options.contactMargin / 2
-                    model.contactShapeGaps = builder.shapes.map { $0.contactGap ?? fallback }
-                    if builder.ground.enabled { model.contactShapeGaps.append(builder.groundContactGap ?? fallback) }
-                }
-                model.setContactReductionMaterials(pipeline.contactBodyOfShape.indices.map { i in
-                    guard builder.shapes.indices.contains(i) else { return SteelContactReductionMaterial() }
-                    let s = builder.shapes[i]
-                    return SteelContactReductionMaterial(
-                        friction: s.friction, restitution: s.restitution,
-                        angular: .init(s.angularFriction, dimension: s.contactDimension), adhesion: s.adhesion,
-                        torsionRadius: s.torsionRadius,
-                        generationGap: Double(s.contactGap ?? options.contactMargin / 2))
-                })
-                let groundAngular = SteelShapeAngularMaterial(
-                    builder.groundAngularFriction, dimension: builder.groundContactDimension)
-                for (i, s) in builder.shapes.enumerated() where s.contactDimension != nil {
-                    model.externalAngularMaterial[i] = .init(s.angularFriction, dimension: s.contactDimension)
-                }
-                if builder.ground.enabled, builder.groundContactDimension != nil {
-                    model.externalAngularMaterial[builder.shapes.count] = groundAngular
-                }
-                if builder.shapes.contains(where: { $0.angularFriction != .zero })
-                    || builder.groundAngularFriction != .zero
-                {
-                    model.contactShapeAngularFriction = builder.shapes.map {
-                        SteelShapeAngularMaterial($0.angularFriction, dimension: $0.contactDimension).effective
-                    }
-                    if builder.ground.enabled { model.contactShapeAngularFriction.append(groundAngular.effective) }
-                }
-                if builder.shapes.contains(where: { $0.torsionRadius != 0 }) || builder.groundTorsionRadius != 0 {
-                    model.contactShapeTorsionRadius = builder.shapes.map(\.torsionRadius)
-                    if builder.ground.enabled { model.contactShapeTorsionRadius.append(builder.groundTorsionRadius) }
-                }
-                if (builder.ground.enabled && builder.groundAdhesion > 0)
-                    || builder.shapes.contains(where: { $0.adhesion != 0 })
-                {
-                    model.contactShapeAdhesion = builder.shapes.map {
-                        SIMD2($0.adhesion, $0.contactGap ?? options.contactMargin / 2)
-                    }
-                    if builder.ground.enabled {
-                        model.contactShapeAdhesion.append(
-                            SIMD2(builder.groundAdhesion, builder.groundContactGap ?? options.contactMargin / 2))
-                    }
-                }
-                let capacity = resolvedCapacity(for: model)
-                cpuSim = try SteelCPUSimulation(
-                    model: model, options: options, configuration: resolvedConfiguration,
-                    capacity: capacity, worlds: worlds, dt: desc.dt,
-                    failurePolicy: policy, contacts: steel_contacts(STEEL_CONTACTS_PIPELINE),
-                    externalProducer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
-                    device: probedDevice)
-            } else {
-                let capacity = resolvedCapacity(for: model)
-                cpuSim = try SteelCPUSimulation(
-                    model: model, options: options, configuration: resolvedConfiguration,
-                    capacity: capacity, worlds: worlds, dt: desc.dt,
-                    failurePolicy: policy, contacts: steel_contacts(STEEL_CONTACTS_BUILT_IN),
-                    device: probedDevice)
-            }
-            backend = .cpu(cpuSim)
-            links = builder.links
-            shapeLinks = builder.shapes.map(\.link)
-            names = builder.names
-            self.metalDevice = probedDevice
-            self.model = cpuSim.model
-            self.worlds = worlds
-            coordsPerWorld = cpuSim.coordsPerWorld
-            dofsPerWorld = cpuSim.dofsPerWorld
-            linksPerWorld = cpuSim.linksPerWorld
-            dt = desc.dt
-            return
         }
-        guard let device = probedDevice else {
-            throw SteelCError(Int32(STEEL_ERROR_METAL), "no Metal device")
-        }
-        if mode == .colored && response == .propagation {
+        if !isCPU && mode == .colored && response == .propagation {
+            let device = probedDevice!
             guard collisionPairBudget == nil else { throw Self.unsupportedColored("collision pair budget") }
             guard desc.contacts == STEEL_CONTACTS_AUTO,
                 desc.failure_policy == STEEL_FAILURE_STRICT,
@@ -1158,6 +984,7 @@ final class SteelSimulation {
             } else {
                 model = try builder.makeModel(worlds: 1, builtInShapes: false)
             }
+            articulatedResponse = response
             backend = .colored(
                 try SteelColoredSimulation(
                     builder: builder, model: model, options: options, worlds: worlds, dt: desc.dt, device: device,
@@ -1175,14 +1002,14 @@ final class SteelSimulation {
             return
         }
         if let imported = builder.imported {
-            let contacts: SceneContactSource
-            switch desc.contacts {
-            case steel_contacts(STEEL_CONTACTS_AUTO): contacts = .automatic
-            case steel_contacts(STEEL_CONTACTS_BUILT_IN): contacts = .builtIn
-            case steel_contacts(STEEL_CONTACTS_PIPELINE): contacts = .producer
-            default: throw SteelCError.invalid("unknown contacts \(desc.contacts)")
-            }
+            let contacts = try Self.resolveSceneContactSource(desc.contacts)
             if imported.description.worldCount > 1 {
+                guard !isCPU else {
+                    throw SteelCError(
+                        Int32(STEEL_ERROR_UNSUPPORTED),
+                        "multi-world heterogeneous scenes require the Metal backend; load a single world with world=0..<\(imported.description.worldCount) for backend='cpu'")
+                }
+                let device = probedDevice!
                 guard worlds == 1 || worlds == imported.description.worldCount else {
                     throw SteelCError.invalid(
                         "multi-world model has \(imported.description.worldCount) authored worlds; pass worlds=\(imported.description.worldCount) or worlds=1")
@@ -1228,6 +1055,7 @@ final class SteelSimulation {
                     failurePolicy: policy)
                 let resolvedContacts: steel_contacts = compiledBatch.plan.resolvedContactSource == .producer
                     ? steel_contacts(STEEL_CONTACTS_PIPELINE) : steel_contacts(STEEL_CONTACTS_BUILT_IN)
+                articulatedResponse = response
                 backend = .batched(batchedSolver, contacts: resolvedContacts)
                 if batchedSolver.unifiedState.isZeroCopyAlias {
                     principalRotation = compiledBatch.buckets[0].compiled.principalRotation
@@ -1256,46 +1084,175 @@ final class SteelSimulation {
             let linkFriction = try Self.applyWorldParameters(desc, to: &model)
             options = compiled.options
             let capacity = resolvedCapacity(for: model)
+            let finalModel: SteelModel
             if let binding = compiled.contacts {
                 model.setContactPatchLinkFriction(linkFriction)
-                let pipeline = try SteelCollisionPipeline(
-                    binding: binding, model: model, linkFriction: linkFriction, device: device,
-                    contactPairBudget: collisionPairBudget)
-                let solver = try SteelResidentSolver(
-                    model: model, initialState: SteelState(model: model),
-                    producer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
-                    worldOrigins: binding.worldOrigins, options: options, capacity: capacity,
-                    configuration: configuration, failurePolicy: policy)
-                try solver.setLinkFrames(compiled.principalRotation)
-                backend = .serial(solver, contacts: steel_contacts(STEEL_CONTACTS_PIPELINE))
+                if isCPU {
+                    let pipeline = try SteelCPUSimulation.makeExternalPipeline(
+                        binding: binding, linkFriction: linkFriction)
+                    let cpuSim = try SteelCPUSimulation(
+                        model: model, options: options, configuration: configuration,
+                        capacity: capacity, worlds: worlds, dt: desc.dt,
+                        failurePolicy: policy, contacts: steel_contacts(STEEL_CONTACTS_PIPELINE),
+                        principalRotations: compiled.principalRotation,
+                        externalProducer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
+                        collisionPairBudget: collisionPairBudget, device: probedDevice)
+                    backend = .cpu(cpuSim)
+                    finalModel = cpuSim.model
+                } else {
+                    let device = probedDevice!
+                    let pipeline = try SteelCollisionPipeline(
+                        binding: binding, model: model, linkFriction: linkFriction, device: device,
+                        contactPairBudget: collisionPairBudget)
+                    let solver = try SteelResidentSolver(
+                        model: model, initialState: SteelState(model: model),
+                        producer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
+                        worldOrigins: binding.worldOrigins, options: options, capacity: capacity,
+                        configuration: configuration, failurePolicy: policy)
+                    try solver.setLinkFrames(compiled.principalRotation)
+                    backend = .serial(solver, contacts: steel_contacts(STEEL_CONTACTS_PIPELINE))
+                    finalModel = model
+                }
             } else {
                 guard collisionPairBudget == nil else {
                     throw SteelCError.invalid("collision_pair_budget requires the collision pipeline")
                 }
-                let solver = try SteelResidentSolver(
-                    model: model, initialState: SteelState(model: model), options: options,
-                    capacity: capacity, configuration: configuration,
-                    failurePolicy: policy, device: device)
-                try solver.setLinkFrames(compiled.principalRotation)
-                backend = .serial(solver, contacts: steel_contacts(STEEL_CONTACTS_BUILT_IN))
+                if isCPU {
+                    let cpuSim = try SteelCPUSimulation(
+                        model: model, options: options, configuration: configuration,
+                        capacity: capacity, worlds: worlds, dt: desc.dt,
+                        failurePolicy: policy, contacts: steel_contacts(STEEL_CONTACTS_BUILT_IN),
+                        principalRotations: compiled.principalRotation, device: probedDevice)
+                    backend = .cpu(cpuSim)
+                    finalModel = cpuSim.model
+                } else {
+                    let device = probedDevice!
+                    let solver = try SteelResidentSolver(
+                        model: model, initialState: SteelState(model: model), options: options,
+                        capacity: capacity, configuration: configuration,
+                        failurePolicy: policy, device: device)
+                    try solver.setLinkFrames(compiled.principalRotation)
+                    backend = .serial(solver, contacts: steel_contacts(STEEL_CONTACTS_BUILT_IN))
+                    finalModel = model
+                }
             }
+            articulatedResponse = configuration.articulatedContactResponse
             links = builder.links
             shapeLinks = builder.shapeLinks
             names = builder.names
-            self.metalDevice = device
-            self.model = model
+            self.metalDevice = probedDevice
+            self.model = finalModel
             self.worlds = worlds
-            coordsPerWorld = model.coordCount / worlds
-            dofsPerWorld = model.dofCount / worlds
-            linksPerWorld = model.bodyCount / worlds
+            coordsPerWorld = finalModel.coordCount / worlds
+            dofsPerWorld = finalModel.dofCount / worlds
+            linksPerWorld = finalModel.bodyCount / worlds
             dt = desc.dt
             return
         }
+        var (model, usePipeline, resolvedConfiguration, linkFriction) = try Self.resolveSerialContactsAndModel(
+            builder: builder, desc: desc, worlds: worlds, mode: mode,
+            configuration: configuration, collisionPairBudget: collisionPairBudget)
+        let finalModel: SteelModel
+        if usePipeline {
+            let geometry = SteelCollisionGeometry(builder)
+            if isCPU {
+                let pipeline = try SteelCPUSimulation.makeExternalPipeline(
+                    builder: geometry, worlds: worlds, dt: desc.dt,
+                    margin: options.contactMargin, linkFriction: linkFriction)
+                Self.populateExternalContactMaterials(
+                    into: &model, builder: builder, options: options,
+                    contactBodyOfShape: pipeline.contactBodyOfShape,
+                    patchLeaves: pipeline.patchLeaves, linkFriction: linkFriction)
+                let cpuSim = try SteelCPUSimulation(
+                    model: model, options: options, configuration: resolvedConfiguration,
+                    capacity: resolvedCapacity(for: model), worlds: worlds, dt: desc.dt,
+                    failurePolicy: policy, contacts: steel_contacts(STEEL_CONTACTS_PIPELINE),
+                    externalProducer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
+                    collisionPairBudget: collisionPairBudget, device: probedDevice)
+                backend = .cpu(cpuSim)
+                finalModel = cpuSim.model
+            } else {
+                let device = probedDevice!
+                let pipeline = try SteelCollisionPipeline(
+                    builder: geometry, worlds: worlds, dt: desc.dt, margin: options.contactMargin,
+                    linkFriction: linkFriction, device: device, contactPairBudget: collisionPairBudget)
+                Self.populateExternalContactMaterials(
+                    into: &model, builder: builder, options: options,
+                    contactBodyOfShape: pipeline.contactBodyOfShape,
+                    patchLeaves: pipeline.patchLeaves, linkFriction: linkFriction)
+                backend = .serial(
+                    try SteelResidentSolver(
+                        model: model, initialState: SteelState(model: model),
+                        producer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
+                        worldOrigins: Array(repeating: .zero, count: worlds), options: options,
+                        capacity: resolvedCapacity(for: model),
+                        configuration: resolvedConfiguration, failurePolicy: policy),
+                    contacts: steel_contacts(STEEL_CONTACTS_PIPELINE))
+                finalModel = model
+            }
+        } else if isCPU {
+            let cpuSim = try SteelCPUSimulation(
+                model: model, options: options, configuration: resolvedConfiguration,
+                capacity: resolvedCapacity(for: model), worlds: worlds, dt: desc.dt,
+                failurePolicy: policy, contacts: steel_contacts(STEEL_CONTACTS_BUILT_IN),
+                device: probedDevice)
+            backend = .cpu(cpuSim)
+            finalModel = cpuSim.model
+        } else {
+            let device = probedDevice!
+            backend = .serial(
+                try SteelResidentSolver(
+                    model: model, initialState: SteelState(model: model), options: options,
+                    capacity: resolvedCapacity(for: model), configuration: resolvedConfiguration,
+                    failurePolicy: policy, device: device),
+                contacts: steel_contacts(STEEL_CONTACTS_BUILT_IN))
+            finalModel = model
+        }
+        articulatedResponse = resolvedConfiguration.articulatedContactResponse
+        links = builder.links
+        shapeLinks = builder.shapes.map(\.link)
+        names = builder.names
+        self.metalDevice = probedDevice
+        self.model = finalModel
+        self.worlds = worlds
+        coordsPerWorld = finalModel.coordCount / worlds
+        dofsPerWorld = finalModel.dofCount / worlds
+        linksPerWorld = finalModel.bodyCount / worlds
+        dt = desc.dt
+    }
+
+    private static func resolveFailurePolicy(_ policy: steel_failure_policy) throws -> SteelResidentFailurePolicy {
+        switch policy {
+        case steel_failure_policy(STEEL_FAILURE_STRICT): return .strict
+        case steel_failure_policy(STEEL_FAILURE_ISOLATE): return .isolate
+        case steel_failure_policy(STEEL_FAILURE_AUTO_RESET): return .autoReset
+        default: throw SteelCError.invalid("unknown failure policy \(policy)")
+        }
+    }
+
+    private static func resolveSceneContactSource(_ contacts: steel_contacts) throws -> SceneContactSource {
+        switch contacts {
+        case steel_contacts(STEEL_CONTACTS_AUTO): return .automatic
+        case steel_contacts(STEEL_CONTACTS_BUILT_IN): return .builtIn
+        case steel_contacts(STEEL_CONTACTS_PIPELINE): return .producer
+        default: throw SteelCError.invalid("unknown contacts \(contacts)")
+        }
+    }
+
+    private static func resolveSerialContactsAndModel(
+        builder: SteelModelBuilder,
+        desc: steel_sim_desc,
+        worlds: Int,
+        mode: SteelSolveMode,
+        configuration: SteelSolverConfiguration,
+        collisionPairBudget: Int?
+    ) throws -> (model: SteelModel, usePipeline: Bool, configuration: SteelSolverConfiguration, linkFriction: [Float]?) {
         let obstacle = builder.builtInObstacle
         let hasCableLinks = builder.links.contains { $0.desc.joint_type == STEEL_JOINT_CABLE }
         let usePipeline: Bool
         switch desc.contacts {
-        case steel_contacts(STEEL_CONTACTS_AUTO): usePipeline = obstacle != nil || (hasCableLinks && builder.links.count > 48)
+        case steel_contacts(STEEL_CONTACTS_AUTO):
+            usePipeline = obstacle != nil || (hasCableLinks && builder.links.count > 48)
         case steel_contacts(STEEL_CONTACTS_BUILT_IN):
             if let obstacle {
                 throw SteelCError(
@@ -1303,8 +1260,10 @@ final class SteelSimulation {
                     "the built-in narrow phase cannot represent this model: \(obstacle); use the collision pipeline")
             }
             usePipeline = false
-        case steel_contacts(STEEL_CONTACTS_PIPELINE): usePipeline = true
-        default: throw SteelCError.invalid("unknown contacts \(desc.contacts)")
+        case steel_contacts(STEEL_CONTACTS_PIPELINE):
+            usePipeline = true
+        default:
+            throw SteelCError.invalid("unknown contacts \(desc.contacts)")
         }
         guard usePipeline || collisionPairBudget == nil else {
             throw SteelCError.invalid("collision_pair_budget requires the collision pipeline")
@@ -1320,71 +1279,67 @@ final class SteelSimulation {
             resolvedConfiguration = configuration
         }
         let linkFriction = try Self.applyWorldParameters(desc, to: &model)
-        let geometry = SteelCollisionGeometry(builder)
-        if usePipeline {
-            let pipeline = try SteelCollisionPipeline(
-                builder: geometry, worlds: worlds, dt: desc.dt, margin: options.contactMargin,
-                linkFriction: linkFriction, device: device, contactPairBudget: collisionPairBudget)
-            model.contactBodyOfShape = pipeline.contactBodyOfShape
-            model.contactPatchLeaves = pipeline.patchLeaves
-            model.setContactPatchLinkFriction(linkFriction)
-            if options.speculativeContactGapMax != nil || builder.groundContactGap != nil || builder.shapes.contains(where: { $0.contactGap != nil }) {
-                let fallback = options.contactMargin / 2
-                model.contactShapeGaps = builder.shapes.map { $0.contactGap ?? fallback }
-                if builder.ground.enabled { model.contactShapeGaps.append(builder.groundContactGap ?? fallback) }
-            }
-            model.setContactReductionMaterials(pipeline.contactBodyOfShape.indices.map { i in
-                guard builder.shapes.indices.contains(i) else { return SteelContactReductionMaterial() }
-                let s = builder.shapes[i]
-                return SteelContactReductionMaterial(friction: s.friction, restitution: s.restitution,
-                    angular: .init(s.angularFriction, dimension: s.contactDimension), adhesion: s.adhesion,
-                    torsionRadius: s.torsionRadius, generationGap: Double(s.contactGap ?? options.contactMargin / 2))
-            })
-            let groundAngular = SteelShapeAngularMaterial(builder.groundAngularFriction, dimension: builder.groundContactDimension)
-            for (i, s) in builder.shapes.enumerated() where s.contactDimension != nil {
-                model.externalAngularMaterial[i] = .init(s.angularFriction, dimension: s.contactDimension)
-            }
-            if builder.ground.enabled, builder.groundContactDimension != nil {
-                model.externalAngularMaterial[builder.shapes.count] = groundAngular
-            }
-            if builder.shapes.contains(where: { $0.angularFriction != .zero }) || builder.groundAngularFriction != .zero {
-                model.contactShapeAngularFriction = builder.shapes.map { SteelShapeAngularMaterial($0.angularFriction, dimension: $0.contactDimension).effective }
-                if builder.ground.enabled { model.contactShapeAngularFriction.append(groundAngular.effective) }
-            }
-            if builder.shapes.contains(where: { $0.torsionRadius != 0 }) || builder.groundTorsionRadius != 0 {
-                model.contactShapeTorsionRadius = builder.shapes.map(\.torsionRadius)
-                if builder.ground.enabled { model.contactShapeTorsionRadius.append(builder.groundTorsionRadius) }
-            }
-            if (builder.ground.enabled && builder.groundAdhesion > 0) || builder.shapes.contains(where: { $0.adhesion != 0 }) {
-                model.contactShapeAdhesion = builder.shapes.map { SIMD2($0.adhesion, $0.contactGap ?? options.contactMargin / 2) }
-                if builder.ground.enabled { model.contactShapeAdhesion.append(SIMD2(builder.groundAdhesion, builder.groundContactGap ?? options.contactMargin / 2)) }
-            }
-            let capacity = resolvedCapacity(for: model)
-            backend = .serial(
-                try SteelResidentSolver(
-                    model: model, initialState: SteelState(model: model),
-                    producer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
-                    worldOrigins: Array(repeating: .zero, count: worlds), options: options, capacity: capacity,
-                    configuration: resolvedConfiguration, failurePolicy: policy),
-                contacts: steel_contacts(STEEL_CONTACTS_PIPELINE))
-        } else {
-            let capacity = resolvedCapacity(for: model)
-            backend = .serial(
-                try SteelResidentSolver(
-                    model: model, initialState: SteelState(model: model), options: options,
-                    capacity: capacity, configuration: resolvedConfiguration,
-                    failurePolicy: policy, device: device), contacts: steel_contacts(STEEL_CONTACTS_BUILT_IN))
+        return (model, usePipeline, resolvedConfiguration, linkFriction)
+    }
+
+    private static func populateExternalContactMaterials(
+        into model: inout SteelModel,
+        builder: SteelModelBuilder,
+        options: SteelOptions,
+        contactBodyOfShape: [Int32],
+        patchLeaves: [SteelContactPatchLeaf],
+        linkFriction: [Float]?
+    ) {
+        model.contactBodyOfShape = contactBodyOfShape
+        model.contactPatchLeaves = patchLeaves
+        model.setContactPatchLinkFriction(linkFriction)
+        if options.speculativeContactGapMax != nil || builder.groundContactGap != nil
+            || builder.shapes.contains(where: { $0.contactGap != nil })
+        {
+            let fallback = options.contactMargin / 2
+            model.contactShapeGaps = builder.shapes.map { $0.contactGap ?? fallback }
+            if builder.ground.enabled { model.contactShapeGaps.append(builder.groundContactGap ?? fallback) }
         }
-        links = builder.links
-        shapeLinks = builder.shapes.map(\.link)
-        names = builder.names
-        self.metalDevice = device
-        self.model = model
-        self.worlds = worlds
-        coordsPerWorld = model.coordCount / worlds
-        dofsPerWorld = model.dofCount / worlds
-        linksPerWorld = model.bodyCount / worlds
-        dt = desc.dt
+        model.setContactReductionMaterials(contactBodyOfShape.indices.map { i in
+            guard builder.shapes.indices.contains(i) else { return SteelContactReductionMaterial() }
+            let s = builder.shapes[i]
+            return SteelContactReductionMaterial(
+                friction: s.friction, restitution: s.restitution,
+                angular: .init(s.angularFriction, dimension: s.contactDimension), adhesion: s.adhesion,
+                torsionRadius: s.torsionRadius,
+                generationGap: Double(s.contactGap ?? options.contactMargin / 2))
+        })
+        let groundAngular = SteelShapeAngularMaterial(
+            builder.groundAngularFriction, dimension: builder.groundContactDimension)
+        for (i, s) in builder.shapes.enumerated() where s.contactDimension != nil {
+            model.externalAngularMaterial[i] = .init(s.angularFriction, dimension: s.contactDimension)
+        }
+        if builder.ground.enabled, builder.groundContactDimension != nil {
+            model.externalAngularMaterial[builder.shapes.count] = groundAngular
+        }
+        if builder.shapes.contains(where: { $0.angularFriction != .zero })
+            || builder.groundAngularFriction != .zero
+        {
+            model.contactShapeAngularFriction = builder.shapes.map {
+                SteelShapeAngularMaterial($0.angularFriction, dimension: $0.contactDimension).effective
+            }
+            if builder.ground.enabled { model.contactShapeAngularFriction.append(groundAngular.effective) }
+        }
+        if builder.shapes.contains(where: { $0.torsionRadius != 0 }) || builder.groundTorsionRadius != 0 {
+            model.contactShapeTorsionRadius = builder.shapes.map(\.torsionRadius)
+            if builder.ground.enabled { model.contactShapeTorsionRadius.append(builder.groundTorsionRadius) }
+        }
+        if (builder.ground.enabled && builder.groundAdhesion > 0)
+            || builder.shapes.contains(where: { $0.adhesion != 0 })
+        {
+            model.contactShapeAdhesion = builder.shapes.map {
+                SIMD2($0.adhesion, $0.contactGap ?? options.contactMargin / 2)
+            }
+            if builder.ground.enabled {
+                model.contactShapeAdhesion.append(
+                    SIMD2(builder.groundAdhesion, builder.groundContactGap ?? options.contactMargin / 2))
+            }
+        }
     }
 
     /// Heterogeneous multi-model simulation constructor (`steel_sim_create_heterogeneous`).
@@ -1436,13 +1391,7 @@ final class SteelSimulation {
         options.iterations = Int(desc.iterations)
         options.velocityIterations = Int(desc.velocity_iterations)
         observables = options.observables
-        let policy: SteelResidentFailurePolicy
-        switch desc.failure_policy {
-        case steel_failure_policy(STEEL_FAILURE_STRICT): policy = .strict
-        case steel_failure_policy(STEEL_FAILURE_ISOLATE): policy = .isolate
-        case steel_failure_policy(STEEL_FAILURE_AUTO_RESET): policy = .autoReset
-        default: throw SteelCError.invalid("unknown failure policy \(desc.failure_policy)")
-        }
+        let policy = try Self.resolveFailurePolicy(desc.failure_policy)
         guard desc.collision_pair_budget == 0 else {
             throw SteelCError(
                 Int32(STEEL_ERROR_UNSUPPORTED),
@@ -1452,13 +1401,7 @@ final class SteelSimulation {
             throw SteelCError.invalid(
                 "link_mass_scale, link_friction and drive_gain_scale are not supported with steel_sim_create_heterogeneous")
         }
-        let contacts: SceneContactSource
-        switch desc.contacts {
-        case steel_contacts(STEEL_CONTACTS_AUTO): contacts = .automatic
-        case steel_contacts(STEEL_CONTACTS_BUILT_IN): contacts = .builtIn
-        case steel_contacts(STEEL_CONTACTS_PIPELINE): contacts = .producer
-        default: throw SteelCError.invalid("unknown contacts \(desc.contacts)")
-        }
+        let contacts = try Self.resolveSceneContactSource(desc.contacts)
         let configuration = SteelSolverConfiguration(solveMode: mode, articulatedContactResponse: response)
         switch desc.backend {
         case steel_backend(STEEL_BACKEND_AUTO), steel_backend(STEEL_BACKEND_METAL):
@@ -1705,23 +1648,7 @@ final class SteelSimulation {
                 let target = try cpu.rawView(id)
                 let bytes = target.shape.reduce(4, *)
                 guard bytes > 0 else { continue }
-                if source.buffer.storageMode == .shared {
-                    target.data.copyMemory(from: source.buffer.contents().advanced(by: source.offset), byteCount: bytes)
-                } else {
-                    guard let device = metalDevice,
-                          let staging = device.makeBuffer(length: bytes, options: .storageModeShared),
-                          let cmd = device.makeCommandQueue()?.makeCommandBuffer(),
-                          let blit = cmd.makeBlitCommandEncoder()
-                    else {
-                        throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot read bound device input")
-                    }
-                    blit.copy(from: source.buffer, sourceOffset: source.offset, to: staging, destinationOffset: 0, size: bytes)
-                    blit.endEncoding()
-                    cmd.commit()
-                    cmd.waitUntilCompleted()
-                    if let error = cmd.error { throw error }
-                    target.data.copyMemory(from: staging.contents(), byteCount: bytes)
-                }
+                try cpu.copyBoundInput(from: source.buffer, offset: source.offset, to: target.data, bytes: bytes)
             }
             let beforeSteps = cpu.substepCount
             defer {
@@ -2088,25 +2015,24 @@ final class SteelSimulation {
         guard (0..<linksPerWorld).contains(body), world.map({ (0..<worlds).contains($0) }) ?? true else {
             throw SteelCError.invalid("body or world is out of range")
         }
-        if let cpu {
-            let bodies = (world.map { [$0] } ?? Array(0..<worlds)).map { $0 * linksPerWorld + body }
-            let frames = bodies.map { principalFrames(update, body: $0) }
-            if frames.allSatisfy({ $0 == frames[0] }) {
-                try cpu.updateLinkFrames(bodies, frames[0])
-            } else {
-                for (b, frame) in zip(bodies, frames) { try cpu.updateLinkFrames([b], frame) }
-            }
-        } else if let colored {
+        if let colored {
             try colored.solver.updateLinkFrames(body, principalFrames(update, body: body), world: world)
+            return
+        }
+        // Authored worlds may differ in their principal frames; replicas share one edit.
+        let bodies = (world.map { [$0] } ?? Array(0..<worlds)).map { $0 * linksPerWorld + body }
+        let frames = bodies.map { principalFrames(update, body: $0) }
+        let apply: ([Int], SteelLinkFrameUpdate) throws -> Void
+        if let cpu {
+            apply = cpu.updateLinkFrames
         } else {
-            let bodies = (world.map { [$0] } ?? Array(0..<worlds)).map { $0 * linksPerWorld + body }
-            // Authored worlds may differ in their principal frames; replicas share one edit.
-            let frames = bodies.map { principalFrames(update, body: $0) }
-            if frames.allSatisfy({ $0 == frames[0] }) {
-                try resident.updateLinkFrames(bodies, frames[0])
-            } else {
-                for (b, frame) in zip(bodies, frames) { try resident.updateLinkFrames([b], frame) }
-            }
+            let target = try resident
+            apply = target.updateLinkFrames
+        }
+        if frames.allSatisfy({ $0 == frames[0] }) {
+            try apply(bodies, frames[0])
+        } else {
+            for (b, frame) in zip(bodies, frames) { try apply([b], frame) }
         }
     }
 
@@ -2146,26 +2072,19 @@ final class SteelSimulation {
             throw SteelCError.invalid("body or world is out of range")
         }
         let identity = Quat(real: 1, imag: .zero)
-        if let cpu {
-            let bodies = (world.map { [$0] } ?? Array(0..<worlds)).map { $0 * linksPerWorld + body }
-            let edited = try cpu.setBodyMassProperties(bodies, update)
-            invalidateEndpoints(in: bodies.map { $0 / linksPerWorld })
-            guard let frame = edited,
-                  !(principalRotation.isEmpty && frame.vector == identity.vector) else { return }
-            if principalRotation.isEmpty { principalRotation = Array(repeating: identity, count: worlds * linksPerWorld) }
-            let turned = bodies.filter { principalRotation[$0].vector != frame.vector }
-            for b in bodies { principalRotation[b] = frame }
-            if !turned.isEmpty { cpu.setLinkFrames(principalRotation) }
-            return
-        }
         if let colored {
             let frame = principalRotation.isEmpty ? identity : principalRotation[body]
             try colored.solver.setBodyMassProperties(body, update, principalRotation: frame, world: world)
             return
         }
         let bodies = (world.map { [$0] } ?? Array(0..<worlds)).map { $0 * linksPerWorld + body }
-        let frames = bodies.map { principalRotation.isEmpty ? identity : principalRotation[$0] }
-        let edited = try resident.setBodyMassProperties(bodies, update, principalRotations: frames)
+        let edited: Quat?
+        if let cpu {
+            edited = try cpu.setBodyMassProperties(bodies, update)
+        } else {
+            let frames = bodies.map { principalRotation.isEmpty ? identity : principalRotation[$0] }
+            edited = try resident.setBodyMassProperties(bodies, update, principalRotations: frames)
+        }
         // The edit clears the worlds' contact warm starts, and a turned frame their friction anchors,
         // so a reverse cursor must not carry impulse or anchor gradients across it.
         invalidateEndpoints(in: bodies.map { $0 / linksPerWorld })
@@ -2174,8 +2093,11 @@ final class SteelSimulation {
         if principalRotation.isEmpty { principalRotation = Array(repeating: identity, count: worlds * linksPerWorld) }
         let turned = bodies.filter { principalRotation[$0].vector != frame.vector }
         for b in bodies { principalRotation[b] = frame }
-        // body_rotation keeps reporting the authored link frame.
-        if !turned.isEmpty { try resident.setLinkFrames(principalRotation) }
+        // On Metal, body_rotation uses explicit linkFrames; on CPU, SteelRef::world_body_states
+        // already applies its updated authored_body_rotation.
+        if !turned.isEmpty, cpu == nil {
+            try resident.setLinkFrames(principalRotation)
+        }
     }
 
     private var currentGravity: [SIMD3<Float>] = []
@@ -2392,7 +2314,11 @@ final class SteelSimulation {
 
     // MARK: - Kernel Compilation
 
-    private func fallbackCompileReport(backend: steel_backend) -> steel_compile_report {
+    static func fallbackCompileReport(
+        backend: steel_backend,
+        dofsPerWorld: Int,
+        worlds: Int
+    ) -> steel_compile_report {
         var out = steel_compile_report()
         out.struct_size = UInt32(MemoryLayout<steel_compile_report>.size)
         out.strategy = steel_compile_strategy(STEEL_COMPILE_STRATEGY_FALLBACK_GENERAL)
@@ -2406,6 +2332,10 @@ final class SteelSimulation {
         out.injected = 0
         out.rolled_pgs = 0
         return out
+    }
+
+    private func fallbackCompileReport(backend: steel_backend) -> steel_compile_report {
+        Self.fallbackCompileReport(backend: backend, dofsPerWorld: dofsPerWorld, worlds: worlds)
     }
 
     func compile(options: steel_compile_options) throws -> steel_compile_report {
@@ -2463,6 +2393,7 @@ final class SteelSimulation {
         swiftOpts.bakeConfig.scheduleLiveRange = options.schedule_live_range != 0
         swiftOpts.verifyOnFirstBake = options.verify != 0
         swiftOpts.verifyTolerance = options.verify_tolerance
+        swiftOpts.verifySteps = Int(options.verify_steps)
         swiftOpts.verifyDT = dt
         swiftOpts.allowFallbackOnVerificationFailure = options.allow_fallback != 0
         if let dirPtr = options.cache_dir, dirPtr[0] != 0 {
@@ -2506,7 +2437,7 @@ final class SteelSimulation {
         out.verification_passed = (report.verificationPassed ?? false) ? 1 : 0
         out.max_error = report.verificationMaxError ?? 0
         out.injected = report.injected ? 1 : 0
-        out.rolled_pgs = (report.strategy == .fullStep1TPerWorld && report.injected && options.loop_rolled_pgs != 0) ? 1 : 0
+        out.rolled_pgs = (report.strategy == .fullStep1TPerWorld && report.injected && (report.stats?.loopCount ?? 0) > 0) ? 1 : 0
         return out
     }
 

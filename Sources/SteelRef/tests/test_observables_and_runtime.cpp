@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "steel_ref/core/types.hpp"
+#include "steel_ref/dynamics/dynamics_kernels.hpp"
 #include "steel_ref/math/algebra.hpp"
 #include "steel_ref/math/spatial.hpp"
 #include "steel_ref/runtime/observables.hpp"
@@ -1627,6 +1628,323 @@ void test_strict_vs_deferred_validation() {
     }
 }
 
+// ── Test 10: PR Review Regressions (P0.2, P0.4, P1.1, P1.5, P1.6, P1.7) ────
+
+void fused_writes_only_v_hat(
+    const ModelData& m, const Options& opt, const StateView& s, float dt,
+    int32_t art, Workspace& ws, void* /*user_ctx*/
+) {
+    stages::dispatch_fk_art(m, s.q, art, ws, nullptr);
+    stages::dispatch_inverse_dynamics_art(m, s, dt, art, ws, nullptr);
+    stages::dispatch_compute_tau_art(m, opt, s, dt, art, ws, nullptr);
+    stages::dispatch_mass_matrix_art(m, art, ws, nullptr);
+    stages::dispatch_factorize_art(m, opt, art, ws, nullptr);
+    predictor_art<float>(m, art, ws.L_ptr(art), ws.body_q.data(),
+                         ws.qd_work.data(), ws.tau.data(), ws.v_hat.data(), dt);
+    // Intentionally does NOT write ws.v_out or ws.v_snap!
+}
+
+void fused_writes_all_outputs(
+    const ModelData& m, const Options& opt, const StateView& s, float dt,
+    int32_t art, Workspace& ws, void* /*user_ctx*/
+) {
+    fused_writes_only_v_hat(m, opt, s, dt, art, ws, nullptr);
+    const int32_t d0 = m.art_dof_start[static_cast<size_t>(art)];
+    const int32_t nd = m.art_dof_count[static_cast<size_t>(art)];
+    for (int32_t d = 0; d < nd; ++d) {
+        const size_t idx = static_cast<size_t>(d0 + d);
+        ws.v_out[idx] = ws.v_hat[idx];
+        ws.v_snap[idx] = ws.v_hat[idx];
+    }
+}
+
+void buggy_fk_art_kernel(
+    const ModelData& m, const float* q, int32_t art, Workspace& ws, void* /*user_ctx*/
+) {
+    stages::dispatch_fk_art(m, q, art, ws, nullptr);
+    const int32_t j0 = m.art_joint_start[static_cast<size_t>(art)];
+    const int32_t b = m.joint_child[static_cast<size_t>(j0)];
+    ws.body_q[static_cast<size_t>(b)].pos.x += 0.25f;  // Deliberate mismatch!
+}
+
+void test_review_regressions_p0_and_p1() {
+    std::printf("Running test_review_regressions_p0_and_p1...\n");
+    const float dt = 1.0f / 120.0f;
+
+    // 1. P0.2: Heterogeneous world set_body_mass_properties local indexing & dynamics options hash
+    {
+        FreeBodySpec s0{}; s0.world = 0; s0.mass = 1.0f; s0.init_pos = Vec3f(0.0f, 0.0f, 1.0f);
+        FreeBodySpec s1{}; s1.world = 1; s1.mass = 2.0f; s1.init_pos = Vec3f(0.0f, 0.0f, 1.0f);
+        FreeBodySpec s2{}; s2.world = 1; s2.mass = 3.0f; s2.init_pos = Vec3f(1.0f, 0.0f, 1.0f);
+        FreeBodySpec s3{}; s3.world = 1; s3.mass = 4.0f; s3.init_pos = Vec3f(2.0f, 0.0f, 1.0f);
+        ModelData m = build_free_bodies_model({s0, s1, s2, s3}, 2, false, 0.8f);
+        RefSolver solver(m, Options{});
+        CHECK(solver.is_valid());
+
+        // World 1 spans global bodies [1, 4): local body 1 MUST target global body 2 (NOT global body 1!)
+        const float m_new = 9.0f;
+        CHECK(solver.set_body_mass_properties(1, 1, &m_new, nullptr, nullptr) == Status::Ok);
+        CHECK_NEAR(solver.model().body_mass[1], 2.0f, 1e-6);
+        CHECK_NEAR(solver.model().body_mass[2], 9.0f, 1e-6);
+        CHECK_NEAR(solver.model().body_mass[3], 4.0f, 1e-6);
+        // Local body 3 is OOB for world 1 (only 3 bodies in world 1)
+        CHECK(solver.set_body_mass_properties(1, 3, &m_new, nullptr, nullptr) == Status::InvalidArgument);
+        CHECK(solver.set_body_mass_properties(1, -1, &m_new, nullptr, nullptr) == Status::InvalidArgument);
+
+        // Dynamics options hash sensitivity
+        Options o0;
+        const uint64_t h0 = o0.compute_dynamics_options_hash();
+        Options o1 = o0; o1.fuse_joint_velocity_limits = !o0.fuse_joint_velocity_limits;
+        CHECK(o1.compute_dynamics_options_hash() != h0);
+        Options o2 = o0; o2.velocity_limit_activation_fraction = std::numeric_limits<float>::infinity();
+        CHECK(o2.compute_dynamics_options_hash() != h0);
+        Options o3 = o0; o3.closure_direct_solve = !o0.closure_direct_solve;
+        CHECK(o3.compute_dynamics_options_hash() != h0);
+    }
+
+    // 2. P0.4: Up-front CSR / capacity / options validation, set_options invalidation, non-identity joint_child
+    {
+        FreeBodySpec s0{}; s0.mass = 1.0f; s0.init_pos = Vec3f(0.0f, 0.0f, 1.0f);
+        ModelData base = build_free_bodies_model({s0}, 1, true, 0.8f);
+
+        // Negative capacities rejected before allocation
+        Capacity bad_cap;
+        bad_cap.max_rows_per_world = -1;
+        RefSolver s_cap(base, Options{}, bad_cap);
+        CHECK(!s_cap.is_valid());
+        CHECK(s_cap.init_status() == Status::InvalidArgument);
+
+        // Corrupt CSR (non-monotonic joint_qd_start) rejected before allocation
+        ModelData bad_csr = base;
+        bad_csr.joint_qd_start = {0, -1};
+        RefSolver s_csr(bad_csr, Options{});
+        CHECK(!s_csr.is_valid());
+        CHECK(s_csr.init_status() == Status::InvalidArgument);
+
+        // OOB joint_child rejected before allocation
+        ModelData bad_jc = base;
+        bad_jc.joint_child[0] = 5;
+        RefSolver s_jc(bad_jc, Options{});
+        CHECK(!s_jc.is_valid());
+        CHECK(s_jc.init_status() == Status::InvalidArgument);
+
+        // Invalid options (omega <= 0, cfm < 0, beta = NaN, iterations < 0) rejected
+        Options bad_opt;
+        bad_opt.omega = 0.0f;
+        RefSolver s_opt(base, bad_opt);
+        CHECK(!s_opt.is_valid());
+        CHECK(s_opt.init_status() == Status::InvalidArgument);
+
+        // set_options rejects invalid without mutating & invalidates mass matrix on mass_matrix_relative_load change
+        RefSolver good_solver(base, Options{});
+        CHECK(good_solver.is_valid());
+        OwnedState st(good_solver.model());
+        auto sv = st.view();
+        CHECK(good_solver.step(sv, dt) == Status::Ok);
+        CHECK(good_solver.workspace().mass_factor_dt > 0.0f);
+
+        Options invalid_opt = good_solver.options();
+        invalid_opt.cfm = -0.1f;
+        CHECK(good_solver.set_options(invalid_opt) == Status::InvalidArgument);
+        CHECK(good_solver.options().cfm >= 0.0f);  // Unchanged!
+
+        Options load_opt = good_solver.options();
+        load_opt.mass_matrix_relative_load = 1.0e-4f;
+        CHECK(good_solver.set_options(load_opt) == Status::Ok);
+        CHECK(good_solver.workspace().mass_factor_dt < 0.0f);  // Mass matrix invalidated!
+
+        // Non-identity joint_child permutation: joint 0 -> body 1, joint 1 -> body 0
+        FreeBodySpec pa{}; pa.mass = 1.0f; pa.init_pos = Vec3f(-1.0f, 0.0f, 0.5f);
+        FreeBodySpec pb{}; pb.mass = 2.0f; pb.init_pos = Vec3f(1.0f, 0.0f, 0.5f);
+        ModelData perm = build_free_bodies_model({pa, pb}, 1, true, 0.8f);
+        perm.joint_child = {1, 0};
+        RefSolver perm_solver(perm, Options{});
+        CHECK(perm_solver.is_valid());
+        CHECK(perm_solver.model().joint_of_body(0) == 1);
+        CHECK(perm_solver.model().joint_of_body(1) == 0);
+        CHECK(perm_solver.model().art_of_body(0) == 1);
+        CHECK(perm_solver.model().art_of_body(1) == 0);
+        OwnedState pst(perm_solver.model());
+        auto psv = pst.view();
+        CHECK(perm_solver.step(psv, dt) == Status::Ok);
+    }
+
+    // 3. P1.1 & P1.5: Snapshot preserves H, validates StateView, drops global external pairs across worlds,
+    //    and external contact stream rejects cross-world global shapes!
+    {
+        FreeBodySpec w0{}; w0.world = 0; w0.mass = 1.5f; w0.init_pos = Vec3f(0.0f, 0.0f, 0.25f);
+        FreeBodySpec w1{}; w1.world = 1; w1.mass = 1.5f; w1.init_pos = Vec3f(0.0f, 0.0f, 0.25f);
+        ModelData m = build_free_bodies_model({w0, w1}, 2, false, 0.8f);
+        m.contact_body_of_shape = {0, 1, -1};  // shape 0 -> body 0 (w0), shape 1 -> body 1 (w1), shape 2 -> static
+        m.contact_body_of_shape_is_global = true;
+
+        Options opt;
+        opt.contact_warmstart = true;
+        RefSolver solver(m, opt, Capacity{}, ContactStorageMode::ExternalOnly, ContactResponse::Immediate);
+        CHECK(solver.is_valid());
+        OwnedState st(solver.model());
+        auto sv = st.view();
+
+        // P1.5: Cross-world shape (world=1 referencing shape 0 owned by body 0 in world 0) rejected!
+        ContactRecord bad_rec{};
+        bad_rec.shape_a = 0;
+        bad_rec.shape_b = 2;
+        bad_rec.world_index = 1;
+        bad_rec.normal[2] = 1.0f;
+        bad_rec.friction = 0.5f;
+        ContactMaterial bad_mat{0.0f, 0.5f};
+        ContactStreamView bad_stream{&bad_rec, &bad_mat, 1, 1};
+        CHECK(solver.step_with_contacts(sv, bad_stream, dt) == Status::InvalidArgument);
+
+        // Valid external contact in world 0 populates external_pair_identity & H
+        ContactRecord ok_rec{};
+        ok_rec.shape_a = 0;
+        ok_rec.shape_b = 2;
+        ok_rec.world_index = 0;
+        ok_rec.point_a[2] = 0.0f;
+        ok_rec.point_b[2] = 0.05f;
+        ok_rec.normal[2] = 1.0f;
+        ok_rec.friction = 0.8f;
+        ContactMaterial ok_mat{0.0f, 0.8f};
+        ContactStreamView ok_stream{&ok_rec, &ok_mat, 1, 1};
+        CHECK(solver.step_with_contacts(sv, ok_stream, dt) == Status::Ok);
+        CHECK(!solver.workspace().external_pair_identity.empty());
+
+        // Invalid StateView rejected by snapshot, restore, branch, world_body_states
+        StateView bad_sv = sv;
+        bad_sv.coord_count = 1;
+        CHECK(solver.snapshot(bad_sv, nullptr, 0).world_ids.empty());
+        CHECK(solver.world_body_states(bad_sv).empty());
+        const WorldSnapshot good_snap = solver.snapshot(sv, nullptr, 0);
+        CHECK(!good_snap.world_ids.empty());
+        CHECK(good_snap.H.size() == 2u && !good_snap.H[0].empty());
+        CHECK(solver.restore(good_snap, bad_sv, nullptr, 0) == Status::InvalidArgument);
+        const int32_t t1 = 1;
+        CHECK(solver.branch(bad_sv, 0, &t1, 1) == Status::InvalidArgument);
+
+        // Corrupt H, restore -> H restored verbatim!
+        const std::vector<float> H_saved = solver.workspace().H;
+        std::fill(solver.workspace().H.begin(), solver.workspace().H.end(), -999.0f);
+        CHECK(solver.restore(good_snap, sv, nullptr, 0) == Status::Ok);
+        CHECK(solver.workspace().H == H_saved);
+
+        // Branch world 0 -> world 1 with global shape map: world 1 must NOT receive world 0's global shape pair!
+        CHECK(solver.branch(sv, 0, &t1, 1) == Status::Ok);
+        for (const auto& kv : solver.workspace().external_pair_identity) {
+            CHECK(kv.first.world != 1);
+        }
+
+        // P1.6: clear_contact_history_touching_bodies (triggered via set_body_active) clears external warm_contact_normals
+        const int32_t ext_id = solver.workspace().external_pair_identity.begin()->second;
+        const size_t nbase = static_cast<size_t>(ext_id) * static_cast<size_t>(WarmLayout::kContactsPerPair);
+        solver.workspace().warm_contact_normals[nbase] = Vec3f(0.0f, 0.0f, 1.0f);
+        CHECK(solver.set_body_active(0, false) == Status::Ok);
+        CHECK_NEAR(length(solver.workspace().warm_contact_normals[nbase]), 0.0f, 1e-7);
+
+        // P1.6: update_body_motion skips inactive articulations
+        solver.workspace().body_v[0] = SpatialVecf(Vec3f(7.0f, 0.0f, 0.0f), Vec3f::zero());
+        st.qd[0] = 1.0f;
+        solver.update_body_motion(sv);
+        CHECK_NEAR(solver.workspace().body_v[0].lin.x, 7.0f, 1e-6);  // Untouched while inactive!
+
+        // P1.6: update_link_frames clears carried_valid and contact history on touched articulation
+        CHECK(solver.set_body_active(0, true) == Status::Ok);
+        solver.workspace().carried_valid.assign(2u, 1u);
+        solver.workspace().warm_contact_normals[nbase] = Vec3f(0.0f, 1.0f, 0.0f);
+        const int32_t b0 = 0;
+        const Transformf new_xp(Vec3f(0.0f, 0.0f, 0.1f), Quatf::identity());
+        CHECK(solver.update_link_frames(&b0, 1, &new_xp, nullptr) == Status::Ok);
+        CHECK(solver.workspace().carried_valid[0] == 0u);
+        CHECK(solver.workspace().carried_valid[1] == 1u);
+        CHECK_NEAR(length(solver.workspace().warm_contact_normals[nbase]), 0.0f, 1e-7);
+    }
+
+    // 4. P1.7: all_active_fused v_out/v_snap copy, run_fused_articulations verifier check,
+    //    and hybrid any_fused unhandled articulation verifier check!
+    {
+        FreeBodySpec s0{}; s0.mass = 1.0f; s0.init_pos = Vec3f(0.0f, 0.0f, 2.0f);
+        FreeBodySpec s1{}; s1.mass = 2.0f; s1.init_pos = Vec3f(1.0f, 0.0f, 2.0f);
+        ModelData m = build_free_bodies_model({s0, s1}, 1, false, 0.8f);
+        m.finalize_integrated();
+
+        // 4a. all_active_fused with verifier OFF copies v_hat -> v_out/v_snap even if kernel only wrote v_hat
+        {
+            SpecializationRegistry reg;
+            ArticulationKernelSet ks{};
+            ks.fused_prepare = &fused_writes_only_v_hat;
+            ks.expected_morphology_hash = m.art_morphology_hash[0];
+            ks.expected_options_hash = Options{}.compute_dynamics_options_hash();
+            reg.register_articulation(0, ks);
+            ks.expected_morphology_hash = m.art_morphology_hash[1];
+            reg.register_articulation(1, ks);
+
+            RefSolver solver(m, Options{}, Capacity{}, ContactStorageMode::Compatible,
+                             ContactResponse::Immediate, &reg);
+            OwnedState st(solver.model());
+            auto sv = st.view();
+            CHECK(solver.step(sv, dt) == Status::Ok);
+            CHECK_NEAR(st.qd[2], -9.81f * dt, 1e-4);
+            CHECK_NEAR(st.qd[8], -9.81f * dt, 1e-4);
+        }
+
+        // 4b. run_fused_articulations with verifier ON catches kernel that fails to update v_out/v_snap!
+        {
+            SpecializationRegistry reg;
+            std::vector<VerificationReport> reports;
+            reg.verifier.enabled = true;
+            reg.verifier.abort_on_failure = true;
+            reg.verifier.reports = &reports;
+
+            ArticulationKernelSet ks{};
+            ks.fused_prepare = &fused_writes_only_v_hat;
+            ks.expected_morphology_hash = m.art_morphology_hash[0];
+            ks.expected_options_hash = Options{}.compute_dynamics_options_hash();
+            reg.register_articulation(0, ks);
+
+            RefSolver solver(m, Options{}, Capacity{}, ContactStorageMode::Compatible,
+                             ContactResponse::Immediate, &reg);
+            OwnedState st(solver.model());
+            auto sv = st.view();
+            CHECK(solver.step(sv, dt) == Status::InternalError);
+            CHECK(!reports.empty() && !reports.back().passed);
+        }
+
+        // 4c. Hybrid any_fused: art 0 uses valid fused_prepare, art 1 uses buggy fk -> verifier catches art 1!
+        {
+            SpecializationRegistry reg;
+            std::vector<VerificationReport> reports;
+            reg.verifier.enabled = true;
+            reg.verifier.abort_on_failure = true;
+            reg.verifier.reports = &reports;
+
+            ArticulationKernelSet ks0{};
+            ks0.fused_prepare = &fused_writes_all_outputs;
+            ks0.expected_morphology_hash = m.art_morphology_hash[0];
+            ks0.expected_options_hash = Options{}.compute_dynamics_options_hash();
+            reg.register_articulation(0, ks0);
+
+            ArticulationKernelSet ks1{};
+            ks1.fk = &buggy_fk_art_kernel;
+            ks1.expected_morphology_hash = m.art_morphology_hash[1];
+            ks1.expected_options_hash = Options{}.compute_dynamics_options_hash();
+            reg.register_articulation(1, ks1);
+
+            RefSolver solver(m, Options{}, Capacity{}, ContactStorageMode::Compatible,
+                             ContactResponse::Immediate, &reg);
+            OwnedState st(solver.model());
+            auto sv = st.view();
+            CHECK(solver.step(sv, dt) == Status::InternalError);
+            bool found_art1_fail = false;
+            for (const auto& r : reports) {
+                if (r.articulation == 1 && r.stage == StageId::ForwardKinematics && !r.passed) {
+                    found_art1_fail = true;
+                }
+            }
+            CHECK(found_art1_fail);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1639,6 +1957,7 @@ int main() {
     test_snapshot_restore_and_branch();
     test_debug_snapshot_and_point_spring();
     test_strict_vs_deferred_validation();
+    test_review_regressions_p0_and_p1();
 
     std::printf("test_observables_and_runtime: %d checks passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

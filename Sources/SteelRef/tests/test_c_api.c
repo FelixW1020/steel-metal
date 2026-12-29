@@ -612,11 +612,11 @@ static void test_full_c_api_with_closure_and_mimic(void) {
     CHECK_NEAR(L0[2] * L0[0], H0[2], 1e-4f);
     CHECK_NEAR(L0[2] * L0[2] + L0[3] * L0[3], H0[3], 1e-4f);
 
-    /* Zero-copy row view */
-    steel_ref_row_view rv0;
-    CHECK(steel_ref_get_row_view(solver, 0, &rv0) == STEEL_REF_OK);
-    CHECK(rv0.count > 0);
-    CHECK(rv0.J != NULL && rv0.Y != NULL && rv0.diag != NULL && rv0.lambda != NULL);
+    /* Mutable row view */
+    steel_ref_row_view_mut rv0;
+    CHECK(steel_ref_get_row_view_mut(solver, 0, &rv0) == STEEL_REF_OK);
+    CHECK(rv0.count_ptr != NULL && *rv0.count_ptr > 0);
+    CHECK(rv0.J != NULL && rv0.Y != NULL && rv0.diag != NULL && rv0.lambda != NULL && rv0.type != NULL);
 
     /* Contact forces, body awake, timings, world body states, debug snapshot */
     int32_t cf_count = 0;
@@ -645,7 +645,7 @@ static void test_full_c_api_with_closure_and_mimic(void) {
     steel_ref_debug_snapshot_view dview;
     steel_ref_debug_snapshot* dsnap = steel_ref_debug_snapshot_capture(solver, &sv, 0, &dview);
     CHECK(dsnap != NULL);
-    CHECK(dview.row_count == rv0.count && dview.dof_count == 8);
+    CHECK(dview.row_count == *rv0.count_ptr && dview.dof_count == 8);
     CHECK(dview.jacobian != NULL && dview.response != NULL && dview.diagonal != NULL);
     steel_ref_debug_snapshot_destroy(dsnap);
 
@@ -1111,84 +1111,12 @@ static void test_c_api_body_parent_forces_and_tools(void) {
         CHECK(steel_ref_tape_emit_metal_world_step(NULL, "neg", 9, 8, true, NULL, 0) == 0u);
         steel_ref_tape_destroy(wstep);
 
-        /* Standalone world dynamics trace & Metal emitter */
-        steel_ref_tape* wdyn = steel_ref_trace_solver_world_dynamics(c_solver, 0, &bcfg);
-        CHECK(wdyn != NULL);
-        if (wdyn != NULL) {
-            steel_ref_tape_stats wdst;
-            steel_ref_tape_get_stats(wdyn, &wdst);
-            CHECK(wdst.total_nodes > 0u);
-            /* World 0 has 2-DOF chain (3 lnz) + 6-DOF free box (21 lnz) = 24 lnz */
-            size_t wdyn_len = steel_ref_tape_emit_metal_world_dynamics(wdyn, "c_wdyn", 9, 8, 3, 24, true, NULL, 0);
-            CHECK(wdyn_len > 200u);
-            char* wdyn_buf = (char*)malloc(wdyn_len + 1u);
-            CHECK(wdyn_buf != NULL);
-            if (wdyn_buf != NULL) {
-                size_t wdyn_written = steel_ref_tape_emit_metal_world_dynamics(
-                    wdyn, "c_wdyn", 9, 8, 3, 24, true, wdyn_buf, wdyn_len + 1u);
-                CHECK(wdyn_written == wdyn_len);
-                CHECK(wdyn_buf[wdyn_len] == '\0');
-                CHECK(strstr(wdyn_buf, "c_wdyn_dynamics_aos") != NULL);
-                CHECK(strstr(wdyn_buf, "c_wdyn_dynamics_soa") != NULL);
-                free(wdyn_buf);
-            }
-            /* Negative dimension guards on metal world dynamics emitter */
-            CHECK(steel_ref_tape_emit_metal_world_dynamics(wdyn, "neg", -1, 8, 3, 24, true, NULL, 0) == 0u);
-            CHECK(steel_ref_tape_emit_metal_world_dynamics(wdyn, "neg", 9, -1, 3, 24, true, NULL, 0) == 0u);
-            CHECK(steel_ref_tape_emit_metal_world_dynamics(wdyn, "neg", 9, 8, -1, 24, true, NULL, 0) == 0u);
-            CHECK(steel_ref_tape_emit_metal_world_dynamics(wdyn, "neg", 9, 8, 3, -1, true, NULL, 0) == 0u);
-            CHECK(steel_ref_tape_emit_metal_world_dynamics(NULL, "neg", 9, 8, 3, 24, true, NULL, 0) == 0u);
-            steel_ref_tape_destroy(wdyn);
-        }
-
-        steel_ref_solver_dynamics_trace* sdyn = steel_ref_trace_solver_world_dynamics_layout(c_solver, 0, &bcfg);
-        CHECK(sdyn != NULL);
-        steel_ref_tape_stats dst;
-        steel_ref_solver_dynamics_trace_stats(sdyn, &dst);
-        CHECK(dst.total_nodes > 0u);
-        size_t dyn_msl_len = steel_ref_solver_dynamics_trace_emit_metal(sdyn, "c_sdyn", NULL, 0);
-        CHECK(dyn_msl_len > 200u);
-        steel_ref_solver_dynamics_trace_destroy(sdyn);
-
-        steel_ref_staged_dynamics* staged = steel_ref_trace_solver_world_staged_dynamics(c_solver, 0, &bcfg);
-        CHECK(staged != NULL);
-        steel_ref_tape_stats s0, s1;
-        int32_t hnz = 0, lnz = 0;
-        steel_ref_staged_dynamics_stats(staged, &s0, &s1, &hnz, &lnz);
-        CHECK(hnz > 0 && hnz == lnz);
-        CHECK(s0.total_nodes > 0u && s1.total_nodes > 0u);
-        size_t stg_msl_len = steel_ref_staged_dynamics_emit_metal(staged, "c_stg", true, NULL, 0);
-        CHECK(stg_msl_len > 200u);
-        steel_ref_staged_dynamics_destroy(staged);
-
-        /* Null / OOB / ineligible guards across C ABI */
+        /* Null / OOB guards across C ABI */
         CHECK(steel_ref_solver_world_compilation_hash(NULL, 0, &bcfg) == 0ULL);
         CHECK(steel_ref_solver_world_compilation_hash(c_solver, -1, &bcfg) == 0ULL);
         CHECK(steel_ref_solver_world_compilation_hash(c_solver, 999, &bcfg) == 0ULL);
         CHECK(steel_ref_trace_solver_world_full_step(c_solver, -1, &bcfg) == NULL);
         CHECK(steel_ref_trace_solver_world_full_step(c_solver, 999, &bcfg) == NULL);
-        CHECK(steel_ref_trace_solver_world_dynamics(c_solver, -1, &bcfg) == NULL);
-        CHECK(steel_ref_trace_solver_world_dynamics(c_solver, 999, &bcfg) == NULL);
-        CHECK(steel_ref_trace_solver_world_dynamics_layout(c_solver, -1, &bcfg) == NULL);
-        CHECK(steel_ref_trace_solver_world_dynamics_layout(c_solver, 999, &bcfg) == NULL);
-        CHECK(steel_ref_trace_solver_world_staged_dynamics(c_solver, -1, &bcfg) == NULL);
-        CHECK(steel_ref_trace_solver_world_staged_dynamics(c_solver, 999, &bcfg) == NULL);
-
-        /* Dynamic mask != 0 cleanly returns NULL for layout & staged traces */
-        bcfg.dynamic_mask = STEEL_REF_BAKE_DYNAMIC_MASS_INERTIA;
-        CHECK(steel_ref_trace_solver_world_dynamics_layout(c_solver, 0, &bcfg) == NULL);
-        CHECK(steel_ref_trace_solver_world_staged_dynamics(c_solver, 0, &bcfg) == NULL);
-
-        /* steel_ref_staged_dynamics_stats(NULL, ...) zeroes all out-params */
-        s0.total_nodes = 123u;
-        s1.total_nodes = 456u;
-        hnz = 77;
-        lnz = 88;
-        steel_ref_staged_dynamics_stats(NULL, &s0, &s1, &hnz, &lnz);
-        CHECK(s0.total_nodes == 0u);
-        CHECK(s1.total_nodes == 0u);
-        CHECK(hnz == 0);
-        CHECK(lnz == 0);
 
         steel_ref_solver_destroy(c_solver);
     }
@@ -1238,11 +1166,198 @@ static void test_c_api_body_parent_forces_and_tools(void) {
     steel_ref_model_destroy(m);
 }
 
+/* ── C99 Review Regression Tests (P0.1-P0.5, P1.2, P2) ─────────────────── */
+
+static void test_c_api_review_regressions(void) {
+    printf("Running test_c_api_review_regressions...\n");
+
+    /* P0.1: MeshSDF C API validation */
+    {
+        float coarse_8[8] = {0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f};
+        steel_ref_vec3 verts[3] = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+        uint32_t tris_ok[3] = {0u, 1u, 2u};
+        uint32_t tris_oob[3] = {0u, 1u, 9u};
+        uint32_t bad_brick_table[1] = {0u}; /* brick_distances is empty -> OOB */
+        int32_t dims[3] = {2, 2, 2};
+        int32_t zero_brick_dims[3] = {0, 0, 0};
+        int32_t one_brick_dims[3] = {1, 1, 1};
+        int32_t coarse_dims[3] = {2, 2, 2};
+
+        /* Valid minimal MeshSDF */
+        steel_ref_col_mesh_sdf* valid_sdf = steel_ref_col_mesh_sdf_create(
+            v3(0.5f, 0.5f, 0.5f), v3(1.0f, 1.0f, 1.0f), v3(0.0f, 0.0f, 0.0f),
+            1.0f, v3(1.0f, 1.0f, 1.0f), dims, zero_brick_dims, coarse_dims,
+            coarse_8, 8u, NULL, 0u, NULL, 0u, verts, 3u, tris_ok, 3u, NULL, 0u, NULL, 0u);
+        CHECK(valid_sdf != NULL);
+        steel_ref_col_mesh_sdf_destroy(valid_sdf);
+
+        /* Non-positive cell size rejected */
+        CHECK(steel_ref_col_mesh_sdf_create(
+                  v3(0.5f, 0.5f, 0.5f), v3(1.0f, 1.0f, 1.0f), v3(0.0f, 0.0f, 0.0f),
+                  1.0f, v3(0.0f, 1.0f, 1.0f), dims, zero_brick_dims, coarse_dims,
+                  coarse_8, 8u, NULL, 0u, NULL, 0u, verts, 3u, tris_ok, 3u, NULL, 0u, NULL, 0u) == NULL);
+
+        /* Truncated coarse distances rejected */
+        CHECK(steel_ref_col_mesh_sdf_create(
+                  v3(0.5f, 0.5f, 0.5f), v3(1.0f, 1.0f, 1.0f), v3(0.0f, 0.0f, 0.0f),
+                  1.0f, v3(1.0f, 1.0f, 1.0f), dims, zero_brick_dims, coarse_dims,
+                  coarse_8, 4u, NULL, 0u, NULL, 0u, verts, 3u, tris_ok, 3u, NULL, 0u, NULL, 0u) == NULL);
+
+        /* OOB triangle vertex index rejected */
+        CHECK(steel_ref_col_mesh_sdf_create(
+                  v3(0.5f, 0.5f, 0.5f), v3(1.0f, 1.0f, 1.0f), v3(0.0f, 0.0f, 0.0f),
+                  1.0f, v3(1.0f, 1.0f, 1.0f), dims, zero_brick_dims, coarse_dims,
+                  coarse_8, 8u, NULL, 0u, NULL, 0u, verts, 3u, tris_oob, 3u, NULL, 0u, NULL, 0u) == NULL);
+
+        /* OOB brick_id rejected */
+        CHECK(steel_ref_col_mesh_sdf_create(
+                  v3(0.5f, 0.5f, 0.5f), v3(1.0f, 1.0f, 1.0f), v3(0.0f, 0.0f, 0.0f),
+                  1.0f, v3(1.0f, 1.0f, 1.0f), dims, one_brick_dims, coarse_dims,
+                  coarse_8, 8u, bad_brick_table, 1u, NULL, 0u, verts, 3u, tris_ok, 3u, NULL, 0u, NULL, 0u) == NULL);
+    }
+
+    /* P1.2: Collision shape-pair hook re-registration and NULL unregister */
+    {
+        steel_ref_registry* reg = steel_ref_registry_create();
+        CHECK(reg != NULL);
+        custom_sphere_ctx ctx1 = {0, 0.0f};
+        custom_sphere_ctx ctx2 = {0, 0.0f};
+        CHECK(steel_ref_col_registry_register_shape_pair(
+                  reg, STEEL_REF_COL_SHAPE_SPHERE, STEEL_REF_COL_SHAPE_SPHERE,
+                  c_sphere_sphere_hook, &ctx1, "h1") == STEEL_REF_OK);
+        CHECK(steel_ref_col_registry_register_shape_pair(
+                  reg, STEEL_REF_COL_SHAPE_SPHERE, STEEL_REF_COL_SHAPE_SPHERE,
+                  c_sphere_sphere_hook, &ctx2, "h2") == STEEL_REF_OK);
+        /* Unregister via NULL fn */
+        CHECK(steel_ref_col_registry_register_shape_pair(
+                  reg, STEEL_REF_COL_SHAPE_SPHERE, STEEL_REF_COL_SHAPE_SPHERE,
+                  NULL, NULL, NULL) == STEEL_REF_OK);
+        steel_ref_registry_destroy(reg);
+    }
+
+    /* P0.2, P0.3, P0.4, P2: Authored rotations, joint frames, out-of-order closures, input validation */
+    {
+        steel_ref_model* m = build_two_world_model(false, false);
+        CHECK(m != NULL);
+
+        /* P2: (NULL, count > 0) rejected across model setters */
+        CHECK(steel_ref_model_set_exclusions(m, NULL, 1, NULL, 0, false) == STEEL_REF_INVALID_ARGUMENT);
+        CHECK(steel_ref_model_set_contact_shape_map(m, NULL, 1, false, NULL, 0, NULL, 0, NULL, 0, -1)
+              == STEEL_REF_INVALID_ARGUMENT);
+        CHECK(steel_ref_model_set_contact_shape_materials(m, NULL, 1, NULL, 0, NULL, 0, NULL, 0)
+              == STEEL_REF_INVALID_ARGUMENT);
+        CHECK(steel_ref_model_set_initial_state(m, NULL, 18, NULL, NULL, NULL, 16)
+              == STEEL_REF_INVALID_ARGUMENT);
+        CHECK(steel_ref_model_add_kinematic_rotation(m, -1, xf_id(), v3(0.0f, 0.0f, 1.0f), NULL, 1)
+              == STEEL_REF_INVALID_ARGUMENT);
+
+        /* P2: shape_indices bounds check in add_kinematic_rotation */
+        int32_t bad_neg = -1;
+        int32_t bad_huge = 2000000;
+        CHECK(steel_ref_model_add_kinematic_rotation(m, -1, xf_id(), v3(0.0f, 0.0f, 1.0f), &bad_neg, 1)
+              == STEEL_REF_INVALID_ARGUMENT);
+        CHECK(steel_ref_model_add_kinematic_rotation(m, -1, xf_id(), v3(0.0f, 0.0f, 1.0f), &bad_huge, 1)
+              == STEEL_REF_INVALID_ARGUMENT);
+
+        /* P2: set_contact_shape_materials(..., NULL, 0, ...) clears previous vectors */
+        float gaps[2] = {0.01f, 0.02f};
+        CHECK(steel_ref_model_set_contact_shape_materials(m, gaps, 2, NULL, 0, NULL, 0, NULL, 0) == STEEL_REF_OK);
+        CHECK(steel_ref_model_set_contact_shape_materials(m, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == STEEL_REF_OK);
+
+        /* P0.2: steel_ref_model_set_authored_body_rotations validation + normalization */
+        float bad_zero_rot[24];
+        memset(bad_zero_rot, 0, sizeof(bad_zero_rot));
+        CHECK(steel_ref_model_set_authored_body_rotations(m, bad_zero_rot, 6) == STEEL_REF_INVALID_ARGUMENT);
+        CHECK(steel_ref_model_set_authored_body_rotations(m, bad_zero_rot, 5) == STEEL_REF_INVALID_ARGUMENT);
+        float good_rot[24];
+        for (int b = 0; b < 6; ++b) {
+            good_rot[b * 4 + 0] = 0.0f;
+            good_rot[b * 4 + 1] = 0.0f;
+            good_rot[b * 4 + 2] = 0.0f;
+            good_rot[b * 4 + 3] = 2.0f; /* non-unit; must be normalized */
+        }
+        CHECK(steel_ref_model_set_authored_body_rotations(m, good_rot, 6) == STEEL_REF_OK);
+
+        /* P0.3: Out-of-order closures (world 1 first, then world 0) keep valid CSR */
+        CHECK(steel_ref_model_add_closure(
+                  m, 1, -1, 5, v3(1.5f, 0.0f, 0.25f), v3(0.0f, 0.0f, 0.0f),
+                  q_id(), 0, true, v3(0.0f, 0.0f, 0.0f), v3(0.0f, 0.0f, 0.0f),
+                  0.0f, 0.0f, HUGE_VALF, 0, 0) == STEEL_REF_OK);
+        CHECK(steel_ref_model_add_closure(
+                  m, 0, -1, 2, v3(1.5f, 0.0f, 0.25f), v3(0.0f, 0.0f, 0.0f),
+                  q_id(), 0, true, v3(0.0f, 0.0f, 0.0f), v3(0.0f, 0.0f, 0.0f),
+                  0.0f, 0.0f, HUGE_VALF, 0, 0) == STEEL_REF_OK);
+
+        /* P0.4: Invalid capacity & options rejected at solver_create */
+        steel_ref_solver_config cfg;
+        steel_ref_solver_config_init(&cfg);
+        steel_ref_error err;
+        steel_ref_error_clear(&err);
+
+        cfg.capacity.max_rows_per_world = -5;
+        CHECK(steel_ref_solver_create(m, &cfg, &err) == NULL);
+        CHECK(err.code == STEEL_REF_INVALID_ARGUMENT);
+        steel_ref_solver_config_init(&cfg);
+
+        cfg.options.omega = 0.0f;
+        CHECK(steel_ref_solver_create(m, &cfg, &err) == NULL);
+        CHECK(err.code == STEEL_REF_INVALID_ARGUMENT);
+        steel_ref_solver_config_init(&cfg);
+
+        steel_ref_solver* solver = steel_ref_solver_create(m, &cfg, &err);
+        CHECK(solver != NULL);
+
+        /* P0.4: steel_ref_solver_set_options rejects invalid options without mutating */
+        steel_ref_options bad_opt;
+        steel_ref_options_init(&bad_opt);
+        bad_opt.cfm = -1.0f;
+        CHECK(steel_ref_solver_set_options(solver, &bad_opt) == STEEL_REF_INVALID_ARGUMENT);
+
+        /* Verify normalized authored rotation readback */
+        steel_ref_quat ar;
+        CHECK(steel_ref_get_body_mass_properties(solver, 0, NULL, NULL, NULL, &ar) == STEEL_REF_OK);
+        CHECK_NEAR(ar.w, 1.0f, 1e-6);
+
+        /* P0.2: steel_ref_get_joint_frames reflects rotated principal axes after set_body_mass_properties */
+        steel_ref_transform xp_before[6], xc_before[6];
+        steel_ref_transform xp_after[6], xc_after[6];
+        CHECK(steel_ref_get_joint_frames(solver, xp_before, xc_before, 5) == STEEL_REF_INVALID_ARGUMENT);
+        CHECK(steel_ref_get_joint_frames(solver, xp_before, xc_before, 6) == STEEL_REF_OK);
+        const float off_diag_inertia[9] = {
+            0.20f, 0.05f, 0.00f,
+            0.05f, 0.12f, 0.00f,
+            0.00f, 0.00f, 0.08f
+        };
+        /* Body 0 in world 0 (sphere) has an off-diagonal inertia -> principal frame turns, updating xc[0] and xp[1] */
+        CHECK(steel_ref_set_body_mass_properties(solver, 0, 0, NULL, NULL, off_diag_inertia) == STEEL_REF_OK);
+        CHECK(steel_ref_get_joint_frames(solver, xp_after, xc_after, 6) == STEEL_REF_OK);
+        float rot_diff = fabsf(xc_after[0].rot.z - xc_before[0].rot.z) + fabsf(xp_after[1].rot.z - xp_before[1].rot.z);
+        CHECK(rot_diff > 0.05f);
+
+        /* Step solver with out-of-order closures cleanly */
+        double t = 0.0;
+        float q[18], qd[16], tp[16], tv[16], at[16];
+        memset(q, 0, sizeof(q));
+        memset(qd, 0, sizeof(qd));
+        memset(tp, 0, sizeof(tp));
+        memset(tv, 0, sizeof(tv));
+        memset(at, 0, sizeof(at));
+        q[2] = 1.5f;  q[4] = 0.25f; q[8] = 1.0f;
+        q[11] = 1.5f; q[13] = 0.25f; q[17] = 1.0f;
+        steel_ref_state_view sv = {&t, q, qd, tp, tv, at, NULL, 18, 16, 0};
+        CHECK(steel_ref_step(solver, &sv, 1.0f / 120.0f, true, &err) == STEEL_REF_OK);
+
+        steel_ref_solver_destroy(solver);
+        steel_ref_model_destroy(m);
+    }
+}
+
 int main(void) {
     test_c_collision_producer_convex_and_reduction();
     test_full_c_api_with_closure_and_mimic();
     test_shared_registry_and_p1_3_alignment_ubsan();
     test_c_api_body_parent_forces_and_tools();
+    test_c_api_review_regressions();
     printf("test_c_api: %d checks passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

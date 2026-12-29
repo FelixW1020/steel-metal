@@ -13,6 +13,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 // ── Shared C Handle Definitions (used by solver_c_api, solver_internal_c_api, and SteelRefTools)
 
@@ -22,6 +23,15 @@ struct steel_ref_model {
 
 struct steel_ref_solver {
     std::unique_ptr<steel_ref::RefSolver> impl;
+    // Mutable C-ABI mirror buffers populated on demand so C pointer getters
+    // never reinterpret_cast across distinct C++ and C struct types.
+    mutable std::vector<steel_ref_contact_force> c_contact_forces;
+    mutable std::vector<steel_ref_spatial_force> c_body_parent_forces;
+    mutable std::vector<steel_ref_transform> c_body_q;
+    mutable std::vector<steel_ref_vec3> c_body_com_world;
+    mutable std::vector<steel_ref_vec3> c_art_origin;
+    mutable std::vector<float> c_body_v;
+    mutable std::vector<float> c_body_a;
 };
 
 struct steel_ref_snapshot {

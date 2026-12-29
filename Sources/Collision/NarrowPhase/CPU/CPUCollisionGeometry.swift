@@ -86,10 +86,9 @@ func toColTransform(position: F3, orientation: Quat) -> steel_ref_transform {
 }
 
 func steelRefColErrorMessage(_ err: steel_ref_error) -> String {
-    var copy = err
-    return withUnsafePointer(to: &copy.message) { ptr in
-        ptr.withMemoryRebound(to: CChar.self, capacity: Int(STEEL_REF_ERROR_MESSAGE_CAPACITY)) {
-            String(cString: $0)
-        }
+    var msg = err.message
+    return withUnsafeBytes(of: &msg) { raw in
+        let len = raw.firstIndex(of: 0) ?? raw.count
+        return String(decoding: raw.prefix(len), as: UTF8.self)
     }
 }

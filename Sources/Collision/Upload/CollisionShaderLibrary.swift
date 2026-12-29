@@ -60,8 +60,10 @@ final class CollisionShaderLibrary {
         let base: BaseKey
         let customNarrowPhase: RigidContactCustomNarrowPhase?
     }
+    private static let maxCustomCacheEntries = 32
     private static var baseCache: [BaseKey: [String: MTLComputePipelineState]] = [:]
     private static var cache: [Key: CollisionShaderLibrary] = [:]
+    private static var customCacheOrder: [Key] = []
     private static let lock = NSLock()
 
     static func shared(device: MTLDevice, contactSlots: Int = collisionConvexMaxContacts, predictive: Bool = false,
@@ -72,6 +74,12 @@ final class CollisionShaderLibrary {
         let key = Key(base: baseKey, customNarrowPhase: customNarrowPhase)
         lock.lock()
         let cached = cache[key]
+        if cached != nil && key.customNarrowPhase != nil,
+           let idx = customCacheOrder.firstIndex(of: key)
+        {
+            customCacheOrder.remove(at: idx)
+            customCacheOrder.append(key)
+        }
         let cachedBase = baseCache[baseKey]
         lock.unlock()
         if let cached { return cached }
@@ -88,6 +96,13 @@ final class CollisionShaderLibrary {
             baseCache[baseKey] = baseOnly
         }
         cache[key] = library
+        if key.customNarrowPhase != nil {
+            customCacheOrder.append(key)
+            while customCacheOrder.count > maxCustomCacheEntries {
+                let evicted = customCacheOrder.removeFirst()
+                cache.removeValue(forKey: evicted)
+            }
+        }
         return library
     }
 

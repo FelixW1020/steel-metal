@@ -5,9 +5,14 @@
 
 #include "steel_ref/collision/types.hpp"
 
+#include <string>
 #include <vector>
 
 namespace steel_ref::collision {
+
+/// Validate cooked MeshSDFData grid dimensions, buffer sizes, brick IDs, triangle indices,
+/// and strictly positive finite cell sizes (overflow-safe).
+bool validate_mesh_sdf_data(const MeshSDFData& field, std::string* err = nullptr);
 
 /// Trilinear distance and analytic gradient in the centered mesh frame.
 /// Uses the fine 8x8x8 brick when allocated (with coarse fallback across active/empty brick seams),

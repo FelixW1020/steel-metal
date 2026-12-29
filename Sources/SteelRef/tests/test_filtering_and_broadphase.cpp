@@ -292,12 +292,68 @@ void test_broadphase_adaptive_and_estimate() {
     CHECK_NEAR(out_dt, 0.1f, 1e-6);
 }
 
+void test_scene_validation_regressions() {
+    auto make_base_scene = []() {
+        CollisionScene s{};
+        s.bodies.push_back(BodyDesc{true, Vec3f::zero(), Quatf::identity()});
+        ColliderDesc c{};
+        c.body = 0;
+        c.shape = ShapeKind::Box;
+        c.size = Vec3f(1.0f, 1.0f, 1.0f);
+        s.colliders.push_back(c);
+        return s;
+    };
+
+    std::string err;
+    std::unique_ptr<CollisionProducer> prod;
+
+    // dt == 0 is allowed, negative or NaN dt is rejected
+    {
+        CollisionScene s = make_base_scene();
+        s.settings.dt = 0.0f;
+        CHECK(CollisionProducer::create(s, CollisionFilter{}, prod, nullptr, &err) == Status::Ok);
+        s.settings.dt = -0.01f;
+        CHECK(CollisionProducer::create(s, CollisionFilter{}, prod, nullptr, &err) == Status::InvalidArgument);
+        s.settings.dt = std::numeric_limits<float>::quiet_NaN();
+        CHECK(CollisionProducer::create(s, CollisionFilter{}, prod, nullptr, &err) == Status::InvalidArgument);
+    }
+
+    // Negative or non-finite box / sphere / capsule dimensions rejected
+    {
+        CollisionScene s = make_base_scene();
+        s.colliders[0].size = Vec3f(-0.5f, 1.0f, 1.0f);
+        CHECK(CollisionProducer::create(s, CollisionFilter{}, prod, nullptr, &err) == Status::InvalidGeometry);
+
+        s.colliders[0].shape = ShapeKind::Sphere;
+        s.colliders[0].size = Vec3f(-0.2f, 0.0f, 0.0f);
+        CHECK(CollisionProducer::create(s, CollisionFilter{}, prod, nullptr, &err) == Status::InvalidGeometry);
+
+        s.colliders[0].shape = ShapeKind::Capsule;
+        s.colliders[0].size = Vec3f(0.2f, -0.1f, 0.0f);
+        CHECK(CollisionProducer::create(s, CollisionFilter{}, prod, nullptr, &err) == Status::InvalidGeometry);
+
+        s.colliders[0].size = Vec3f(std::numeric_limits<float>::infinity(), 0.5f, 0.0f);
+        CHECK(CollisionProducer::create(s, CollisionFilter{}, prod, nullptr, &err) == Status::InvalidGeometry);
+    }
+
+    // Non-finite or zero-norm local_rotation rejected
+    {
+        CollisionScene s = make_base_scene();
+        s.colliders[0].local_rotation = Quatf(0.0f, 0.0f, 0.0f, 0.0f);
+        CHECK(CollisionProducer::create(s, CollisionFilter{}, prod, nullptr, &err) == Status::InvalidGeometry);
+
+        s.colliders[0].local_rotation = Quatf(0.0f, 0.0f, 0.0f, std::numeric_limits<float>::quiet_NaN());
+        CHECK(CollisionProducer::create(s, CollisionFilter{}, prod, nullptr, &err) == Status::InvalidGeometry);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_scene_and_newton_group_rules();
     test_export_layout_and_cross_world();
     test_broadphase_adaptive_and_estimate();
+    test_scene_validation_regressions();
     std::printf("test_filtering_and_broadphase: PASS\n");
     return 0;
 }

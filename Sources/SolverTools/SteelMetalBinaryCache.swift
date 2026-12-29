@@ -4,6 +4,7 @@
 import Darwin
 import Foundation
 import Metal
+import SteelRefTools
 
 /// Result returned when fetching or compiling a specialized Metal pipeline through `SteelMetalBinaryCache`.
 public struct SteelMetalCachedPipeline {
@@ -33,16 +34,20 @@ public struct SteelMetalCachedPipeline {
 
 /// Two-level persistent cache for `TraceTape`-compiled Metal kernels:
 ///   1. Process-local in-memory `MTLComputePipelineState` table (~microsecond lookup).
-///   2. On-disk `MTLBinaryArchive` serialized per `(schemaVersion, cacheKey, functionName,
-///      deviceName, deviceRegistryID, osVersion, compileOptions)` to skip GPU backend ISA
-///      compilation across restarts while self-healing corrupt cache artifacts.
+///   2. On-disk `MTLBinaryArchive` serialized per `(schemaVersion, compilerVersionTag, cacheKey,
+///      functionBundle, deviceName, deviceRegistryID, osVersion, compileOptions)` to skip GPU
+///      backend ISA compilation across restarts while self-healing corrupt cache artifacts.
 public final class SteelMetalBinaryCache: @unchecked Sendable {
     public static let shared = SteelMetalBinaryCache()
 
     private static let cacheSchemaVersion = "v4"
+    private static let compilerVersionTag: String = {
+        let raw = steel_ref_tools_compiler_version_tag().map { String(cString: $0) } ?? "unknown"
+        return sanitizeTag(raw, fallback: "compiler", maxLength: 32)
+    }()
 
     private struct MemoryEntry {
-        let pipeline: MTLComputePipelineState
+        let pipelines: [String: MTLComputePipelineState]
         let source: String
         let archiveURL: URL?
     }
@@ -121,18 +126,28 @@ public final class SteelMetalBinaryCache: @unchecked Sendable {
         }
     }
 
+    private static func bundleFunctionTag(_ functionNames: [String]) -> String {
+        if functionNames.count == 1 {
+            return sanitizeTag(functionNames[0], fallback: "fn", maxLength: 48)
+        }
+        let joined = functionNames.joined(separator: "__")
+        let prefix = sanitizeTag(joined, fallback: "bundle", maxLength: 39)
+        return String(format: "%@_%08llx", prefix, fnv1a64(joined) & 0xffff_ffff)
+    }
+
     private static func diskEntryKey(
         device: MTLDevice,
         cacheHash: UInt64,
-        functionName: String,
+        functionNames: [String],
         compileTag: String
     ) -> String {
         let devTag = sanitizeTag(device.name, fallback: "device", maxLength: 40)
-        let fnTag = sanitizeTag(functionName, fallback: "fn", maxLength: 48)
+        let fnTag = bundleFunctionTag(functionNames)
         let osHash = fnv1a64(ProcessInfo.processInfo.operatingSystemVersionString)
         return String(
-            format: "%@_%016llx_%@_%@_%016llx_%016llx_%@",
+            format: "%@_%@_%016llx_%@_%@_%016llx_%016llx_%@",
             cacheSchemaVersion,
+            compilerVersionTag,
             cacheHash,
             fnTag,
             devTag,
@@ -189,38 +204,51 @@ public final class SteelMetalBinaryCache: @unchecked Sendable {
         }
     }
 
-    private static func compileFunction(
+    private static func compileFunctions(
         device: MTLDevice,
         msl: String,
-        functionName: String,
+        functionNames: [String],
         compileOptions: MTLCompileOptions
-    ) throws -> MTLFunction {
+    ) throws -> [(name: String, function: MTLFunction)] {
         let library = try device.makeLibrary(source: msl, options: compileOptions)
-        guard let fn = library.makeFunction(name: functionName) else {
-            throw NSError(
-                domain: "SteelMetalBinaryCache",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Metal function '\(functionName)' not found in compiled library"])
+        var result: [(String, MTLFunction)] = []
+        result.reserveCapacity(functionNames.count)
+        for name in functionNames {
+            guard let fn = library.makeFunction(name: name) else {
+                throw NSError(
+                    domain: "SteelMetalBinaryCache",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Metal function '\(name)' not found in compiled library"])
+            }
+            result.append((name, fn))
         }
-        return fn
+        return result
     }
 
-    /// Look up or compile `functionName` from `source`, using both in-memory caching
-    /// and an on-disk `MTLBinaryArchive` stored in `cacheDirectory`.
-    public func pipeline(
+    /// Look up or compile a bundle of functions sharing one MSL source unit, compiling a single
+    /// `MTLLibrary` and persisting a single `.metal` + `.metalarchive` file on disk.
+    public func pipelines(
         device: MTLDevice,
         cacheHash: UInt64,
-        functionName: String,
+        functionNames: [String],
         source: () -> String,
         cacheDirectory: URL? = nil,
         skipMemoryCache: Bool = false
-    ) throws -> SteelMetalCachedPipeline {
+    ) throws -> [String: SteelMetalCachedPipeline] {
+        var uniqueNames: [String] = []
+        uniqueNames.reserveCapacity(functionNames.count)
+        var seen = Set<String>()
+        for name in functionNames where seen.insert(name).inserted {
+            uniqueNames.append(name)
+        }
+        guard !uniqueNames.isEmpty else { return [:] }
+
         let (compileOpts, compileTag) = Self.makeCompileOptions()
         let dir = (cacheDirectory ?? Self.defaultCacheDirectory()).standardizedFileURL
         let diskKey = Self.diskEntryKey(
             device: device,
             cacheHash: cacheHash,
-            functionName: functionName,
+            functionNames: uniqueNames,
             compileTag: compileTag)
         let memKey = Self.memoryEntryKey(diskKey: diskKey, cacheDirectory: dir)
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -231,13 +259,16 @@ public final class SteelMetalBinaryCache: @unchecked Sendable {
             if hit != nil { _memoryHits += 1 }
             lock.unlock()
             if let hit {
-                return SteelMetalCachedPipeline(
-                    pipeline: hit.pipeline,
-                    source: hit.source,
-                    fromMemoryCache: true,
-                    fromBinaryArchive: false,
-                    compileSeconds: CFAbsoluteTimeGetCurrent() - t0,
-                    archiveURL: hit.archiveURL)
+                let elapsed = CFAbsoluteTimeGetCurrent() - t0
+                return hit.pipelines.mapValues { pso in
+                    SteelMetalCachedPipeline(
+                        pipeline: pso,
+                        source: hit.source,
+                        fromMemoryCache: true,
+                        fromBinaryArchive: false,
+                        compileSeconds: elapsed,
+                        archiveURL: hit.archiveURL)
+                }
             }
         }
 
@@ -259,13 +290,13 @@ public final class SteelMetalBinaryCache: @unchecked Sendable {
             try? Self.atomicWriteString(msl, to: sourceURL)
         }
 
-        // Compile MSL; self-heal once if on-disk source was corrupt or missing `functionName`.
-        let fn: MTLFunction
+        // Compile one MTLLibrary; self-heal once if on-disk source was corrupt or missing a function.
+        let functions: [(name: String, function: MTLFunction)]
         do {
-            fn = try Self.compileFunction(
+            functions = try Self.compileFunctions(
                 device: device,
                 msl: msl,
-                functionName: functionName,
+                functionNames: uniqueNames,
                 compileOptions: compileOpts)
         } catch {
             guard loadedFromDisk else { throw error }
@@ -273,67 +304,122 @@ public final class SteelMetalBinaryCache: @unchecked Sendable {
             try? fm.removeItem(at: archiveURL)
             msl = source()
             try? Self.atomicWriteString(msl, to: sourceURL)
-            fn = try Self.compileFunction(
+            functions = try Self.compileFunctions(
                 device: device,
                 msl: msl,
-                functionName: functionName,
+                functionNames: uniqueNames,
                 compileOptions: compileOpts)
         }
 
-        let psoDesc = MTLComputePipelineDescriptor()
-        psoDesc.computeFunction = fn
-
-        // Attempt binary archive hit first; remove corrupt/incompatible archive and fall through on miss.
+        // Attempt binary archive hit for every function in the bundle; self-heal on any miss.
         if fm.fileExists(atPath: archiveURL.path) {
             let archDesc = MTLBinaryArchiveDescriptor()
             archDesc.url = archiveURL
             if let archive = try? device.makeBinaryArchive(descriptor: archDesc) {
-                psoDesc.binaryArchives = [archive]
-                if let (pso, _) = try? device.makeComputePipelineState(
-                    descriptor: psoDesc,
-                    options: .failOnBinaryArchiveMiss
-                ) {
+                var loadedPipelines: [String: MTLComputePipelineState] = [:]
+                loadedPipelines.reserveCapacity(functions.count)
+                var allHit = true
+                for (name, fn) in functions {
+                    let psoDesc = MTLComputePipelineDescriptor()
+                    psoDesc.computeFunction = fn
+                    psoDesc.binaryArchives = [archive]
+                    if let (pso, _) = try? device.makeComputePipelineState(
+                        descriptor: psoDesc,
+                        options: .failOnBinaryArchiveMiss
+                    ) {
+                        loadedPipelines[name] = pso
+                    } else {
+                        allHit = false
+                        break
+                    }
+                }
+                if allHit {
                     lock.lock()
-                    memoryPipelines[memKey] = MemoryEntry(pipeline: pso, source: msl, archiveURL: archiveURL)
+                    memoryPipelines[memKey] = MemoryEntry(
+                        pipelines: loadedPipelines, source: msl, archiveURL: archiveURL)
                     _archiveHits += 1
                     lock.unlock()
-                    return SteelMetalCachedPipeline(
-                        pipeline: pso,
-                        source: msl,
-                        fromMemoryCache: false,
-                        fromBinaryArchive: true,
-                        compileSeconds: CFAbsoluteTimeGetCurrent() - t0,
-                        archiveURL: archiveURL)
+                    let elapsed = CFAbsoluteTimeGetCurrent() - t0
+                    return loadedPipelines.mapValues { pso in
+                        SteelMetalCachedPipeline(
+                            pipeline: pso,
+                            source: msl,
+                            fromMemoryCache: false,
+                            fromBinaryArchive: true,
+                            compileSeconds: elapsed,
+                            archiveURL: archiveURL)
+                    }
                 }
             }
             try? fm.removeItem(at: archiveURL)
         }
 
-        // Cold compile: build PSO and atomically persist GPU binary into MTLBinaryArchive.
-        psoDesc.binaryArchives = nil
-        let (pso, _) = try device.makeComputePipelineState(descriptor: psoDesc, options: [])
+        // Cold compile: build all PSOs from the single MTLLibrary and persist one MTLBinaryArchive.
+        var builtPipelines: [String: MTLComputePipelineState] = [:]
+        builtPipelines.reserveCapacity(functions.count)
+        var builtDescriptors: [MTLComputePipelineDescriptor] = []
+        builtDescriptors.reserveCapacity(functions.count)
+        for (name, fn) in functions {
+            let psoDesc = MTLComputePipelineDescriptor()
+            psoDesc.computeFunction = fn
+            let (pso, _) = try device.makeComputePipelineState(descriptor: psoDesc, options: [])
+            builtPipelines[name] = pso
+            builtDescriptors.append(psoDesc)
+        }
 
         let saveDesc = MTLBinaryArchiveDescriptor()
         if let newArchive = try? device.makeBinaryArchive(descriptor: saveDesc) {
             do {
-                try newArchive.addComputePipelineFunctions(descriptor: psoDesc)
+                for psoDesc in builtDescriptors {
+                    try newArchive.addComputePipelineFunctions(descriptor: psoDesc)
+                }
                 try Self.atomicSerializeArchive(newArchive, to: archiveURL)
             } catch {
-                // Non-fatal: pipeline is still usable in memory even if archive serialization fails.
+                // Non-fatal: pipelines remain usable in memory even if archive serialization fails.
             }
         }
 
         lock.lock()
-        memoryPipelines[memKey] = MemoryEntry(pipeline: pso, source: msl, archiveURL: archiveURL)
+        memoryPipelines[memKey] = MemoryEntry(
+            pipelines: builtPipelines, source: msl, archiveURL: archiveURL)
         _coldCompiles += 1
         lock.unlock()
 
-        return SteelMetalCachedPipeline(
-            pipeline: pso,
-            source: msl,
-            fromMemoryCache: false,
-            fromBinaryArchive: false,
-            compileSeconds: CFAbsoluteTimeGetCurrent() - t0,
-            archiveURL: archiveURL)
+        let elapsed = CFAbsoluteTimeGetCurrent() - t0
+        return builtPipelines.mapValues { pso in
+            SteelMetalCachedPipeline(
+                pipeline: pso,
+                source: msl,
+                fromMemoryCache: false,
+                fromBinaryArchive: false,
+                compileSeconds: elapsed,
+                archiveURL: archiveURL)
+        }
+    }
+
+    /// Look up or compile `functionName` from `source`, using both in-memory caching
+    /// and an on-disk `MTLBinaryArchive` stored in `cacheDirectory`.
+    public func pipeline(
+        device: MTLDevice,
+        cacheHash: UInt64,
+        functionName: String,
+        source: () -> String,
+        cacheDirectory: URL? = nil,
+        skipMemoryCache: Bool = false
+    ) throws -> SteelMetalCachedPipeline {
+        let result = try pipelines(
+            device: device,
+            cacheHash: cacheHash,
+            functionNames: [functionName],
+            source: source,
+            cacheDirectory: cacheDirectory,
+            skipMemoryCache: skipMemoryCache)
+        guard let cached = result[functionName] else {
+            throw NSError(
+                domain: "SteelMetalBinaryCache",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Metal function '\(functionName)' not found in compiled library"])
+        }
+        return cached
     }
 }

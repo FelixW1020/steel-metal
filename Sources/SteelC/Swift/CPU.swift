@@ -10,6 +10,66 @@ import Solver
 import SolverTools
 import simd
 
+/// Lazily cached Metal command queue helper for reading non-shared `MTLBuffer`s on the CPU backend.
+final class SteelMTLReadbackHelper {
+    let device: MTLDevice
+    private var cachedQueue: MTLCommandQueue?
+
+    init(device: MTLDevice) {
+        self.device = device
+    }
+
+    private func commandQueue() throws -> MTLCommandQueue {
+        if let queue = cachedQueue { return queue }
+        guard let queue = device.makeCommandQueue() else {
+            throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot create Metal command queue for buffer readback")
+        }
+        cachedQueue = queue
+        return queue
+    }
+
+    /// Copy `bytes` from `buffer` at `offset` into `destination` (safe for aliasing/overlapping memory).
+    func copy(from buffer: MTLBuffer, offset: Int, to destination: UnsafeMutableRawPointer, bytes: Int) throws {
+        guard bytes > 0 else { return }
+        if buffer.storageMode == .shared {
+            let src = buffer.contents().advanced(by: offset)
+            if src != destination {
+                memmove(destination, src, bytes)
+            }
+            return
+        }
+        let queue = try commandQueue()
+        guard let staging = device.makeBuffer(length: bytes, options: .storageModeShared),
+              let cmd = queue.makeCommandBuffer(),
+              let blit = cmd.makeBlitCommandEncoder()
+        else {
+            throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot read device buffer")
+        }
+        blit.copy(from: buffer, sourceOffset: offset, to: staging, destinationOffset: 0, size: bytes)
+        blit.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        if let error = cmd.error { throw error }
+        memmove(destination, staging.contents(), bytes)
+    }
+
+    /// Read `count` Float32 elements from `buffer` at `offset`.
+    func readFloats(from buffer: MTLBuffer, offset: Int, count: Int) throws -> [Float] {
+        let bytes = count * MemoryLayout<Float>.stride
+        guard buffer.device.registryID == device.registryID, offset >= 0, offset % 4 == 0,
+              bytes <= buffer.length, offset <= buffer.length - bytes
+        else {
+            throw SteelCError.invalid("device state buffer range is invalid")
+        }
+        guard count > 0 else { return [] }
+        var out = [Float](repeating: 0, count: count)
+        try out.withUnsafeMutableBytes { dst in
+            try copy(from: buffer, offset: offset, to: dst.baseAddress!, bytes: bytes)
+        }
+        return out
+    }
+}
+
 /// Shared-memory buffer backing CPU simulation views. Uses a shared `MTLBuffer` when a Metal
 /// device is available so `.numpy()`, `.mlx()`, and `__dlpack__` all work zero-copy on unified
 /// memory, and falls back to 16-byte aligned host memory on headless non-Metal hosts.
@@ -56,20 +116,20 @@ final class SteelCPUSnapshot {
     let worlds: [Int]
     let refSnapshot: SteelRefWorldSnapshot
     let status: [UInt8]
-    let parentWrenches: [Float]?
+    let isolatedSnapshots: [Int: (q: [Float], qd: [Float])]
 
     init(
         owner: SteelCPUSimulation,
         worlds: [Int],
         refSnapshot: SteelRefWorldSnapshot,
         status: [UInt8],
-        parentWrenches: [Float]?
+        isolatedSnapshots: [Int: (q: [Float], qd: [Float])]
     ) {
         self.owner = owner
         self.worlds = worlds
         self.refSnapshot = refSnapshot
         self.status = status
-        self.parentWrenches = parentWrenches
+        self.isolatedSnapshots = isolatedSnapshots
     }
 }
 
@@ -77,6 +137,7 @@ private struct CPUExternalCollision {
     let producer: RigidContactCPUProducer
     let bodyTargets: [Int]
     let contactCapacity: Int
+    let pairBudget: Int?
 }
 
 /// Adapts the C/C++20 `SteelRef` CPU reference solver (`SteelCPUSolver`) to the shared C ABI
@@ -92,6 +153,7 @@ final class SteelCPUSimulation {
     let contacts: steel_contacts
     let device: MTLDevice?
 
+    private let readback: SteelMTLReadbackHelper?
     private let observables: SteelObservables
     private let externalCollision: CPUExternalCollision?
     private var state: SteelState
@@ -101,6 +163,14 @@ final class SteelCPUSimulation {
     private(set) var lastStepUsedCompiled: Bool = false
     var readsBodyWrenches: Bool = false
 
+    /// Sticky per-world + global external-contact overflow flags (OR'd with solver row overflow).
+    private var stickyExternalOverflow: [Bool]
+    /// Frozen/NaN published state for worlds isolated under `.isolate`, while working `state` stays finite.
+    private var isolatedSnapshots: [Int: (q: [Float], qd: [Float])] = [:]
+    /// Caller-requested articulation activity vs currently applied solver activity (when worlds are suppressed).
+    private var userArticulationActive: [Bool]
+    private var appliedArticulationActive: [Bool]
+
     private let coordinatesStorage: CPUBufferStorage
     private let velocitiesStorage: CPUBufferStorage
     private let controlsStorage: CPUBufferStorage
@@ -108,12 +178,11 @@ final class SteelCPUSimulation {
     private let bodyRotationsStorage: CPUBufferStorage
     private let parentWrenchesStorage: CPUBufferStorage?
 
-    /// Per body across all worlds: turn from the compiled (principal-axes) frame back to the
-    /// authored link frame; nil when every body is compiled in its link frame.
-    private var linkFrames: [Quat]?
-
     var model: SteelModel { solver.model }
     var time: Double { state.time }
+    private var supportsRuntimeActivity: Bool {
+        model.closureBodyA.isEmpty && model.mimicConstraints.isEmpty
+    }
 
     init(
         model: SteelModel,
@@ -127,6 +196,7 @@ final class SteelCPUSimulation {
         principalRotations: [Quat] = [],
         externalProducer: RigidContactCPUProducer? = nil,
         bodyTargets: [Int] = [],
+        collisionPairBudget: Int? = nil,
         device: MTLDevice?
     ) throws {
         if options.observables.contains(.bodyParentForce) && !model.closureBodyA.isEmpty {
@@ -140,7 +210,8 @@ final class SteelCPUSimulation {
             options: options,
             configuration: configuration,
             capacity: capacity,
-            contactStorage: contactStorage)
+            contactStorage: contactStorage,
+            authoredBodyRotations: principalRotations)
         self.solver = cpuSolver
         self.worlds = worlds
         self.coordsPerWorld = cpuSolver.model.coordCount / worlds
@@ -150,13 +221,16 @@ final class SteelCPUSimulation {
         self.failurePolicy = failurePolicy
         self.contacts = contacts
         self.device = device
+        self.readback = device.map(SteelMTLReadbackHelper.init)
         self.observables = options.observables
         if let externalProducer {
-            let cap = max(capacity.maxContactPairsPerWorld * 8 * worlds, 64)
+            let pairLimit = collisionPairBudget ?? (capacity.maxContactPairsPerWorld * worlds)
+            let cap = max(pairLimit * 8, 64)
             self.externalCollision = CPUExternalCollision(
                 producer: externalProducer,
                 bodyTargets: bodyTargets,
-                contactCapacity: cap)
+                contactCapacity: cap,
+                pairBudget: collisionPairBudget)
         } else {
             self.externalCollision = nil
         }
@@ -165,6 +239,10 @@ final class SteelCPUSimulation {
         self.state = initial
         self.resetState = initial
         self.status = Array(repeating: 0, count: worlds)
+        self.stickyExternalOverflow = Array(repeating: false, count: worlds + 1)
+        let allActive = Array(repeating: true, count: cpuSolver.model.articulationCount)
+        self.userArticulationActive = allActive
+        self.appliedArticulationActive = allActive
 
         self.coordinatesStorage = try CPUBufferStorage(floatCount: worlds * coordsPerWorld, device: device)
         self.velocitiesStorage = try CPUBufferStorage(floatCount: worlds * dofsPerWorld, device: device)
@@ -178,11 +256,6 @@ final class SteelCPUSimulation {
         } else {
             self.parentWrenchesStorage = nil
         }
-
-        self.linkFrames = Self.buildInverseLinkFrames(
-            principalRotations,
-            worlds: worlds,
-            linksPerWorld: linksPerWorld)
 
         let totalDofs = worlds * dofsPerWorld
         let ctrl = controlsStorage.floats
@@ -207,136 +280,35 @@ final class SteelCPUSimulation {
         contactBodyOfShape: [Int32],
         patchLeaves: [SteelContactPatchLeaf]
     ) {
-        let links = builder.links, shapes = builder.shapes
-        let perWorld = links.count
-        var scene = PhysicsScene(name: "steel-c-cpu")
-        scene.settings.dt = dt
-        scene.settings.collisionMargin = margin
-        scene.settings.frictionCombineMode = .average
-        scene.settings.restitutionCombineMode = .average
-        var identities: [RigidContactShapeIdentity] = []
-        for w in 0..<worlds {
-            let base = scene.bodies.count
-            for _ in 0..<perWorld {
-                scene.addBody(
-                    size: F3(repeating: 0.1), density: 0, friction: 0.8, position: .zero, mass: 1,
-                    diagonalInertia: F3(repeating: 1),
-                    collisionEnabled: false)
-            }
-            for (index, shape) in shapes.enumerated() {
-                let body = base + shape.link
-                let friction = linkFriction?[w * perWorld + shape.link] ?? shape.friction
-                let position = shape.pose.position, rotation = shape.pose.rotation
-                if shape.type == steel_shape_type(STEEL_SHAPE_CONVEX_HULL) {
-                    scene.addConvexCollider(
-                        body: body, vertices: shape.vertices, friction: friction,
-                        restitution: shape.restitution, localPosition: position,
-                        localRotation: rotation, collisionGroup: shape.group)
-                } else {
-                    let (size, kind): (F3, BodyShape)
-                    switch shape.type {
-                    case steel_shape_type(STEEL_SHAPE_PLANE):
-                        (size, kind) = (F3(2 * shape.size.x, 2 * shape.size.y, 0), .box)
-                    case steel_shape_type(STEEL_SHAPE_SPHERE):
-                        (size, kind) = (F3(repeating: 2 * shape.size.x), .sphere)
-                    case steel_shape_type(STEEL_SHAPE_BOX):
-                        (size, kind) = (2 * shape.size, .box)
-                    case steel_shape_type(STEEL_SHAPE_CYLINDER):
-                        (size, kind) = (shape.size, .cylinder)
-                    case steel_shape_type(STEEL_SHAPE_CONE):
-                        (size, kind) = (shape.size, .cone)
-                    case steel_shape_type(STEEL_SHAPE_ELLIPSOID):
-                        (size, kind) = (shape.size, .ellipsoid)
-                    case steel_shape_type(STEEL_SHAPE_CAPSULE):
-                        (size, kind) = (F3(2 * shape.size.y, shape.size.x, 0), .capsule)
-                    default:
-                        preconditionFailure("shape type \(shape.type) was rejected when the shape was added")
-                    }
-                    scene.addCollider(
-                        body: body, size: size, friction: friction, restitution: shape.restitution,
-                        localPosition: position, localRotation: rotation, shape: kind,
-                        convexAssetID: nil, collisionGroup: shape.group)
-                }
-                scene.colliders[scene.colliders.count - 1].isInfinitePlane =
-                    shape.type == steel_shape_type(STEEL_SHAPE_PLANE)
-                    && shape.size.x == 0 && shape.size.y == 0
-                scene.colliders[scene.colliders.count - 1].contactGap = shape.contactGap
-                scene.colliders[scene.colliders.count - 1].surfaceMargin = shape.surfaceMargin
-                identities.append(RigidContactShapeIdentity(shape: Int32(index), world: Int32(w)))
-            }
-            for (index, link) in links.enumerated() where link.parent >= 0 {
-                scene.addCollisionExclusion(bodyA: base + link.parent, bodyB: base + index)
-            }
-        }
-        var contactBodies = shapes.map { Int32($0.link) }
-        if builder.ground.enabled {
-            scene.addBody(
-                size: F3(repeating: 1), density: 0, friction: builder.ground.friction,
-                restitution: builder.ground.restitution, position: .zero)
-            scene.colliders[scene.colliders.count - 1].isInfinitePlane = true
-            scene.colliders[scene.colliders.count - 1].contactGap = builder.groundContactGap
-            scene.colliders[scene.colliders.count - 1].surfaceMargin = builder.groundSurfaceMargin
-            identities.append(RigidContactShapeIdentity(shape: Int32(shapes.count), world: -1))
-            contactBodies.append(-1)
-        }
-        let shapeCount = shapes.count
-        var excludedShapePairs: [SIMD2<Int32>] = []
-        excludedShapePairs.reserveCapacity(worlds * builder.filters.count)
-        for w in 0..<worlds {
-            let base = w * shapeCount
-            for pair in builder.filters {
-                excludedShapePairs.append(SIMD2(Int32(base + pair.0), Int32(base + pair.1)))
-            }
-        }
-        let filter = RigidCollisionFilter(excludedShapePairs: excludedShapePairs)
-        let producer: RigidContactCPUProducer
-        do {
-            producer = try RigidContactCPUProducer(scene: scene, filter: filter)
-            try producer.configureRigidContactExport(
-                shapes: identities,
+        let built = SteelCollisionSceneData(
+            builder: builder, worlds: worlds, dt: dt, margin: margin,
+            linkFriction: linkFriction, name: "steel-c-cpu")
+        let producer = try mapCollisionProducerError {
+            let p = try RigidContactCPUProducer(scene: built.scene, filter: built.filter)
+            try p.configureRigidContactExport(
+                shapes: built.identities,
                 worldOrigins: Array(repeating: .zero, count: worlds))
-        } catch let error as CollisionSceneError {
-            throw SteelCError.invalid("collision shapes: \(error)")
-        } catch let error as CollisionConfigurationError {
-            throw SteelCError.invalid("collision shapes: \(error)")
+            return p
         }
-        let bodyTargets = Array(0..<(worlds * perWorld))
-        let patchLeaves: [SteelContactPatchLeaf] = identities.enumerated().compactMap { i, identity in
-            guard identity.world <= 0 else { return nil }
-            return SteelContactPatchLeaf(scene.colliders[i], in: scene, owner: contactBodies[Int(identity.shape)])
-        }
-        return (producer, bodyTargets, contactBodies, patchLeaves)
+        return (producer, built.bodyTargets, built.contactBodyOfShape, built.patchLeaves)
     }
 
     static func makeExternalPipeline(
         binding: RigidContactBinding,
         linkFriction: [Float]?
     ) throws -> (producer: RigidContactCPUProducer, bodyTargets: [Int]) {
-        var scene = binding.scene
-        if let linkFriction {
-            var steelOfSceneBody: [Int: Int] = [:]
-            for (steel, body) in binding.bodyTargets.enumerated() { steelOfSceneBody[body] = steel }
-            for c in scene.colliders.indices {
-                if let steel = steelOfSceneBody[scene.colliders[c].body] {
-                    scene.colliders[c].friction = linkFriction[steel]
-                    scene.colliders[c].dynamicFriction = linkFriction[steel]
-                }
-            }
-        }
-        do {
-            let producer = try RigidContactCPUProducer(scene: scene, filter: binding.filter)
+        let scene = SteelCollisionSceneData.sceneWithLinkFriction(from: binding, linkFriction: linkFriction)
+        let producer = try mapCollisionProducerError {
+            let p = try RigidContactCPUProducer(scene: scene, filter: binding.filter)
             if let identities = binding.identities {
-                try producer.configureRigidContactExport(shapes: identities, worldOrigins: binding.worldOrigins)
+                try p.configureRigidContactExport(shapes: identities, worldOrigins: binding.worldOrigins)
             }
-            return (producer, binding.bodyTargets)
-        } catch let error as CollisionSceneError {
-            throw SteelCError.invalid("collision shapes: \(error)")
-        } catch let error as CollisionConfigurationError {
-            throw SteelCError.invalid("collision shapes: \(error)")
+            return p
         }
+        return (producer, binding.bodyTargets)
     }
 
-    // MARK: - Buffer Views
+    // MARK: - Buffer Views & Bound Input Copy
 
     func rawView(
         _ id: Int
@@ -394,6 +366,18 @@ final class SteelCPUSimulation {
         return (buf, v.offset, v.shape, v.writable)
     }
 
+    func copyBoundInput(
+        from buffer: MTLBuffer,
+        offset: Int,
+        to destination: UnsafeMutableRawPointer,
+        bytes: Int
+    ) throws {
+        guard let readback else {
+            throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot read bound device input without a Metal device")
+        }
+        try readback.copy(from: buffer, offset: offset, to: destination, bytes: bytes)
+    }
+
     // MARK: - Stepping
 
     @discardableResult
@@ -425,82 +409,198 @@ final class SteelCPUSimulation {
             state.bodyWrenches = []
         }
 
+        var suppressedWorlds = Set(isolatedSnapshots.keys)
+        var pendingAutoResetWorlds = Set<Int>()
+
+        // Detect non-finite control inputs per world before calling into SteelRef validation.
+        let badControlWorlds = nonFiniteControlWorlds(excluding: suppressedWorlds)
+        if !badControlWorlds.isEmpty {
+            switch failurePolicy {
+            case .strict:
+                lastStepUsedCompiled = false
+                for w in badControlWorlds {
+                    status[w] |= UInt8(STEEL_WORLD_FAILED) | UInt8(STEEL_WORLD_LAST_NON_FINITE)
+                }
+                publish(includeParentWrenches: false)
+                throw SteelStepError.nonFiniteState
+            case .isolate:
+                for w in badControlWorlds {
+                    status[w] |= UInt8(STEEL_WORLD_FAILED) | UInt8(STEEL_WORLD_LAST_NON_FINITE)
+                    isolatedSnapshots[w] = (
+                        q: Array(repeating: Float.nan, count: coordsPerWorld),
+                        qd: Array(repeating: Float.nan, count: dofsPerWorld))
+                    suppressedWorlds.insert(w)
+                }
+            case .autoReset:
+                for w in badControlWorlds {
+                    status[w] = (status[w] & ~UInt8(STEEL_WORLD_FAILED)) | UInt8(STEEL_WORLD_LAST_NON_FINITE)
+                    pendingAutoResetWorlds.insert(w)
+                    suppressedWorlds.insert(w)
+                }
+            }
+        }
+
+        for w in suppressedWorlds {
+            sanitizeWorkingWorld(w, resetPose: true)
+        }
+        syncEffectiveActivity(suppressed: suppressedWorlds)
+
         var completed = 0
         var usedCompiled = false
         for _ in 0..<substeps {
-            let compiledActive = solver.hasCompiledHooks
-            do {
-                if let ext = externalCollision {
-                    let poses = solver.bodyPoseStream(state, sceneBodyOfSteelBody: ext.bodyTargets)
-                    let stream = try ext.producer.detect(
-                        poses: poses, capacity: ext.contactCapacity, predictionHorizon: dt)
-                    try solver.step(&state, contacts: stream, dt: dt)
-                } else {
-                    try solver.stepChecked(&state, dt: dt)
+            let substepStartTime = state.time
+            if suppressedWorlds.count >= worlds {
+                state.time = substepStartTime + Double(dt)
+                completed += 1
+                substepCount += 1
+                continue
+            }
+
+            let preStepQ: [Float]? = failurePolicy == .strict ? nil : state.q
+            let preStepQd: [Float]? = failurePolicy == .strict ? nil : state.qd
+
+            func handlePreIntegrateOverflow(worlds bad: [Int], lastBit: UInt8, error: Error) throws {
+                if failurePolicy == .strict {
+                    try failStrict(
+                        worlds: bad, lastBit: lastBit,
+                        restoreTime: substepStartTime, error: error)
                 }
-            } catch let error as SteelStepError {
-                switch error {
-                case .rowCapacityExceeded(let usage):
-                    var bad = [Int]()
-                    for (w, u) in usage.enumerated() where w < worlds && u.overflowed { bad.append(w) }
-                    if bad.isEmpty { bad = Array(0..<worlds) }
-                    try handleWorldFailure(
-                        worlds: bad,
-                        lastBit: UInt8(STEEL_WORLD_LAST_CAPACITY),
-                        strictError: error)
-                    completed += 1
-                    substepCount += 1
-                    continue
-                case .nonFiniteState:
-                    let bad = nonFiniteWorlds()
-                    try handleWorldFailure(
-                        worlds: bad.isEmpty ? Array(0..<worlds) : bad,
-                        lastBit: UInt8(STEEL_WORLD_LAST_NON_FINITE),
-                        strictError: error)
-                    completed += 1
-                    substepCount += 1
-                    continue
+                if let q = preStepQ, let qd = preStepQd {
+                    state.q = q
+                    state.qd = qd
                 }
-            } catch let error as SteelContactStreamError {
-                switch error {
-                case .pairCapacityExceeded(let w, _, _):
-                    let bad = (0..<worlds).contains(w) ? [w] : Array(0..<worlds)
-                    try handleWorldFailure(
-                        worlds: bad,
-                        lastBit: UInt8(STEEL_WORLD_LAST_CONTACTS),
-                        strictError: error)
+                state.time = substepStartTime
+                suppressFailedWorlds(
+                    bad, lastBit: lastBit,
+                    snapshotFrom: (preStepQ ?? state.q, preStepQd ?? state.qd),
+                    suppressed: &suppressedWorlds,
+                    pendingAutoReset: &pendingAutoResetWorlds)
+            }
+
+            retry: for _ in 0...worlds {
+                if suppressedWorlds.count >= worlds {
+                    state.time = substepStartTime + Double(dt)
                     completed += 1
                     substepCount += 1
-                    continue
-                case .capacityExceeded:
-                    try handleWorldFailure(
-                        worlds: Array(0..<worlds),
-                        lastBit: UInt8(STEEL_WORLD_LAST_CONTACTS),
-                        strictError: error)
+                    break retry
+                }
+                let compiledActive = solver.hasCompiledHooks
+                do {
+                    if let ext = externalCollision {
+                        let poses = solver.bodyPoseStream(state, sceneBodyOfSteelBody: ext.bodyTargets)
+                        let rawStream = try ext.producer.detect(
+                            poses: poses, capacity: ext.contactCapacity, predictionHorizon: dt)
+                        if rawStream.candidateCount > rawStream.count {
+                            throw SteelContactStreamError.capacityExceeded(
+                                demanded: rawStream.candidateCount, emitted: rawStream.count)
+                        }
+                        let stream = suppressedWorlds.isEmpty
+                            ? rawStream
+                            : Self.filterContactStream(rawStream, excluding: suppressedWorlds)
+                        if let budget = ext.pairBudget {
+                            let pairs = Self.countDistinctPairs(in: stream)
+                            if pairs > budget {
+                                throw SteelCError(
+                                    Int32(STEEL_ERROR_CAPACITY),
+                                    "\(pairs) pairs with contacts exceed the collision producer capacity \(budget)")
+                            }
+                        }
+                        try solver.step(&state, contacts: stream, dt: dt)
+                    } else {
+                        try solver.stepChecked(&state, dt: dt)
+                    }
+                    if !supportsRuntimeActivity && !suppressedWorlds.isEmpty {
+                        for w in suppressedWorlds {
+                            sanitizeWorkingWorld(w, resetPose: true)
+                        }
+                    }
                     completed += 1
                     substepCount += 1
-                    continue
-                default:
+                    if compiledActive && solver.hasCompiledHooks {
+                        usedCompiled = true
+                    }
+                    break retry
+                } catch let error as SteelStepError {
+                    switch error {
+                    case .rowCapacityExceeded(let usage):
+                        let bad = activeFailingWorlds(
+                            usage.enumerated().compactMap { w, u in (w < worlds && u.overflowed) ? w : nil },
+                            excluding: suppressedWorlds)
+                        try handlePreIntegrateOverflow(
+                            worlds: bad, lastBit: UInt8(STEEL_WORLD_LAST_CAPACITY), error: error)
+                        continue retry
+                    case .nonFiniteState:
+                        // C++ Integrate already ran for all worlds; healthy worlds are done for this substep.
+                        let bad = activeFailingWorlds(nonFiniteWorlds(), excluding: suppressedWorlds)
+                        if failurePolicy == .strict {
+                            try failStrict(
+                                worlds: bad, lastBit: UInt8(STEEL_WORLD_LAST_NON_FINITE),
+                                restoreTime: substepStartTime, error: error)
+                        }
+                        suppressFailedWorlds(
+                            bad, lastBit: UInt8(STEEL_WORLD_LAST_NON_FINITE),
+                            snapshotFrom: (state.q, state.qd),
+                            suppressed: &suppressedWorlds,
+                            pendingAutoReset: &pendingAutoResetWorlds)
+                        completed += 1
+                        substepCount += 1
+                        break retry
+                    }
+                } catch let error as SteelContactStreamError {
+                    switch error {
+                    case .pairCapacityExceeded(let w, _, _):
+                        if (0..<worlds).contains(w) {
+                            stickyExternalOverflow[w] = true
+                        } else {
+                            stickyExternalOverflow[worlds] = true
+                        }
+                        let bad = activeFailingWorlds(
+                            (0..<worlds).contains(w) ? [w] : [],
+                            excluding: suppressedWorlds)
+                        try handlePreIntegrateOverflow(
+                            worlds: bad, lastBit: UInt8(STEEL_WORLD_LAST_CONTACTS), error: error)
+                        continue retry
+                    case .capacityExceeded:
+                        let bad = activeFailingWorlds([], excluding: suppressedWorlds)
+                        stickyExternalOverflow[worlds] = true
+                        for w in bad { stickyExternalOverflow[w] = true }
+                        try handlePreIntegrateOverflow(
+                            worlds: bad, lastBit: UInt8(STEEL_WORLD_LAST_CONTACTS), error: error)
+                        continue retry
+                    default:
+                        lastStepUsedCompiled = false
+                        state.time = substepStartTime
+                        publish(includeParentWrenches: false)
+                        throw error
+                    }
+                } catch let error as SteelCError where error.status == steel_status(STEEL_ERROR_CAPACITY) {
+                    let bad = activeFailingWorlds([], excluding: suppressedWorlds)
+                    stickyExternalOverflow[worlds] = true
+                    for w in bad { stickyExternalOverflow[w] = true }
+                    try handlePreIntegrateOverflow(
+                        worlds: bad, lastBit: UInt8(STEEL_WORLD_LAST_CONTACTS), error: error)
+                    continue retry
+                } catch {
+                    lastStepUsedCompiled = false
+                    state.time = substepStartTime
                     publish(includeParentWrenches: false)
                     throw error
                 }
             }
+        }
 
-            let badNonFinite = nonFiniteWorlds()
-            if !badNonFinite.isEmpty {
-                try handleWorldFailure(
-                    worlds: badNonFinite,
-                    lastBit: UInt8(STEEL_WORLD_LAST_NON_FINITE),
-                    strictError: SteelCError(
-                        Int32(STEEL_ERROR_NON_FINITE),
-                        "CPU stepping produced non-finite state"))
+        if !pendingAutoResetWorlds.isEmpty {
+            var resetMask = [Bool](repeating: false, count: worlds)
+            for w in pendingAutoResetWorlds {
+                resetMask[w] = true
+                let qRange = w * coordsPerWorld..<(w + 1) * coordsPerWorld
+                let vRange = w * dofsPerWorld..<(w + 1) * dofsPerWorld
+                state.q[qRange] = resetState.q[qRange]
+                state.qd[vRange] = resetState.qd[vRange]
             }
-
-            completed += 1
-            substepCount += 1
-            if compiledActive && solver.hasCompiledHooks {
-                usedCompiled = true
-            }
+            try solver.resetHistory(worldMask: resetMask)
+            zeroParentWrenches(worlds: Array(pendingAutoResetWorlds))
+            syncEffectiveActivity(suppressed: Set(isolatedSnapshots.keys))
         }
 
         lastStepUsedCompiled = usedCompiled
@@ -520,27 +620,153 @@ final class SteelCPUSimulation {
         return bad
     }
 
-    private func handleWorldFailure(worlds bad: [Int], lastBit: UInt8, strictError: Error) throws {
+    private func nonFiniteControlWorlds(excluding suppressed: Set<Int>) -> [Int] {
+        var bad: [Int] = []
+        let wrenchPerWorld = 6 * linksPerWorld
+        for w in 0..<worlds where !suppressed.contains(w) {
+            let vRange = w * dofsPerWorld..<(w + 1) * dofsPerWorld
+            if !state.targetPos[vRange].allSatisfy(\.isFinite)
+                || !state.targetVel[vRange].allSatisfy(\.isFinite)
+                || !state.appliedTau[vRange].allSatisfy(\.isFinite)
+            {
+                bad.append(w)
+                continue
+            }
+            if !state.bodyWrenches.isEmpty && wrenchPerWorld > 0 {
+                let wRange = w * wrenchPerWorld..<(w + 1) * wrenchPerWorld
+                if !state.bodyWrenches[wRange].allSatisfy(\.isFinite) {
+                    bad.append(w)
+                }
+            }
+        }
+        return bad
+    }
+
+    private func activeFailingWorlds(_ candidates: [Int], excluding suppressed: Set<Int>) -> [Int] {
+        let filtered = candidates.filter { !suppressed.contains($0) }
+        if !filtered.isEmpty { return filtered }
+        return (0..<worlds).filter { !suppressed.contains($0) }
+    }
+
+    private func failStrict(
+        worlds bad: [Int],
+        lastBit: UInt8,
+        restoreTime: Double,
+        error: Error
+    ) throws -> Never {
+        lastStepUsedCompiled = false
+        state.time = restoreTime
+        for w in bad { status[w] |= UInt8(STEEL_WORLD_FAILED) | lastBit }
+        publish(includeParentWrenches: false)
+        throw error
+    }
+
+    private func suppressFailedWorlds(
+        _ bad: [Int],
+        lastBit: UInt8,
+        snapshotFrom source: (q: [Float], qd: [Float]),
+        suppressed: inout Set<Int>,
+        pendingAutoReset: inout Set<Int>
+    ) {
         switch failurePolicy {
         case .strict:
-            for w in bad { status[w] |= UInt8(STEEL_WORLD_FAILED) | lastBit }
-            publish(includeParentWrenches: false)
-            throw strictError
+            break
         case .isolate:
-            for w in bad { status[w] |= UInt8(STEEL_WORLD_FAILED) | lastBit }
-        case .autoReset:
-            var resetMask = [Bool](repeating: false, count: worlds)
             for w in bad {
-                status[w] = (status[w] & ~UInt8(STEEL_WORLD_FAILED)) | lastBit
-                resetMask[w] = true
+                status[w] |= UInt8(STEEL_WORLD_FAILED) | lastBit
                 let qRange = w * coordsPerWorld..<(w + 1) * coordsPerWorld
                 let vRange = w * dofsPerWorld..<(w + 1) * dofsPerWorld
-                state.q[qRange] = resetState.q[qRange]
-                state.qd[vRange] = resetState.qd[vRange]
+                isolatedSnapshots[w] = (q: Array(source.q[qRange]), qd: Array(source.qd[vRange]))
+                suppressed.insert(w)
+                sanitizeWorkingWorld(w, resetPose: true)
             }
-            try solver.resetHistory(worldMask: resetMask)
-            zeroParentWrenches(worlds: bad)
+        case .autoReset:
+            for w in bad {
+                status[w] = (status[w] & ~UInt8(STEEL_WORLD_FAILED)) | lastBit
+                pendingAutoReset.insert(w)
+                suppressed.insert(w)
+                sanitizeWorkingWorld(w, resetPose: true)
+            }
         }
+        syncEffectiveActivity(suppressed: suppressed)
+    }
+
+    private func sanitizeWorkingWorld(_ w: Int, resetPose: Bool) {
+        let qRange = w * coordsPerWorld..<(w + 1) * coordsPerWorld
+        let vRange = w * dofsPerWorld..<(w + 1) * dofsPerWorld
+        if resetPose {
+            state.q[qRange] = resetState.q[qRange]
+            state.qd[vRange] = resetState.qd[vRange]
+        }
+        for d in vRange {
+            state.targetPos[d] = 0
+            state.targetVel[d] = 0
+            state.appliedTau[d] = 0
+        }
+        if !state.bodyWrenches.isEmpty && linksPerWorld > 0 {
+            let w0 = w * 6 * linksPerWorld
+            for i in w0..<(w0 + 6 * linksPerWorld) {
+                state.bodyWrenches[i] = 0
+            }
+        }
+    }
+
+    private func syncEffectiveActivity(suppressed: Set<Int>) {
+        guard supportsRuntimeActivity, model.articulationCount > 0 else { return }
+        var desired = userArticulationActive
+        if !suppressed.isEmpty {
+            for art in 0..<model.articulationCount {
+                if suppressed.contains(Int(model.articulationWorld[art])) {
+                    desired[art] = false
+                }
+            }
+        }
+        guard desired != appliedArticulationActive else { return }
+        if (try? solver.setArticulationActivity(desired)) != nil {
+            appliedArticulationActive = desired
+        }
+    }
+
+    private static func filterContactStream(
+        _ stream: RigidContactStream,
+        excluding suppressed: Set<Int>
+    ) -> RigidContactStream {
+        guard stream.count > 0 else { return stream }
+        var keptCount = 0
+        for i in 0..<stream.count where !suppressed.contains(Int(stream.records[i].worldIndex)) {
+            keptCount += 1
+        }
+        if keptCount == stream.count { return stream }
+        var filtered = RigidContactStream(capacity: keptCount)
+        var out = 0
+        for i in 0..<stream.count {
+            let rec = stream.records[i]
+            if suppressed.contains(Int(rec.worldIndex)) { continue }
+            filtered.records[out] = rec
+            filtered.materials[out] = stream.materials[i]
+            out += 1
+        }
+        filtered.count = out
+        filtered.candidateCount = out
+        return filtered
+    }
+
+    private static func countDistinctPairs(in stream: RigidContactStream) -> Int {
+        guard stream.count > 0 else { return 0 }
+        var pairs = 0
+        var prevW: Int32 = .min
+        var prevA: Int32 = .min
+        var prevB: Int32 = .min
+        for i in 0..<stream.count {
+            let rec = stream.records[i]
+            if rec.worldIndex != prevW || rec.shapeA != prevA || rec.shapeB != prevB {
+                pairs += 1
+                prevW = rec.worldIndex
+                prevA = rec.shapeA
+                prevB = rec.shapeB
+            }
+        }
+        return pairs
     }
 
     // MARK: - State, Reset, Branch, Snapshot
@@ -561,6 +787,9 @@ final class SteelCPUSimulation {
         resetState.time = 0
         solver.resetHistory()
         status = Array(repeating: 0, count: worlds)
+        stickyExternalOverflow = Array(repeating: false, count: worlds + 1)
+        isolatedSnapshots.removeAll()
+        syncEffectiveActivity(suppressed: [])
         zeroParentWrenches(worlds: Array(0..<worlds))
         publish(includeParentWrenches: false)
     }
@@ -597,7 +826,9 @@ final class SteelCPUSimulation {
                     v[row * dofsPerWorld..<(row + 1) * dofsPerWorld]
                 mask[w] = true
                 status[w] = 0
+                isolatedSnapshots.removeValue(forKey: w)
             }
+            syncEffectiveActivity(suppressed: Set(isolatedSnapshots.keys))
             try solver.resetHistory(worldMask: mask)
             zeroParentWrenches(worlds: selected)
             publish(includeParentWrenches: false)
@@ -614,16 +845,22 @@ final class SteelCPUSimulation {
         } else if !selected.isEmpty || (mask.count > worlds && mask[worlds]) {
             try solver.resetHistory(worldMask: mask)
         }
+        for w in selected { stickyExternalOverflow[w] = false }
+        if allWorlds || (mask.count > worlds && mask[worlds]) {
+            stickyExternalOverflow[worlds] = false
+        }
         zeroParentWrenches(worlds: selected)
         if historyOnly { return }
         guard !selected.isEmpty else { return }
         for w in selected {
             status[w] = 0
+            isolatedSnapshots.removeValue(forKey: w)
             let qRange = w * coordsPerWorld..<(w + 1) * coordsPerWorld
             let vRange = w * dofsPerWorld..<(w + 1) * dofsPerWorld
             state.q[qRange] = resetState.q[qRange]
             state.qd[vRange] = resetState.qd[vRange]
         }
+        syncEffectiveActivity(suppressed: Set(isolatedSnapshots.keys))
         publish(includeParentWrenches: false)
     }
 
@@ -639,15 +876,14 @@ final class SteelCPUSimulation {
         try solver.branch(state: &state, sourceWorld: source, targets: filtered)
         for t in filtered {
             status[t] = status[source]
-        }
-        if let pw = parentWrenchesStorage, linksPerWorld > 0 {
-            let stride = linksPerWorld * 6
-            let src = pw.floats.advanced(by: source * stride)
-            for t in filtered {
-                pw.floats.advanced(by: t * stride).update(from: src, count: stride)
+            if let iso = isolatedSnapshots[source] {
+                isolatedSnapshots[t] = iso
+            } else {
+                isolatedSnapshots.removeValue(forKey: t)
             }
         }
-        publish(includeParentWrenches: false)
+        syncEffectiveActivity(suppressed: Set(isolatedSnapshots.keys))
+        publish(includeParentWrenches: observables.contains(.bodyParentForce))
     }
 
     func snapshot(worlds selected: [Int]?) throws -> SteelCPUSnapshot {
@@ -662,24 +898,18 @@ final class SteelCPUSimulation {
             throw SteelCError(Int32(STEEL_ERROR_INTERNAL), "failed to capture CPU simulation snapshot")
         }
         let savedStatus = target.map { status[$0] }
-        var savedWrenches: [Float]? = nil
-        if let pw = parentWrenchesStorage {
-            let stride = linksPerWorld * 6
-            var copy = [Float](repeating: 0, count: target.count * stride)
-            if stride > 0 {
-                for (row, w) in target.enumerated() {
-                    let src = UnsafeBufferPointer(start: pw.floats.advanced(by: w * stride), count: stride)
-                    copy.replaceSubrange(row * stride..<(row + 1) * stride, with: src)
-                }
+        var savedIsolated: [Int: (q: [Float], qd: [Float])] = [:]
+        for (row, w) in target.enumerated() {
+            if let iso = isolatedSnapshots[w] {
+                savedIsolated[row] = iso
             }
-            savedWrenches = copy
         }
         return SteelCPUSnapshot(
             owner: self,
             worlds: target,
             refSnapshot: refSnap,
             status: savedStatus,
-            parentWrenches: savedWrenches)
+            isolatedSnapshots: savedIsolated)
     }
 
     func restore(_ snap: SteelCPUSnapshot, worlds selected: [Int]?) throws {
@@ -701,16 +931,14 @@ final class SteelCPUSimulation {
         for (i, w) in targets.enumerated() {
             let src = snap.worlds.count == 1 ? 0 : i
             status[w] = snap.status[src]
-            if let pw = parentWrenchesStorage, let saved = snap.parentWrenches, linksPerWorld > 0 {
-                let stride = linksPerWorld * 6
-                saved.withUnsafeBufferPointer { buf in
-                    if let base = buf.baseAddress {
-                        pw.floats.advanced(by: w * stride).update(from: base.advanced(by: src * stride), count: stride)
-                    }
-                }
+            if let iso = snap.isolatedSnapshots[src] {
+                isolatedSnapshots[w] = iso
+            } else {
+                isolatedSnapshots.removeValue(forKey: w)
             }
         }
-        publish(includeParentWrenches: false)
+        syncEffectiveActivity(suppressed: Set(isolatedSnapshots.keys))
+        publish(includeParentWrenches: observables.contains(.bodyParentForce))
     }
 
     // MARK: - Live Edits & Observables
@@ -764,14 +992,6 @@ final class SteelCPUSimulation {
         return edited
     }
 
-    func setLinkFrames(_ principalRotations: [Quat]) {
-        linkFrames = Self.buildInverseLinkFrames(
-            principalRotations,
-            worlds: worlds,
-            linksPerWorld: linksPerWorld)
-        publish(includeParentWrenches: false)
-    }
-
     func contactForces() -> [SteelContactForce] {
         solver.contactForces()
     }
@@ -781,18 +1001,55 @@ final class SteelCPUSimulation {
     }
 
     func setArticulationActivity(_ active: [Bool]) throws {
-        try solver.setArticulationActivity(active)
+        var effective = active
+        if !isolatedSnapshots.isEmpty {
+            for art in 0..<min(effective.count, model.articulationCount) {
+                if isolatedSnapshots[Int(model.articulationWorld[art])] != nil {
+                    effective[art] = false
+                }
+            }
+        }
+        try solver.setArticulationActivity(effective)
+        userArticulationActive = active
+        appliedArticulationActive = effective
+        var anyDeactivated = false
+        for art in 0..<min(active.count, model.articulationCount) where !active[art] {
+            zeroArticulationVelocities(art)
+            anyDeactivated = true
+        }
+        if anyDeactivated {
+            Self.write(state.qd, to: velocitiesStorage.floats)
+            writeIsolatedVelocitySnapshots()
+        }
     }
 
     func setBodyActive(_ body: Int, active: Bool) throws {
         try solver.setBodyActive(body, active: active)
+        if let j = model.jointChild.firstIndex(of: Int32(body)) {
+            let art = Int(model.jointArticulation[j])
+            if userArticulationActive.indices.contains(art) {
+                userArticulationActive[art] = active
+                appliedArticulationActive[art] = active
+            }
+            if !active {
+                zeroArticulationVelocities(art)
+                Self.write(state.qd, to: velocitiesStorage.floats)
+                writeIsolatedVelocitySnapshots()
+            }
+            if isolatedSnapshots[Int(model.articulationWorld[art])] != nil {
+                syncEffectiveActivity(suppressed: Set(isolatedSnapshots.keys))
+            }
+        }
     }
 
     func capacityFlags() -> [UInt32] {
         let raw = solver.constraintOverflow
         var out = [UInt32](repeating: 0, count: worlds + 1)
-        for i in 0..<min(raw.count, worlds + 1) {
-            out[i] = raw[i] ? 1 : 0
+        for i in 0..<min(raw.count, worlds + 1) where raw[i] {
+            out[i] = 1
+        }
+        for i in 0..<min(stickyExternalOverflow.count, worlds + 1) where stickyExternalOverflow[i] {
+            out[i] = 1
         }
         return out
     }
@@ -803,11 +1060,13 @@ final class SteelCPUSimulation {
         switch options.mode {
         case steel_compile_mode(STEEL_COMPILE_MODE_DISABLED):
             clearCompiled()
-            return fallbackReport()
+            return SteelSimulation.fallbackCompileReport(
+                backend: steel_backend(STEEL_BACKEND_CPU), dofsPerWorld: dofsPerWorld, worlds: worlds)
         case steel_compile_mode(STEEL_COMPILE_MODE_FULL_STEP):
             if options.allow_fallback != 0 {
                 clearCompiled()
-                return fallbackReport()
+                return SteelSimulation.fallbackCompileReport(
+                    backend: steel_backend(STEEL_BACKEND_CPU), dofsPerWorld: dofsPerWorld, worlds: worlds)
             }
             throw SteelCError(
                 Int32(STEEL_ERROR_UNSUPPORTED),
@@ -815,26 +1074,23 @@ final class SteelCPUSimulation {
         case steel_compile_mode(STEEL_COMPILE_MODE_AUTO),
              steel_compile_mode(STEEL_COMPILE_MODE_DYNAMICS_STAGE):
             let report = try solver.compile(
+                dt: dt,
                 verify: options.verify != 0,
                 verifyTolerance: options.verify_tolerance,
                 verifySteps: Int(options.verify_steps),
-                allowFallbackOnVerificationFailure: options.allow_fallback != 0)
+                allowFallbackOnVerificationFailure: options.allow_fallback != 0,
+                allowFallbackOnIneligibility: options.allow_fallback != 0)
             if !report.injected {
                 lastStepUsedCompiled = false
             }
-            var out = steel_compile_report()
-            out.struct_size = UInt32(MemoryLayout<steel_compile_report>.size)
+            var out = SteelSimulation.fallbackCompileReport(
+                backend: steel_backend(STEEL_BACKEND_CPU), dofsPerWorld: dofsPerWorld, worlds: worlds)
             out.strategy = steel_compile_strategy(
                 report.injected ? STEEL_COMPILE_STRATEGY_CPU_BAKED : STEEL_COMPILE_STRATEGY_FALLBACK_GENERAL)
-            out.cache_tier = steel_compile_cache_tier(STEEL_COMPILE_CACHE_NONE)
-            out.backend = steel_backend(STEEL_BACKEND_CPU)
-            out.dofs_per_world = UInt32(dofsPerWorld)
-            out.world_count = UInt32(worlds)
             out.compile_ms = report.compileMs
-            out.verification_passed = report.verificationPassed ? 1 : 0
+            out.verification_passed = (report.verificationPassed == true) ? 1 : 0
             out.max_error = report.maxError
             out.injected = report.injected ? 1 : 0
-            out.rolled_pgs = 0
             return out
         default:
             throw SteelCError.invalid("unknown compile mode \(options.mode)")
@@ -853,41 +1109,22 @@ final class SteelCPUSimulation {
         lastStepUsedCompiled = false
     }
 
-    private func fallbackReport() -> steel_compile_report {
-        var out = steel_compile_report()
-        out.struct_size = UInt32(MemoryLayout<steel_compile_report>.size)
-        out.strategy = steel_compile_strategy(STEEL_COMPILE_STRATEGY_FALLBACK_GENERAL)
-        out.cache_tier = steel_compile_cache_tier(STEEL_COMPILE_CACHE_NONE)
-        out.backend = steel_backend(STEEL_BACKEND_CPU)
-        out.dofs_per_world = UInt32(dofsPerWorld)
-        out.world_count = UInt32(worlds)
-        out.compile_ms = 0
-        out.verification_passed = 0
-        out.max_error = 0
-        out.injected = 0
-        out.rolled_pgs = 0
-        return out
-    }
-
     // MARK: - Helpers
 
-    private static func buildInverseLinkFrames(
-        _ principalRotations: [Quat],
-        worlds: Int,
-        linksPerWorld: Int
-    ) -> [Quat]? {
-        let total = worlds * linksPerWorld
-        guard !principalRotations.isEmpty, total > 0 else { return nil }
-        let identity = SIMD4<Float>(0, 0, 0, 1)
-        guard !principalRotations.allSatisfy({ $0.vector == identity }) else { return nil }
-        if principalRotations.count == total {
-            return principalRotations.map(\.inverse)
+    private func zeroArticulationVelocities(_ art: Int) {
+        let ds = Int(model.articulationDofStart[art])
+        let de = Int(model.articulationDofStart[art + 1])
+        for d in ds..<de where d < state.qd.count {
+            state.qd[d] = 0
         }
-        if principalRotations.count == linksPerWorld {
-            let oneWorld = principalRotations.map(\.inverse)
-            return Array(repeating: oneWorld, count: worlds).flatMap { $0 }
+    }
+
+    private func writeIsolatedVelocitySnapshots() {
+        guard !isolatedSnapshots.isEmpty, dofsPerWorld > 0 else { return }
+        let velPtr = velocitiesStorage.floats
+        for (w, snap) in isolatedSnapshots {
+            Self.write(snap.qd, to: velPtr.advanced(by: w * dofsPerWorld))
         }
-        return nil
     }
 
     private func validateStateRows(q: [Float], qd: [Float], rowCount: Int) throws {
@@ -926,39 +1163,10 @@ final class SteelCPUSimulation {
             }
             return values
         case .device(let buffer, let offset):
-            guard let device else {
+            guard let readback else {
                 throw SteelCError(Int32(STEEL_ERROR_METAL), "device state source requires a Metal device")
             }
-            let bytes = count * MemoryLayout<Float>.stride
-            guard buffer.device.registryID == device.registryID, offset >= 0, offset % 4 == 0,
-                  bytes <= buffer.length, offset <= buffer.length - bytes
-            else {
-                throw SteelCError.invalid("device state buffer range is invalid")
-            }
-            guard count > 0 else { return [] }
-            let host: UnsafeRawPointer
-            let staging: MTLBuffer?
-            if buffer.storageMode == .shared {
-                staging = nil
-                host = UnsafeRawPointer(buffer.contents() + offset)
-            } else {
-                guard let copy = device.makeBuffer(length: bytes, options: .storageModeShared),
-                      let cmd = device.makeCommandQueue()?.makeCommandBuffer(),
-                      let blit = cmd.makeBlitCommandEncoder()
-                else {
-                    throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot read device state")
-                }
-                blit.copy(from: buffer, sourceOffset: offset, to: copy, destinationOffset: 0, size: bytes)
-                blit.endEncoding()
-                cmd.commit()
-                cmd.waitUntilCompleted()
-                if let error = cmd.error { throw error }
-                staging = copy
-                host = UnsafeRawPointer(copy.contents())
-            }
-            return withExtendedLifetime(staging) {
-                Array(UnsafeBufferPointer(start: host.assumingMemoryBound(to: Float.self), count: count))
-            }
+            return try readback.readFloats(from: buffer, offset: offset, count: count)
         }
     }
 
@@ -982,21 +1190,33 @@ final class SteelCPUSimulation {
     private func publish(includeParentWrenches: Bool) {
         Self.write(state.q, to: coordinatesStorage.floats)
         Self.write(state.qd, to: velocitiesStorage.floats)
+        // `SteelRef::world_body_states` already transforms poses into each body's authored link frame.
         let bodyStates = solver.worldBodyStates(state)
         let posPtr = bodyPositionsStorage.pointer.assumingMemoryBound(to: SIMD4<Float>.self)
         let rotPtr = bodyRotationsStorage.pointer.assumingMemoryBound(to: SIMD4<Float>.self)
         let totalBodies = worlds * linksPerWorld
-        if let linkFrames, linkFrames.count == totalBodies {
-            for i in 0..<min(bodyStates.count, totalBodies) {
-                let pose = bodyStates[i].pose
-                posPtr[i] = SIMD4(pose.position, 0)
-                rotPtr[i] = (pose.rotation * linkFrames[i]).vector
-            }
-        } else {
-            for i in 0..<min(bodyStates.count, totalBodies) {
-                let pose = bodyStates[i].pose
-                posPtr[i] = SIMD4(pose.position, 0)
-                rotPtr[i] = pose.rotation.vector
+        for i in 0..<min(bodyStates.count, totalBodies) {
+            let pose = bodyStates[i].pose
+            posPtr[i] = SIMD4(pose.position, 0)
+            rotPtr[i] = pose.rotation.vector
+        }
+        if !isolatedSnapshots.isEmpty {
+            let coordPtr = coordinatesStorage.floats
+            let velPtr = velocitiesStorage.floats
+            for (w, snap) in isolatedSnapshots {
+                if coordsPerWorld > 0 {
+                    Self.write(snap.q, to: coordPtr.advanced(by: w * coordsPerWorld))
+                }
+                if dofsPerWorld > 0 {
+                    Self.write(snap.qd, to: velPtr.advanced(by: w * dofsPerWorld))
+                }
+                if !snap.q.allSatisfy(\.isFinite) && linksPerWorld > 0 {
+                    let b0 = w * linksPerWorld
+                    for b in b0..<(b0 + linksPerWorld) {
+                        posPtr[b] = SIMD4(repeating: Float.nan)
+                        rotPtr[b] = SIMD4(repeating: Float.nan)
+                    }
+                }
             }
         }
         if includeParentWrenches, let pw = parentWrenchesStorage {

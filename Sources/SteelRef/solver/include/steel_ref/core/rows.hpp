@@ -33,6 +33,57 @@ struct WarmLayout {
 
 // ── Two-Block Sparse Constraint Rows (per world) ───────────────────────────
 
+/// Int32-backed storage for RowType enabling strict-aliasing-clean zero-copy int32_t*
+/// exposure to the C/Swift internal row view while keeping typed RowType access in C++.
+struct RowTypeBuffer {
+    std::vector<int32_t> raw;
+
+    struct Ref {
+        int32_t& slot;
+
+        operator RowType() const noexcept { return static_cast<RowType>(slot); }
+        Ref& operator=(RowType v) noexcept {
+            slot = static_cast<int32_t>(v);
+            return *this;
+        }
+        Ref& operator=(const Ref& other) noexcept {
+            slot = other.slot;
+            return *this;
+        }
+        friend bool operator==(const Ref& a, RowType b) noexcept {
+            return a.slot == static_cast<int32_t>(b);
+        }
+        friend bool operator==(RowType a, const Ref& b) noexcept {
+            return static_cast<int32_t>(a) == b.slot;
+        }
+        friend bool operator!=(const Ref& a, RowType b) noexcept {
+            return a.slot != static_cast<int32_t>(b);
+        }
+        friend bool operator!=(RowType a, const Ref& b) noexcept {
+            return static_cast<int32_t>(a) != b.slot;
+        }
+        friend bool operator==(const Ref& a, const Ref& b) noexcept {
+            return a.slot == b.slot;
+        }
+        friend bool operator!=(const Ref& a, const Ref& b) noexcept {
+            return a.slot != b.slot;
+        }
+        template <typename OStream>
+        friend OStream& operator<<(OStream& os, const Ref& r) {
+            os << r.slot;
+            return os;
+        }
+    };
+
+    void assign(size_t n, RowType v) { raw.assign(n, static_cast<int32_t>(v)); }
+    size_t size() const noexcept { return raw.size(); }
+    bool empty() const noexcept { return raw.empty(); }
+    Ref operator[](size_t i) noexcept { return Ref{raw[i]}; }
+    RowType operator[](size_t i) const noexcept { return static_cast<RowType>(raw[i]); }
+    int32_t* data() noexcept { return raw.data(); }
+    const int32_t* data() const noexcept { return raw.data(); }
+};
+
 struct WorldRows {
     int32_t max_rows = 0;
     int32_t stride = 0;  // 2 * block_dofs
@@ -56,7 +107,7 @@ struct WorldRows {
     std::vector<float> rhs;                // [max_rows]
     std::vector<float> rhs_unbiased;       // [max_rows]
     std::vector<float> lambda;             // [max_rows]
-    std::vector<RowType> type;             // [max_rows]
+    RowTypeBuffer type;                    // [max_rows] (int32_t-backed RowType)
     std::vector<int32_t> parent;           // [max_rows]
     std::vector<float> mu;                 // [max_rows]
     std::vector<float> phi;                // [max_rows]

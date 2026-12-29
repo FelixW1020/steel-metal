@@ -34,6 +34,10 @@ void accumulate_angular_block(
 /// Evaluate `J_row * v` over the row's populated articulation blocks.
 float row_dot_velocity(const WorldRows& r, int32_t row, const float* v) noexcept;
 
+/// Evaluate off-diagonal Delassus coupling `J_test * Y_response` across overlapping blocks.
+float row_coupling_jy(
+    const WorldRows& r, int32_t test, int32_t response, bool use_split = false) noexcept;
+
 /// Apply `v += (use_split ? Y_split : Y)_row * delta` over the row's populated blocks.
 void apply_row_impulse(
     const WorldRows& r, int32_t row, float delta, float* v, bool use_split = false) noexcept;

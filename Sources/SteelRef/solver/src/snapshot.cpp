@@ -42,6 +42,13 @@ inline void push_xform_bits(std::vector<uint32_t>& out, const Transformf& t) {
     push_f32_bits(out, t.rot.w);
 }
 
+inline bool is_valid_snapshot_state_view(const ModelData& m, const StateView& state) noexcept {
+    if (state.coord_count != m.coord_count || state.dof_count != m.dof_count) return false;
+    if (m.coord_count > 0 && state.q == nullptr) return false;
+    if (m.dof_count > 0 && state.qd == nullptr) return false;
+    return true;
+}
+
 }  // namespace
 
 DebugSnapshot RefSolver::debug_snapshot(const StateView& state, int32_t world) const {
@@ -102,9 +109,10 @@ DebugSnapshot RefSolver::debug_snapshot(const StateView& state, int32_t world) c
 
     snap.constraint_velocities.resize(static_cast<size_t>(dofs));
     snap.final_velocities.resize(static_cast<size_t>(dofs));
+    const bool has_valid_qd = (state.qd != nullptr && state.dof_count == model_.dof_count);
     for (int32_t k = 0; k < dofs; ++k) {
         snap.constraint_velocities[static_cast<size_t>(k)] = ws_.v_out[static_cast<size_t>(d0 + k)];
-        snap.final_velocities[static_cast<size_t>(k)] = (state.qd != nullptr) ? state.qd[d0 + k] : 0.0f;
+        snap.final_velocities[static_cast<size_t>(k)] = has_valid_qd ? state.qd[d0 + k] : 0.0f;
     }
     return snap;
 }
@@ -198,6 +206,9 @@ void RefSolver::reset_world_contact_history(int32_t world) {
 
 WorldSnapshot RefSolver::snapshot(const StateView& state, const int32_t* worlds, int32_t count) const {
     WorldSnapshot snap;
+    if (!is_valid_snapshot_state_view(model_, state)) {
+        return snap;
+    }
     snap.step_counter = ws_.step_counter;
     snap.time = (state.time != nullptr) ? *state.time : 0.0;
     snap.previous_warm_dt = ws_.previous_warm_dt;
@@ -222,6 +233,7 @@ WorldSnapshot RefSolver::snapshot(const StateView& state, const int32_t* worlds,
     snap.warm_contact_normals.resize(nw);
     snap.position_lambda_snapshot.resize(nw);
     snap.row_lambda.resize(nw);
+    snap.H.resize(nw);
     snap.L.resize(nw);
     snap.closure_broken.resize(nw);
     snap.closure_row_scale.resize(nw);
@@ -307,6 +319,7 @@ WorldSnapshot RefSolver::snapshot(const StateView& state, const int32_t* worlds,
             const int32_t l_begin = ws_.art_mat_offset[static_cast<size_t>(a0)];
             const int32_t l_end = ws_.art_mat_offset[static_cast<size_t>(a1)];
             if (l_end > l_begin) {
+                snap.H[row].assign(ws_.H.begin() + l_begin, ws_.H.begin() + l_end);
                 snap.L[row].assign(ws_.L.begin() + l_begin, ws_.L.begin() + l_end);
             }
         }
@@ -409,6 +422,7 @@ Status RefSolver::restore(
     const WorldSnapshot& snap, StateView& state,
     const int32_t* target_worlds, int32_t count
 ) {
+    if (!is_valid_snapshot_state_view(model_, state)) return Status::InvalidArgument;
     if (snap.world_ids.empty()) return Status::InvalidArgument;
     std::vector<int32_t> targets;
     if (target_worlds == nullptr || count <= 0) {
@@ -529,7 +543,10 @@ Status RefSolver::restore(
         if (a1 > a0) {
             const int32_t l_begin = ws_.art_mat_offset[static_cast<size_t>(a0)];
             const int32_t l_end = ws_.art_mat_offset[static_cast<size_t>(a1)];
-            if (static_cast<size_t>(l_end - l_begin) == snap.L[src].size()) {
+            if (src < snap.H.size() && static_cast<size_t>(l_end - l_begin) == snap.H[src].size()) {
+                std::copy(snap.H[src].begin(), snap.H[src].end(), ws_.H.begin() + l_begin);
+            }
+            if (src < snap.L.size() && static_cast<size_t>(l_end - l_begin) == snap.L[src].size()) {
                 std::copy(snap.L[src].begin(), snap.L[src].end(), ws_.L.begin() + l_begin);
             }
         }
@@ -575,30 +592,36 @@ Status RefSolver::restore(
             ws_.friction_patch_history[k] = std::move(hist);
         }
 
-        // Restore external pair identities into free slots.
-        for (const auto& entry : snap.external_pair_entries[src]) {
-            if (ws_.external_pair_identity_limit <= 0) break;
-            int32_t free_id = -1;
-            for (int32_t s = 0; s < ws_.external_pair_identity_limit; ++s) {
-                if (!ws_.external_pair_key_by_id[static_cast<size_t>(s)].has_value()) {
-                    free_id = s;
-                    break;
+        // Restore external pair identities into free slots. When the contact shape map uses
+        // global shape indices, external pair keys from another world refer to shapes owned by
+        // that source world, so drop them cleanly when restoring/branching to a different world.
+        const bool drop_global_external =
+            model_.contact_body_of_shape_is_global && (tw != snap.world_ids[src]);
+        if (!drop_global_external) {
+            for (const auto& entry : snap.external_pair_entries[src]) {
+                if (ws_.external_pair_identity_limit <= 0) break;
+                int32_t free_id = -1;
+                for (int32_t s = 0; s < ws_.external_pair_identity_limit; ++s) {
+                    if (!ws_.external_pair_key_by_id[static_cast<size_t>(s)].has_value()) {
+                        free_id = s;
+                        break;
+                    }
                 }
-            }
-            if (free_id < 0) break;
-            ExternalPairKey k = entry.key;
-            k.world = tw;
-            ws_.external_pair_identity[k] = free_id;
-            ws_.external_pair_key_by_id[static_cast<size_t>(free_id)] = k;
-            ws_.external_feature_slots[static_cast<size_t>(free_id)] = entry.feature_slots;
-            const size_t base = static_cast<size_t>(free_id) * WarmLayout::kRowsPerPair;
-            for (int32_t j = 0; j < WarmLayout::kRowsPerPair && base + static_cast<size_t>(j) < ws_.warm_lambda.size(); ++j) {
-                ws_.warm_lambda[base + static_cast<size_t>(j)] = entry.warm_lambda[static_cast<size_t>(j)];
-            }
-            if (!ws_.warm_contact_normals.empty()) {
-                const size_t nbase = static_cast<size_t>(free_id) * WarmLayout::kContactsPerPair;
-                for (int32_t j = 0; j < WarmLayout::kContactsPerPair && nbase + static_cast<size_t>(j) < ws_.warm_contact_normals.size(); ++j) {
-                    ws_.warm_contact_normals[nbase + static_cast<size_t>(j)] = entry.warm_normals[static_cast<size_t>(j)];
+                if (free_id < 0) break;
+                ExternalPairKey k = entry.key;
+                k.world = tw;
+                ws_.external_pair_identity[k] = free_id;
+                ws_.external_pair_key_by_id[static_cast<size_t>(free_id)] = k;
+                ws_.external_feature_slots[static_cast<size_t>(free_id)] = entry.feature_slots;
+                const size_t base = static_cast<size_t>(free_id) * WarmLayout::kRowsPerPair;
+                for (int32_t j = 0; j < WarmLayout::kRowsPerPair && base + static_cast<size_t>(j) < ws_.warm_lambda.size(); ++j) {
+                    ws_.warm_lambda[base + static_cast<size_t>(j)] = entry.warm_lambda[static_cast<size_t>(j)];
+                }
+                if (!ws_.warm_contact_normals.empty()) {
+                    const size_t nbase = static_cast<size_t>(free_id) * WarmLayout::kContactsPerPair;
+                    for (int32_t j = 0; j < WarmLayout::kContactsPerPair && nbase + static_cast<size_t>(j) < ws_.warm_contact_normals.size(); ++j) {
+                        ws_.warm_contact_normals[nbase + static_cast<size_t>(j)] = entry.warm_normals[static_cast<size_t>(j)];
+                    }
                 }
             }
         }
@@ -642,6 +665,7 @@ Status RefSolver::restore(
 Status RefSolver::branch(
     StateView& state, int32_t source_world, const int32_t* targets, int32_t count
 ) {
+    if (!is_valid_snapshot_state_view(model_, state)) return Status::InvalidArgument;
     if (source_world < 0 || source_world >= model_.world_count) return Status::InvalidArgument;
     if (targets == nullptr || count <= 0) return Status::Ok;
 

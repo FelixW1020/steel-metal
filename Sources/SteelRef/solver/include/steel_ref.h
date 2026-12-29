@@ -517,6 +517,13 @@ int32_t steel_ref_model_set_reduction_groups(
     int32_t count
 );
 
+/* Set per-body authored principal-frame rotations from flat xyzw quaternions (4 * body_count floats). */
+int32_t steel_ref_model_set_authored_body_rotations(
+    steel_ref_model* model,
+    const float* rotations_xyzw,
+    int32_t body_count
+);
+
 /* ── Solver Lifecycle ───────────────────────────────────────────────────── */
 
 steel_ref_solver* steel_ref_solver_create(
@@ -601,6 +608,13 @@ int32_t steel_ref_get_body_mass_properties(
     steel_ref_vec3* out_inertia,
     steel_ref_quat* out_authored_rotation
 );
+/* Copy compiled joint parent/child frames (joint_xp / joint_xc) out of solver (either pointer may be NULL). */
+int32_t steel_ref_get_joint_frames(
+    const steel_ref_solver* solver,
+    steel_ref_transform* joint_xp_out,
+    steel_ref_transform* joint_xc_out,
+    int32_t joint_count
+);
 void steel_ref_get_active_masks(
     const steel_ref_solver* solver,
     uint8_t* out_art_active,
@@ -670,6 +684,9 @@ int32_t steel_ref_set_body_inertia(
     float mass,
     steel_ref_vec3 principal_inertia
 );
+/* Update mass, COM, and/or full 3x3 inertia tensor for world-local `body` in `world`
+ * (`world < 0` edits that local body across all worlds). For global body indices, use
+ * `steel_ref_set_body_mass_properties_batch`. */
 int32_t steel_ref_set_body_mass_properties(
     steel_ref_solver* solver,
     int32_t world,

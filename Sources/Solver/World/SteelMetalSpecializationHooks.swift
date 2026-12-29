@@ -33,7 +33,7 @@ public struct SteelMetalDynamicsOptionsStamp: Equatable, Sendable {
 /// Snapshot of the `SteelOptions` fields that affect compiled constraint-stage pipelines
 /// (`steel_response` and `steel_gs_solve`).
 public struct SteelMetalConstraintOptionsStamp: Equatable, Sendable {
-    public let frictionCoupledMode: UInt32
+    public let frictionModel: SteelFrictionModel
     public let nesterovMomentum: Bool
     public let pinchBlocks: Bool
     public let contactWarmStart: Bool
@@ -42,7 +42,7 @@ public struct SteelMetalConstraintOptionsStamp: Equatable, Sendable {
     public let predictsContacts: Bool
 
     public init(options: SteelOptions) {
-        frictionCoupledMode = options.frictionModel.coupledMode
+        frictionModel = options.frictionModel
         nesterovMomentum = options.nesterovMomentum
         pinchBlocks = options.pinchBlocks
         contactWarmStart = options.contactWarmStart
@@ -50,6 +50,31 @@ public struct SteelMetalConstraintOptionsStamp: Equatable, Sendable {
         sleepEnabled = options.sleepEnabled
         predictsContacts = options.speculativeContactGapMax != nil
     }
+}
+
+/// Read-only snapshot of `SteelMetalSolver` state and compiled shader layout parameters
+/// consumed by `SolverTools` for eligibility checking, constraint specialization, and verification.
+package struct SteelMetalCompilationProfile: Sendable {
+    package let worldLanes: Int
+    package let serialWorldDofs: Int
+    package let colorGroups: Int
+    package let longestFactorRow: Int
+    package let factorRows: Bool
+    package let closureScratchBytes: Int
+    package let maxWorldDofs: Int
+    package let usesCompactRows: Bool
+    package let usesDeviceDynamicsScratch: Bool
+    package let predictsContacts: Bool
+    package let hasJointFrictionLoad: Bool
+    package let hasPrescribedMotion: Bool
+    package let hasRodTree: Bool
+    package let hasClosureMotion: Bool
+    package let hadSleepEnabledDuringRun: Bool
+    package let hasRecordingTape: Bool
+    package let hasConstraintSolutionTape: Bool
+    package let usesBodyWrenches: Bool
+    package let hasNonUniformGravityState: Bool
+    package let canBuildSpecializedConstraintLibrary: Bool
 }
 
 /// Compiled `steel_gs_solve` pipeline paired with the optimal SIMD lane width (`8`, `16`, or `32`)
@@ -145,6 +170,7 @@ public struct SteelMetalDynamicsContext {
     public let refreshMass: Bool
     public let partialMassRefresh: Bool
     public let posesPublished: Bool
+    public let predictsContacts: Bool
     public let stepCounter: Int
     public let modelRevision: Int
     public let options: SteelOptions

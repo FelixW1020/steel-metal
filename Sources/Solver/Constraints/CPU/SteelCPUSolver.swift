@@ -72,9 +72,6 @@ public final class SteelCPUSolver {
     static let contactHardTarget: UInt8 = 1 << 0
     static let contactInvalidHistory: UInt8 = 1 << 1
     static let contactImpact: UInt8 = 1 << 2
-    static let contactStartedSliding: UInt8 = 1 << 3
-    /// A Steel rebound target replaced the bias (SteelImpactModel.steelBias).
-    static let contactRebound: UInt8 = 1 << 5
 
     package let refSolver: OpaquePointer
     package var refRegistry: OpaquePointer?
@@ -84,7 +81,11 @@ public final class SteelCPUSolver {
     public let capacity: SteelCapacity
     public let contactStorage: SteelContactStorage
     public let articulatedContactResponse: SteelArticulatedContactResponse
-    let pinchBlocksInactiveReason: String?
+    private let pinchTopologyReason: String?
+
+    var pinchBlocksInactiveReason: String? {
+        options.pinchBlocks ? pinchTopologyReason : "disabled by SteelOptions.pinchBlocks = false"
+    }
 
     public var options: SteelOptions {
         didSet {
@@ -528,13 +529,7 @@ public final class SteelCPUSolver {
         return nil
     }
 
-    private static func pinchTopologyInactiveReason(
-        model: SteelModel,
-        options: SteelOptions
-    ) -> String? {
-        if !options.pinchBlocks {
-            return "disabled by SteelOptions.pinchBlocks = false"
-        }
+    private static func pinchTopologyInactiveReason(model: SteelModel) -> String? {
         if model.maxWorldDofs <= 0 {
             return "model has no degrees of freedom"
         }
@@ -587,7 +582,8 @@ public final class SteelCPUSolver {
         model: SteelModel, options: SteelOptions = SteelOptions(),
         configuration: SteelSolverConfiguration,
         capacity: SteelCapacity = SteelCapacity(),
-        contactStorage: SteelContactStorage = .compatible
+        contactStorage: SteelContactStorage = .compatible,
+        authoredBodyRotations: [Quat] = []
     ) throws {
         guard configuration.solveMode == .serial else {
             throw SteelConfigurationError.unsupported("colored scheduling requires a Metal solver")
@@ -618,6 +614,7 @@ public final class SteelCPUSolver {
             model: model, options: options, capacity: capacity,
             contactStorage: contactStorage,
             articulatedContactResponse: configuration.articulatedContactResponse,
+            authoredBodyRotations: authoredBodyRotations,
             strictValidation: true)
     }
 
@@ -625,13 +622,15 @@ public final class SteelCPUSolver {
         model: SteelModel, options: SteelOptions = SteelOptions(),
         capacity: SteelCapacity = SteelCapacity(),
         contactStorage: SteelContactStorage = .compatible,
-        articulatedContactResponse: SteelArticulatedContactResponse = .immediate
+        articulatedContactResponse: SteelArticulatedContactResponse = .immediate,
+        authoredBodyRotations: [Quat] = []
     ) {
         do {
             try self.init(
                 model: model, options: options, capacity: capacity,
                 contactStorage: contactStorage,
                 articulatedContactResponse: articulatedContactResponse,
+                authoredBodyRotations: authoredBodyRotations,
                 strictValidation: false)
         } catch {
             preconditionFailure("SteelRef solver initialization failed: \(error)")
@@ -643,6 +642,7 @@ public final class SteelCPUSolver {
         capacity: SteelCapacity,
         contactStorage: SteelContactStorage,
         articulatedContactResponse: SteelArticulatedContactResponse,
+        authoredBodyRotations: [Quat],
         strictValidation: Bool
     ) throws {
         let capacity = capacity.constraintFamilies == nil && options.constraintFamilies != nil
@@ -669,12 +669,12 @@ public final class SteelCPUSolver {
         self.supportsNesterovMomentum = options.nesterovMomentum
         self.hasContactAdhesion = model.hasContactAdhesion
         self.hasContactTorsion = model.hasContactTorsion
-        self.pinchBlocksInactiveReason = Self.pinchTopologyInactiveReason(model: model, options: options)
+        self.pinchTopologyReason = Self.pinchTopologyInactiveReason(model: model)
         self.gravityState = SteelGravityState(
             uniform: model.gravity,
             usesAuthored: !model.initialArticulationGravities.isEmpty)
 
-        let builtModel = try makeSteelRefModel(from: model)
+        let builtModel = try makeSteelRefModel(from: model, authoredBodyRotations: authoredBodyRotations)
         defer { steel_ref_model_destroy(builtModel) }
         var cfg = steel_ref_solver_config()
         steel_ref_solver_config_init(&cfg)
@@ -794,10 +794,11 @@ public final class SteelCPUSolver {
     public func worldBodyStates(_ state: SteelState) -> [SteelBodyState] {
         let base = rawWorldBodyStates(state)
         guard !model.passthroughTwists.isEmpty else { return base }
+        let compiledPoses = bodyQ
         return base.indices.map { i in
             if let twist = model.passthroughTwists[i] {
                 let pose = base[i].pose
-                let com = pose.rotation.act(model.bodyCom[i])
+                let com = compiledPoses[i].rotation.act(model.bodyCom[i])
                 return SteelBodyState(
                     pose: pose,
                     linearVelocity: twist.linear - simd_cross(twist.angular, com),
@@ -815,12 +816,15 @@ public final class SteelCPUSolver {
             sceneBodyOfSteelBody.count == model.bodyCount,
             "Steel body map does not match model")
         let states = rawWorldBodyStates(state)
+        // External collision colliders are compiled in each body's principal frame (`bodyQ`),
+        // matching Metal's `bodyRotations` rather than authored `linkRotations`.
+        let compiledPoses = bodyQ
         let dynamic = (0..<model.bodyCount).map { body -> BodyPoseRecord in
             let s = states[body]
             return BodyPoseRecord(
                 body: sceneBodyOfSteelBody[body],
                 position: s.pose.position,
-                rotation: s.pose.rotation,
+                rotation: compiledPoses[body].rotation,
                 linearVelocity: s.linearVelocity,
                 angularVelocity: s.angularVelocity)
         }

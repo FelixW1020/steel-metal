@@ -40,9 +40,10 @@ struct WorldSnapshot {
     std::vector<std::vector<float>> warm_lambda;
     std::vector<std::vector<Vec3f>> warm_contact_normals;
 
-    // Row & position impulses + mass Cholesky factors L per world
+    // Row & position impulses + mass matrices H and Cholesky factors L per world
     std::vector<std::vector<float>> position_lambda_snapshot;
     std::vector<std::vector<float>> row_lambda;
+    std::vector<std::vector<float>> H;
     std::vector<std::vector<float>> L;
 
     // Loop-closure fracture & eigenbasis scales per world

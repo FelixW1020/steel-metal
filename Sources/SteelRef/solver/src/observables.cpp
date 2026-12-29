@@ -271,36 +271,12 @@ std::vector<SpatialForce> indexed_contact_forces(
     return out;
 }
 
-namespace stages {
-
-Status sleep_and_observables(StepContext& ctx, void* /*user_ctx*/) {
-    if ((ctx.options.observables & kObserveContactForce) != 0u) {
-        compute_contact_forces(ctx.model, ctx.dt, ctx.ws, ctx.rows);
-    }
-    if ((ctx.options.observables & kObserveBodyParentForce) != 0u) {
-        compute_body_parent_forces(ctx.model, ctx.options, ctx.state, ctx.dt, ctx.ws, ctx.rows);
-    }
-    if (ctx.options.sleep_enabled) {
-        update_sleep_islands(ctx.model, ctx.options, ctx.state, ctx.dt, ctx.ws, ctx.rows);
-        if (ctx.state.qd != nullptr) {
-            for (int32_t art = 0; art < ctx.model.articulation_count; ++art) {
-                const size_t ai = static_cast<size_t>(art);
-                if (!ctx.ws.art_is_asleep(art)) continue;
-                if (ai < ctx.model.art_is_kinematic.size() && ctx.model.art_is_kinematic[ai] != 0) continue;
-                const int32_t d0 = ctx.model.art_dof_start[ai];
-                const int32_t d1 = d0 + ctx.model.art_dof_count[ai];
-                for (int32_t d = d0; d < d1; ++d) {
-                    ctx.state.qd[d] = 0.0f;
-                }
-            }
-        }
-    }
-    return Status::Ok;
-}
-
-}  // namespace stages
-
 std::vector<BodyState> RefSolver::world_body_states(const StateView& state) {
+    if (state.coord_count != model_.coord_count || state.dof_count != model_.dof_count ||
+        (model_.coord_count > 0 && state.q == nullptr) ||
+        (model_.dof_count > 0 && state.qd == nullptr)) {
+        return {};
+    }
     update_body_motion(state);
     std::vector<BodyState> out(static_cast<size_t>(std::max(model_.body_count, 0)));
     for (int32_t b = 0; b < model_.body_count; ++b) {
@@ -330,6 +306,11 @@ void RefSolver::apply_point_spring(
     const StateView& state, float* applied_tau
 ) {
     if (body < 0 || body >= model_.body_count || applied_tau == nullptr) return;
+    if (state.coord_count != model_.coord_count || state.dof_count != model_.dof_count ||
+        (model_.coord_count > 0 && state.q == nullptr) ||
+        (model_.dof_count > 0 && state.qd == nullptr)) {
+        return;
+    }
     update_body_motion(state);
     const size_t bi = static_cast<size_t>(body);
     const Vec3f point = ws_.body_q[bi].point(local_anchor);

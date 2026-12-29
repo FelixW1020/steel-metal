@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "steel_ref/abi/hash.hpp"
+#include "steel_ref/constraints/contact_stream.hpp"
 #include "steel_ref/core/specialization.hpp"
 #include "steel_ref/core/types.hpp"
 #include "steel_ref/dynamics/dynamics_kernels.hpp"
@@ -19,40 +21,6 @@ namespace steel_ref {
 
 namespace {
 
-inline void fnv1a_mix_u64(uint64_t& h, uint64_t v) noexcept {
-    h ^= v;
-    h *= 1099511628211ULL;
-}
-
-inline void fnv1a_mix_i32(uint64_t& h, int32_t v) noexcept {
-    fnv1a_mix_u64(h, static_cast<uint64_t>(static_cast<uint32_t>(v)));
-}
-
-inline void fnv1a_mix_f32(uint64_t& h, float v) noexcept {
-    if (v == 0.0f) v = 0.0f;  // Canonicalize -0.0f to +0.0f
-    uint32_t bits = 0;
-    std::memcpy(&bits, &v, sizeof(bits));
-    fnv1a_mix_u64(h, static_cast<uint64_t>(bits));
-}
-
-inline void fnv1a_mix_vec3(uint64_t& h, const Vec3f& v) noexcept {
-    fnv1a_mix_f32(h, v.x);
-    fnv1a_mix_f32(h, v.y);
-    fnv1a_mix_f32(h, v.z);
-}
-
-inline void fnv1a_mix_quat(uint64_t& h, const Quatf& q) noexcept {
-    fnv1a_mix_f32(h, q.x);
-    fnv1a_mix_f32(h, q.y);
-    fnv1a_mix_f32(h, q.z);
-    fnv1a_mix_f32(h, q.w);
-}
-
-inline void fnv1a_mix_transform(uint64_t& h, const Transformf& t) noexcept {
-    fnv1a_mix_vec3(h, t.pos);
-    fnv1a_mix_quat(h, t.rot);
-}
-
 inline uint64_t lookup_art_hash(const ModelData& m, int32_t art) noexcept {
     const size_t idx = static_cast<size_t>(art);
     return idx < m.art_morphology_hash.size() ? m.art_morphology_hash[idx] : m.compute_morphology_hash(art);
@@ -65,15 +33,18 @@ inline uint64_t lookup_art_hash(const ModelData& m, int32_t art) noexcept {
 // ════════════════════════════════════════════════════════════════════════════
 
 uint64_t Options::compute_dynamics_options_hash() const noexcept {
-    uint64_t h = 14695981039346656037ULL;
+    uint64_t h = kFnv1aOffsetBasis;
     fnv1a_mix_i32(h, scale_saturated_drives ? 1 : 0);
     fnv1a_mix_f32(h, mass_matrix_relative_load);
     fnv1a_mix_f32(h, angular_damping);
+    fnv1a_mix_i32(h, fuse_joint_velocity_limits ? 1 : 0);
+    fnv1a_mix_i32(h, std::isfinite(velocity_limit_activation_fraction) ? 1 : 0);
+    fnv1a_mix_i32(h, closure_direct_solve ? 1 : 0);
     return h == 0 ? 1ULL : h;
 }
 
 uint64_t ModelData::compute_morphology_hash(int32_t art) const noexcept {
-    uint64_t h = 14695981039346656037ULL;
+    uint64_t h = kFnv1aOffsetBasis;
     const size_t a = static_cast<size_t>(art);
     const int32_t j_start = art_joint_start[a];
     const int32_t j_end = art_joint_start[a + 1];
@@ -273,14 +244,17 @@ void ModelData::finalize_integrated() {
         }
     }
 
-    // 8. body_has_response_dof
-    std::vector<int32_t> joint_of_body(nb, -1);
+    // 8. body_joint & body_has_response_dof
+    body_joint.assign(nb, -1);
     for (int32_t j = 0; j < joint_count; ++j) {
-        joint_of_body[static_cast<size_t>(joint_child[static_cast<size_t>(j)])] = j;
+        const int32_t child = joint_child[static_cast<size_t>(j)];
+        if (child >= 0 && static_cast<size_t>(child) < nb) {
+            body_joint[static_cast<size_t>(child)] = j;
+        }
     }
     body_has_response_dof.assign(nb, 0);
     for (int32_t body = 0; body < body_count; ++body) {
-        int32_t j = joint_of_body[static_cast<size_t>(body)];
+        int32_t j = body_joint[static_cast<size_t>(body)];
         while (j >= 0) {
             if (!joint_is_prescribed(j) &&
                 joint_qd_start[static_cast<size_t>(j + 1)] > joint_qd_start[static_cast<size_t>(j)]) {
@@ -509,61 +483,7 @@ void Workspace::allocate(
     sleep_state.assign(na, SleepArticulationState{});
 
     // Built-in deterministic pair enumeration matching steelInternalPairs
-    pair_body_a.clear();
-    pair_body_b.clear();
-    pair_world_start.assign(nw + 1, 0);
-    if (storage == ContactStorageMode::Compatible) {
-        std::vector<std::vector<int32_t>> world_bodies(nw);
-        for (int32_t b = 0; b < m.body_count; ++b) {
-            if (m.body_shape[static_cast<size_t>(b)].type != ShapeType::None) {
-                world_bodies[static_cast<size_t>(m.body_world[static_cast<size_t>(b)])].push_back(b);
-            }
-        }
-        const int32_t per_world = std::max(m.body_count / std::max(m.world_count, 1), 1);
-        const bool global_excl = m.collision_excluded_is_global;
-        for (size_t w = 0; w < nw; ++w) {
-            pair_world_start[w] = static_cast<int32_t>(pair_body_a.size());
-            const auto& bodies = world_bodies[w];
-            if (m.ground_enabled) {
-                for (int32_t b : bodies) {
-                    if (m.body_has_response_dof[static_cast<size_t>(b)] != 0) {
-                        pair_body_a.push_back(b);
-                        pair_body_b.push_back(-1);
-                    }
-                }
-            }
-            for (int32_t b : bodies) {
-                if (m.body_has_response_dof[static_cast<size_t>(b)] == 0) continue;
-                const uint64_t local = static_cast<uint64_t>(static_cast<uint32_t>(global_excl ? b : (b % per_world)));
-                for (size_t s = 0; s < m.static_shapes.size(); ++s) {
-                    const uint64_t key = (local << 32) | static_cast<uint64_t>(static_cast<uint32_t>(s));
-                    if (m.collision_excluded_static.find(key) == m.collision_excluded_static.end()) {
-                        pair_body_a.push_back(b);
-                        pair_body_b.push_back(static_cast<int32_t>(-2 - static_cast<int32_t>(s)));
-                    }
-                }
-            }
-            for (size_t i = 0; i < bodies.size(); ++i) {
-                for (size_t j = i + 1; j < bodies.size(); ++j) {
-                    const int32_t bi = bodies[i];
-                    const int32_t bj = bodies[j];
-                    if (m.body_has_response_dof[static_cast<size_t>(bi)] == 0 &&
-                        m.body_has_response_dof[static_cast<size_t>(bj)] == 0) {
-                        continue;
-                    }
-                    const uint64_t li = static_cast<uint64_t>(static_cast<uint32_t>(global_excl ? bi : (bi % per_world)));
-                    const uint64_t lj = static_cast<uint64_t>(static_cast<uint32_t>(global_excl ? bj : (bj % per_world)));
-                    const uint64_t lo = std::min(li, lj);
-                    const uint64_t hi = std::max(li, lj);
-                    const uint64_t key = (lo << 32) | hi;
-                    if (m.collision_excluded.find(key) != m.collision_excluded.end()) continue;
-                    pair_body_a.push_back(bi);
-                    pair_body_b.push_back(bj);
-                }
-            }
-        }
-        pair_world_start[nw] = static_cast<int32_t>(pair_body_a.size());
-    }
+    build_internal_pairs(m, storage, pair_body_a, pair_body_b, pair_world_start);
     native_feature_slots.assign(pair_body_a.size(), FeatureSlots{});
 
     body_speed_bound.assign(nb, 0.0f);
@@ -802,21 +722,6 @@ void dispatch_cholesky_solve_art(
         }
     }
     cholesky_solve_art(m, art, x_at_base, ws);
-}
-
-bool dispatch_fused_prepare_art(
-    const ModelData& m, const Options& opt, const StateView& s, float dt, int32_t art, Workspace& ws,
-    const SpecializationRegistry* reg
-) {
-    if (reg != nullptr) {
-        if (const auto* ks = reg->find_articulation_kernels(
-                art, lookup_art_hash(m, art), opt.compute_dynamics_options_hash());
-            ks != nullptr && ks->fused_prepare != nullptr) {
-            ks->fused_prepare(m, opt, s, dt, art, ws, ks->user_ctx);
-            return true;
-        }
-    }
-    return false;
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1172,6 +1077,11 @@ void integrate_state(
         for (int32_t j = 0; j < m.joint_count; ++j) {
             const size_t jj = static_cast<size_t>(j);
             if (m.joint_type[jj] != static_cast<int32_t>(JointType::Cable)) continue;
+            const int32_t art = m.joint_art[jj];
+            const size_t ai = static_cast<size_t>(art);
+            if ((ai < ws.art_active.size() && ws.art_active[ai] == 0) || ws.art_is_asleep(art)) {
+                continue;
+            }
             const float decay = m.joint_dahl_tau[jj];
             const float limit = m.joint_dahl_eps_max[jj];
             if (!(decay > 0.0f && limit > 0.0f)) continue;
@@ -1206,10 +1116,17 @@ void integrate_state(
             if (flag != 0) { has_cable_closure = true; break; }
         }
         if (has_cable_closure) {
+            // Use local temporaries so Stage 12 never overwrites ws.body_q / body_com_world / art_origin
+            // needed by Stage 13 observables (e.g., compute_body_parent_forces).
+            std::vector<Transformf> post_body_q = ws.body_q;
+            std::vector<Vec3f> post_body_com = ws.body_com_world;
             for (int32_t art = 0; art < m.articulation_count; ++art) {
-                if (ws.art_active[static_cast<size_t>(art)] == 0) continue;
-                ws.art_origin[static_cast<size_t>(art)] = forward_kinematics_art<float>(
-                    m, art, state.q, ws.body_q.data(), ws.body_com_world.data());
+                const size_t ai = static_cast<size_t>(art);
+                if ((ai < ws.art_active.size() && ws.art_active[ai] == 0) || ws.art_is_asleep(art)) {
+                    continue;
+                }
+                (void)forward_kinematics_art<float>(
+                    m, art, state.q, post_body_q.data(), post_body_com.data());
             }
             const size_t nc = m.closure_body_a.size();
             for (size_t c = 0; c < nc; ++c) {
@@ -1217,13 +1134,26 @@ void integrate_state(
                 const float decay = m.closure_cable_dahl_tau[c];
                 const float limit = m.closure_cable_dahl_eps_max[c];
                 if (!(decay > 0.0f && limit > 0.0f)) continue;
-                const bool active = (ws.closure_broken[c] == 0) &&
-                                    m.closure_is_initially_enabled(static_cast<int32_t>(c));
                 const int32_t body_a = m.closure_body_a[c];
                 const int32_t body_b = m.closure_body_b[c];
-                const Quatf q_a = body_a >= 0 ? ws.body_q[static_cast<size_t>(body_a)].rot : Quatf::identity();
+                const int32_t art_a = (body_a >= 0) ? m.art_of_body(body_a) : -1;
+                const int32_t art_b = m.art_of_body(body_b);
+                const bool a_inactive =
+                    (art_a >= 0 && static_cast<size_t>(art_a) < ws.art_active.size() &&
+                     ws.art_active[static_cast<size_t>(art_a)] == 0);
+                const bool b_inactive =
+                    (art_b >= 0 && static_cast<size_t>(art_b) < ws.art_active.size() &&
+                     ws.art_active[static_cast<size_t>(art_b)] == 0);
+                if (a_inactive || b_inactive) continue;
+                const bool a_asleep = (art_a < 0) || ws.art_is_asleep(art_a);
+                const bool b_asleep = (art_b < 0) || ws.art_is_asleep(art_b);
+                if (a_asleep && b_asleep) continue;
+
+                const bool active = (ws.closure_broken[c] == 0) &&
+                                    m.closure_is_initially_enabled(static_cast<int32_t>(c));
+                const Quatf q_a = body_a >= 0 ? post_body_q[static_cast<size_t>(body_a)].rot : Quatf::identity();
                 const Quatf rp = (q_a * m.closure_cable_parent_rot[c]).normalized();
-                const Quatf rc = (ws.body_q[static_cast<size_t>(body_b)].rot * m.closure_cable_child_rot[c]).normalized();
+                const Quatf rc = (post_body_q[static_cast<size_t>(body_b)].rot * m.closure_cable_child_rot[c]).normalized();
                 const Quatf q_rel = (rp.conjugate() * rc).normalized();
                 Vec3f strain;
                 Mat3f jw_unused;
@@ -1248,11 +1178,14 @@ void integrate_state(
         }
     }
 
-    // Record carried world-COM twists for inextensible cable articulations.
+    // Record carried world-COM twists for active, awake inextensible cable articulations.
     if (need_carried) {
         for (int32_t art = 0; art < m.articulation_count; ++art) {
             const size_t a = static_cast<size_t>(art);
             if (a >= m.art_is_inextensible_cable.size() || m.art_is_inextensible_cable[a] == 0) continue;
+            if ((a < ws.art_active.size() && ws.art_active[a] == 0) || ws.art_is_asleep(art)) {
+                continue;
+            }
             const int32_t j0 = m.art_joint_start[a];
             const int32_t j1 = m.art_joint_start[a + 1];
             for (int32_t j = j0; j < j1; ++j) {

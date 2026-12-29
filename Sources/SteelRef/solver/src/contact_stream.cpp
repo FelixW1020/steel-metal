@@ -5,6 +5,7 @@
 #include "steel_ref/constraints/friction_patches.hpp"
 #include "steel_ref/constraints/reduction.hpp"
 #include "steel_ref/collision/analytic.hpp"
+#include "runtime_internal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -19,12 +20,14 @@ namespace steel_ref {
 
 namespace {
 
+using detail::shape_table_offset;
+
 inline bool body_has_response(const ModelData& m, int32_t body) noexcept {
     if (body < 0 || body >= m.body_count) return false;
     if (static_cast<int32_t>(m.body_has_response_dof.size()) == m.body_count) {
         return m.body_has_response_dof[static_cast<size_t>(body)] != 0;
     }
-    int32_t j = body;
+    int32_t j = m.joint_of_body(body);
     while (j >= 0) {
         if (!m.joint_is_prescribed(j) &&
             m.joint_qd_start[static_cast<size_t>(j + 1)] > m.joint_qd_start[static_cast<size_t>(j)]) {
@@ -43,16 +46,6 @@ inline bool body_is_active(const Workspace& ws, int32_t body) noexcept {
     if (body < 0) return true;
     const size_t idx = static_cast<size_t>(body);
     return idx >= ws.body_active.size() || ws.body_active[idx] != 0;
-}
-
-inline size_t shape_table_offset(
-    size_t table_size, size_t shape_count, int32_t world, int32_t world_count
-) noexcept {
-    if (shape_count > 0 && world_count > 1 &&
-        table_size == shape_count * static_cast<size_t>(world_count)) {
-        return static_cast<size_t>(world) * shape_count;
-    }
-    return 0;
 }
 
 inline bool external_payload_is_valid(
@@ -258,6 +251,11 @@ Status validate_external_contact_runs(
                         "invalidShape:" + std::to_string(shape) +
                             "|external contact shape maps to out-of-range body");
         }
+        if (out_body >= 0 && m.body_world[static_cast<size_t>(out_body)] != world) {
+            return fail(Status::InvalidArgument,
+                        "invalidShape:" + std::to_string(shape) +
+                            "|external contact shape maps to a body in another world");
+        }
         return Status::Ok;
     };
 
@@ -425,9 +423,10 @@ std::vector<ContactPoint> collide_builtin(
     // Per-body point-speed bound for the speculative margin.
     for (int32_t b = 0; b < m.body_count; ++b) {
         const size_t bu = static_cast<size_t>(b);
-        const int32_t art = m.joint_art[bu];
+        const int32_t art = m.art_of_body(b);
         const SpatialVecf& v = ws.body_v[bu];
-        const Vec3f v_com = v.lin + cross(v.ang, ws.body_com_world[bu] - ws.art_origin[static_cast<size_t>(art)]);
+        const Vec3f origin = (art >= 0) ? ws.art_origin[static_cast<size_t>(art)] : Vec3f::zero();
+        const Vec3f v_com = v.lin + cross(v.ang, ws.body_com_world[bu] - origin);
         ws.body_speed_bound[bu] = length(v_com) + length(v.ang) * ws.body_radius[bu];
     }
 
@@ -578,9 +577,10 @@ std::vector<ContactPoint> collide_builtin(
         auto point_velocity = [&](int32_t body, const Vec3f& point) noexcept -> Vec3f {
             if (body < 0) return Vec3f::zero();
             const size_t bu = static_cast<size_t>(body);
-            const int32_t art = m.joint_art[bu];
+            const int32_t art = m.art_of_body(body);
+            const Vec3f origin = (art >= 0) ? ws.art_origin[static_cast<size_t>(art)] : Vec3f::zero();
             const SpatialVecf& v = ws.body_v[bu];
-            return v.lin + cross(v.ang, point - ws.art_origin[static_cast<size_t>(art)]);
+            return v.lin + cross(v.ang, point - origin);
         };
         contacts.erase(
             std::remove_if(contacts.begin(), contacts.end(), [&](const ContactPoint& c) {
@@ -949,9 +949,10 @@ Status collide_and_reduce(StepContext& ctx, void*) {
             auto point_vel = [&](int32_t body, const Vec3f& pt) noexcept -> Vec3f {
                 if (body < 0) return Vec3f::zero();
                 const size_t bu = static_cast<size_t>(body);
-                const int32_t art = ctx.model.joint_art[bu];
+                const int32_t art = ctx.model.art_of_body(body);
+                const Vec3f origin = (art >= 0) ? ctx.ws.art_origin[static_cast<size_t>(art)] : Vec3f::zero();
                 const SpatialVecf& v = ctx.ws.body_v[bu];
-                return v.lin + cross(v.ang, pt - ctx.ws.art_origin[static_cast<size_t>(art)]);
+                return v.lin + cross(v.ang, pt - origin);
             };
             auto& sc = ctx.ws.step_contacts;
             sc.erase(

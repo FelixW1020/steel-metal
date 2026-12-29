@@ -6,6 +6,7 @@
 #include "steel_ref/constraints/closure_direct.hpp"
 #include "steel_ref/constraints/closures.hpp"
 #include "steel_ref/constraints/propagation.hpp"
+#include "steel_ref/dynamics/integrate.hpp"
 #include "steel_ref/dynamics/rod_material.hpp"
 #include "steel_ref/runtime/sleep.hpp"
 #include "steel_ref/runtime/solver.hpp"
@@ -947,6 +948,198 @@ STEEL_TEST(island_sleeping_speed_and_motion_threshold_freeze_and_wakes) {
         }
         EXPECT_TRUE(woke_stack);
     }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// 7. Review Regressions: P0.5 (set_grasp), P1.4 (variable-dt closure warm),
+//    P1.6 (integrate_state inactive/sleeping Dahl & body_q preservation)
+// ════════════════════════════════════════════════════════════════════════════
+
+STEEL_TEST(p0_5_set_grasp_validation_and_direct_plan_rebuild) {
+    // 2 worlds: world 0 has bodies 0, 1; world 1 has body 2.
+    // Closures: c=0 (normal grasp slot in world 0), c=1 (cable closure in world 0), c=2 (grasp in world 1).
+    ModelBuilder mb(2);
+    mb.m.ground_enabled = false;
+    BodySpec bs;
+    bs.mass = 1.0f;
+    bs.inertia = Vec3f(0.05f, 0.05f, 0.05f);
+    bs.shape = ShapeDesc{ShapeType::Sphere, Vec3f(0.1f, 0.0f, 0.0f)};
+
+    mb.begin_articulation(0);
+    const int32_t b0 = mb.add_joint(JointType::Free, -1, Transformf::identity(), Transformf::identity(),
+                                    bs, std::vector<DofSpec>(6), 0, Transformf(Vec3f(0.0f, 0.0f, 1.0f), Quatf::identity()));
+    mb.end_articulation();
+
+    mb.begin_articulation(0);
+    const int32_t b1 = mb.add_joint(JointType::Free, -1, Transformf::identity(), Transformf::identity(),
+                                    bs, std::vector<DofSpec>(6), 0, Transformf(Vec3f(1.0f, 0.0f, 1.0f), Quatf::identity()));
+    mb.end_articulation();
+
+    mb.begin_articulation(1);
+    const int32_t b2 = mb.add_joint(JointType::Free, -1, Transformf::identity(), Transformf::identity(),
+                                    bs, std::vector<DofSpec>(6), 0, Transformf(Vec3f(0.0f, 0.0f, 1.0f), Quatf::identity()));
+    mb.end_articulation();
+
+    // Closure 0 (world 0): initially grasping b0
+    mb.add_closure(-1, b0, Vec3f(0.0f, 0.0f, 1.0f), Vec3f::zero(), true);
+    // Closure 1 (world 0): cable closure
+    const float ke[6] = {10.0f, 10.0f, 10.0f, 1.0f, 1.0f, 1.0f};
+    const float kd[6] = {1.0f, 1.0f, 1.0f, 0.1f, 0.1f, 0.1f};
+    mb.add_cable_closure(b0, b1, Vec3f::zero(), Vec3f::zero(),
+                         Quatf::identity(), Quatf::identity(), Quatf::identity(), ke, kd);
+    // Closure 2 (world 1): initially grasping b2
+    mb.add_closure(-1, b2, Vec3f(0.0f, 0.0f, 1.0f), Vec3f::zero(), true);
+    mb.m.closure_world_start = {0, 2, 3};
+
+    ModelData m = mb.build();
+    Options opt;
+    opt.iterations = 16;
+    opt.closure_direct_solve = true;
+
+    RefSolver solver(m, opt);
+    EXPECT_TRUE(solver.is_valid());
+
+    // Reject cable closure slot
+    EXPECT_EQ(solver.set_grasp(1, -1, b0, Vec3f::zero(), Vec3f::zero(), Quatf::identity()), Status::InvalidArgument);
+    // Reject self-body grasp
+    EXPECT_EQ(solver.set_grasp(0, b0, b0, Vec3f::zero(), Vec3f::zero(), Quatf::identity()), Status::InvalidArgument);
+    // Reject cross-world child or parent
+    EXPECT_EQ(solver.set_grasp(0, -1, b2, Vec3f::zero(), Vec3f::zero(), Quatf::identity()), Status::InvalidArgument);
+    EXPECT_EQ(solver.set_grasp(0, b2, b0, Vec3f::zero(), Vec3f::zero(), Quatf::identity()), Status::InvalidArgument);
+    EXPECT_EQ(solver.set_grasp(2, -1, b0, Vec3f::zero(), Vec3f::zero(), Quatf::identity()), Status::InvalidArgument);
+
+    // Retarget closure 0 from b0 to b1 under closure_direct_solve -> rebuilds closure_direct_plan
+    EXPECT_EQ(solver.set_grasp(0, -1, b1, Vec3f(1.0f, 0.0f, 1.0f), Vec3f::zero(), Quatf::identity()), Status::Ok);
+    EXPECT_TRUE(solver.workspace().closure_direct_plan != nullptr);
+    EXPECT_LT(solver.workspace().mass_factor_dt, 0.0f);  // Invalidated world 0 mass cache
+
+    OwnedState st(solver.model());
+    EXPECT_TRUE(run_steps(solver, st, 0.01f, 20));
+    // b1 should remain held near z = 1.0 by retargeted grasp!
+    EXPECT_NEAR(st.q[7 + 2], 1.0f, 0.05f);
+}
+
+STEEL_TEST(p1_4_prepare_closure_factors_variable_dt) {
+    ModelBuilder mb(1);
+    mb.m.ground_enabled = false;
+    BodySpec bs;
+    bs.mass = 1.0f;
+    bs.inertia = Vec3f(0.1f, 0.1f, 0.1f);
+    mb.begin_articulation(0);
+    const int32_t b0 = mb.add_joint(JointType::Free, -1, Transformf::identity(), Transformf::identity(),
+                                    bs, std::vector<DofSpec>(6), 0, Transformf(Vec3f(0.0f, 0.0f, 1.0f), Quatf::identity()));
+    mb.end_articulation();
+    mb.add_closure(-1, b0, Vec3f(0.0f, 0.0f, 1.0f), Vec3f::zero(), false);
+    ModelData m = mb.build();
+
+    Options opt;
+    opt.closure_warmstart = true;
+    opt.closure_eigenbasis = false;
+    opt.iterations = 12;
+
+    RefSolver solver(m, opt);
+    EXPECT_TRUE(solver.is_valid());
+    OwnedState st(solver.model());
+    auto sv = st.view();
+
+    // Prepare rows at dt = 0.02f while previous_warm_dt is 0.01f
+    EXPECT_EQ(solver.prepare_step(sv, 0.02f), Status::Ok);
+    solver.build_rows(sv, 0.02f);
+    solver.compute_responses(0.02f);
+    solver.compute_rhs(0.02f);
+
+    Workspace& ws = solver.workspace();
+    RowStorage& rows = solver.rows();
+    const size_t cbase = static_cast<size_t>(ws.contact_pair_warm_capacity) *
+                         static_cast<size_t>(WarmLayout::kRowsPerPair);
+    ws.previous_warm_dt = 0.01f;
+    // Seed a stored force-unit warm value along axis 0 (force = 10 N)
+    ws.warm_lambda[cbase + 0u] = 10.0f;
+    ws.closure_row_scale[0u] = 1.0f;
+    ws.closure_basis[0u] = Vec3f(1.0f, 0.0f, 0.0f);
+    rows.worlds[0].lambda[0u] = 0.0f;
+
+    prepare_closure_factors(solver.model(), opt, 0.02f, ws, rows, 0, true);
+    // Warm-seeded impulse must use current dt (10 * 0.02 = 0.20), NOT previous_warm_dt (10 * 0.01 = 0.10)!
+    EXPECT_NEAR(rows.worlds[0].lambda[0u], 0.20f, 1e-4f);
+}
+
+STEEL_TEST(p1_6_integrate_skips_inactive_and_preserves_cable_body_q) {
+    // Model with 1 cable closure having Dahl hysteresis + 1 3-DOF inextensible cable articulation
+    // (so both dahl_closure_init and carried_valid are allocated and exercised!).
+    ModelBuilder mb(1);
+    mb.m.ground_enabled = false;
+    BodySpec bs;
+    bs.mass = 1.0f;
+    bs.inertia = Vec3f(0.1f, 0.1f, 0.1f);
+
+    mb.begin_articulation(0);
+    const int32_t b0 = mb.add_joint(JointType::Free, -1, Transformf::identity(), Transformf::identity(),
+                                    bs, std::vector<DofSpec>(6), 0, Transformf(Vec3f(0.0f, 0.0f, 1.0f), Quatf::identity()));
+    mb.end_articulation();
+
+    mb.begin_articulation(0);
+    const int32_t b1 = mb.add_joint(JointType::Free, -1, Transformf::identity(), Transformf::identity(),
+                                    bs, std::vector<DofSpec>(6), 0, Transformf(Vec3f(0.5f, 0.0f, 1.0f), Quatf::identity()));
+    mb.end_articulation();
+
+    // Art 2: 3-DOF inextensible cable joint so carried_valid is allocated
+    mb.begin_articulation(0);
+    std::vector<DofSpec> cable3(3);
+    for (int k = 0; k < 3; ++k) {
+        cable3[static_cast<size_t>(k)].passive_stiffness = 5.0f;
+        cable3[static_cast<size_t>(k)].passive_damping = 0.2f;
+    }
+    mb.add_joint(JointType::Cable, -1, Transformf(Vec3f(2.0f, 0.0f, 1.0f), Quatf::identity()),
+                 Transformf::identity(), bs, cable3, 0, Transformf::identity());
+    mb.end_articulation();
+
+    const float ke[6] = {10.0f, 10.0f, 10.0f, 5.0f, 5.0f, 5.0f};
+    const float kd[6] = {0.5f, 0.5f, 0.5f, 0.2f, 0.2f, 0.2f};
+    mb.add_cable_closure(b0, b1, Vec3f::zero(), Vec3f::zero(),
+                         Quatf::identity(), Quatf::identity(), Quatf::identity(),
+                         ke, kd, /*dahl_eps_max=*/0.1f, /*dahl_tau=*/0.05f);
+    ModelData m = mb.build();
+
+    Options opt;
+    RefSolver solver(m, opt);
+    EXPECT_TRUE(solver.is_valid());
+    EXPECT_EQ(solver.workspace().carried_valid.size(), 3u);
+    OwnedState st(solver.model());
+    st.qd[0] = 2.0f;   // non-zero linear vel on b0
+    st.qd[3] = 1.5f;   // non-zero angular vel on b0
+    st.qd[9] = -1.5f;  // non-zero angular vel on b1
+    auto sv = st.view();
+
+    EXPECT_EQ(solver.prepare_step(sv, 0.01f), Status::Ok);
+
+    // Record pre-integration body_q & body_com_world: cable closure Dahl must NOT mutate them in-place!
+    const std::vector<Transformf> bq_before = solver.workspace().body_q;
+    const std::vector<Vec3f> com_before = solver.workspace().body_com_world;
+
+    // Mark art 1 & art 2 inactive before integrate_state
+    solver.workspace().art_active[1] = 0u;
+    solver.workspace().art_active[2] = 0u;
+    solver.workspace().carried_valid[2] = 0u;
+    solver.integrate(sv, solver.workspace().v_hat.data(), solver.workspace().v_hat.data(), 0.01f);
+
+    EXPECT_EQ(solver.workspace().carried_valid[2], 0u);  // Inactive cable art must NOT get carried_valid = 1
+    EXPECT_EQ(solver.workspace().dahl_closure_init[0], 0u);  // Closure touching inactive art must skip Dahl!
+    EXPECT_NEAR(solver.workspace().body_q[0].pos.x, bq_before[0].pos.x, 1e-7f);
+    EXPECT_NEAR(solver.workspace().body_com_world[0].x, com_before[0].x, 1e-7f);
+
+    // Now reactivate art 1 & art 2 and integrate: Dahl initializes, carried_valid sets,
+    // AND ws.body_q/body_com_world stay unmutated!
+    solver.workspace().art_active[1] = 1u;
+    solver.workspace().art_active[2] = 1u;
+    const std::vector<Transformf> bq_before2 = solver.workspace().body_q;
+    const std::vector<Vec3f> com_before2 = solver.workspace().body_com_world;
+    solver.integrate(sv, solver.workspace().v_hat.data(), solver.workspace().v_hat.data(), 0.01f);
+    EXPECT_EQ(solver.workspace().dahl_closure_init[0], 1u);
+    EXPECT_EQ(solver.workspace().carried_valid[2], 1u);
+    EXPECT_NEAR(solver.workspace().body_q[0].pos.x, bq_before2[0].pos.x, 1e-7f);
+    EXPECT_NEAR(solver.workspace().body_q[1].pos.x, bq_before2[1].pos.x, 1e-7f);
+    EXPECT_NEAR(solver.workspace().body_com_world[0].x, com_before2[0].x, 1e-7f);
 }
 
 int main() {

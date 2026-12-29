@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -217,9 +218,8 @@ RefSolver::RefSolver(
     }
 
     // Normalize single-world CSR offset vectors if callers left them at default `{0}`.
-    const int32_t nw = std::max<int32_t>(model_.world_count, 1);
-    model_.world_count = nw;
-    if (nw == 1) {
+    if (model_.world_count == 1 && model_.articulation_count >= 0 && model_.body_count >= 0 &&
+        model_.joint_count >= 0 && model_.coord_count >= 0 && model_.dof_count >= 0) {
         if (model_.world_art_start.size() <= 1) model_.world_art_start = {0, model_.articulation_count};
         if (model_.world_body_start.size() <= 1) model_.world_body_start = {0, model_.body_count};
         if (model_.world_joint_start.size() <= 1) model_.world_joint_start = {0, model_.joint_count};
@@ -228,12 +228,20 @@ RefSolver::RefSolver(
         if (model_.closure_world_start.size() <= 1) {
             model_.closure_world_start = {0, static_cast<int32_t>(model_.closure_body_a.size())};
         }
-    } else if (model_.closure_world_start.size() < static_cast<size_t>(nw + 1)) {
-        model_.closure_world_start.assign(static_cast<size_t>(nw + 1), 0);
+    } else if (model_.world_count > 1 &&
+               model_.closure_world_start.size() < static_cast<size_t>(model_.world_count + 1) &&
+               model_.closure_body_a.empty()) {
+        model_.closure_world_start.assign(static_cast<size_t>(model_.world_count + 1), 0);
     }
 
-    if (model_.authored_body_rotation.size() < static_cast<size_t>(std::max(model_.body_count, 0))) {
-        model_.authored_body_rotation.resize(static_cast<size_t>(std::max(model_.body_count, 0)), Quatf::identity());
+    // Always validate structural CSR, index bounds, and capacities BEFORE allocating workspace/rows.
+    init_status_ = validate_structure(&init_error_);
+    if (init_status_ != Status::Ok) {
+        return;
+    }
+
+    if (model_.authored_body_rotation.size() < static_cast<size_t>(model_.body_count)) {
+        model_.authored_body_rotation.resize(static_cast<size_t>(model_.body_count), Quatf::identity());
     }
 
     // Size optional closure vectors cleanly so runtime edits/grasps can access them directly.
@@ -247,6 +255,9 @@ RefSolver::RefSolver(
 
     if (strict_validation) {
         init_status_ = validate_configuration(&init_error_);
+        if (init_status_ != Status::Ok) {
+            return;
+        }
     } else {
         init_status_ = Status::Ok;
         init_error_.clear();
@@ -312,11 +323,219 @@ SceneDescriptor RefSolver::scene_descriptor() const noexcept {
 
 // ── Configuration & State Validation ───────────────────────────────────────
 
+Status RefSolver::validate_structure(std::string* err) const {
+    auto fail = [&](const std::string& msg) -> Status {
+        if (err != nullptr) *err = msg;
+        return Status::InvalidArgument;
+    };
+
+    if (capacity_.max_rows_per_world < 0 || capacity_.max_contact_pairs_per_world < 0) {
+        return fail("capacity max_rows_per_world and max_contact_pairs_per_world must be nonnegative");
+    }
+    if (capacity_.has_constraint_families &&
+        (capacity_.families.articulation < 0 ||
+         capacity_.families.free_body < 0 ||
+         capacity_.families.propagation < 0)) {
+        return fail("constraint family capacities must be nonnegative");
+    }
+    if (model_.world_count < 1 || model_.articulation_count < 0 || model_.body_count < 0 ||
+        model_.joint_count < 0 || model_.coord_count < 0 || model_.dof_count < 0) {
+        return fail("model counts must be valid (world_count >= 1, other counts >= 0)");
+    }
+
+    const size_t nw = static_cast<size_t>(model_.world_count);
+    const size_t na = static_cast<size_t>(model_.articulation_count);
+    const size_t nb = static_cast<size_t>(model_.body_count);
+    const size_t nj = static_cast<size_t>(model_.joint_count);
+    const size_t nc = model_.closure_body_a.size();
+
+    auto check_csr = [&](const char* name, const std::vector<int32_t>& arr,
+                         size_t expected_len, int32_t expected_end) -> Status {
+        if (arr.size() < expected_len) {
+            return fail(std::string(name) + " has insufficient length");
+        }
+        if (arr[0] != 0) {
+            return fail(std::string(name) + "[0] must be 0");
+        }
+        for (size_t i = 0; i + 1 < expected_len; ++i) {
+            if (arr[i] < 0 || arr[i + 1] < arr[i]) {
+                return fail(std::string(name) + " must be nonnegative and monotonic");
+            }
+        }
+        if (arr[expected_len - 1] != expected_end) {
+            return fail(std::string(name) + " end does not match count");
+        }
+        return Status::Ok;
+    };
+
+    if (const Status st = check_csr("world_art_start", model_.world_art_start, nw + 1, model_.articulation_count);
+        st != Status::Ok) return st;
+    if (const Status st = check_csr("world_body_start", model_.world_body_start, nw + 1, model_.body_count);
+        st != Status::Ok) return st;
+    if (const Status st = check_csr("world_joint_start", model_.world_joint_start, nw + 1, model_.joint_count);
+        st != Status::Ok) return st;
+    if (const Status st = check_csr("world_coord_start", model_.world_coord_start, nw + 1, model_.coord_count);
+        st != Status::Ok) return st;
+    if (const Status st = check_csr("world_dof_start", model_.world_dof_start, nw + 1, model_.dof_count);
+        st != Status::Ok) return st;
+    if (const Status st = check_csr("art_joint_start", model_.art_joint_start, na + 1, model_.joint_count);
+        st != Status::Ok) return st;
+    if (const Status st = check_csr("art_dof_start", model_.art_dof_start, na + 1, model_.dof_count);
+        st != Status::Ok) return st;
+    if (const Status st = check_csr("joint_q_start", model_.joint_q_start, nj + 1, model_.coord_count);
+        st != Status::Ok) return st;
+    if (const Status st = check_csr("joint_qd_start", model_.joint_qd_start, nj + 1, model_.dof_count);
+        st != Status::Ok) return st;
+    if (const Status st = check_csr("closure_world_start", model_.closure_world_start, nw + 1, static_cast<int32_t>(nc));
+        st != Status::Ok) return st;
+
+    if (model_.art_world.size() < na || model_.art_dof_count.size() < na || model_.art_root_is_free.size() < na) {
+        return fail("articulation metadata arrays have insufficient length");
+    }
+    for (size_t a = 0; a < na; ++a) {
+        if (model_.art_world[a] < 0 || model_.art_world[a] >= model_.world_count) {
+            return fail("art_world index out of bounds");
+        }
+        const int32_t ad = model_.art_dof_count[a];
+        if (ad < 0 || ad != model_.art_dof_start[a + 1] - model_.art_dof_start[a]) {
+            return fail("art_dof_count inconsistent with art_dof_start");
+        }
+    }
+
+    if (model_.joint_type.size() < nj || model_.joint_parent.size() < nj ||
+        model_.joint_child.size() < nj || model_.joint_ancestor.size() < nj ||
+        model_.joint_art.size() < nj || model_.joint_xp.size() < nj ||
+        model_.joint_xc.size() < nj || model_.joint_axis.size() < nj) {
+        return fail("joint arrays have insufficient length");
+    }
+    std::vector<uint8_t> seen_child(nb, 0u);
+    for (size_t j = 0; j < nj; ++j) {
+        const int32_t child = model_.joint_child[j];
+        const int32_t parent = model_.joint_parent[j];
+        const int32_t anc = model_.joint_ancestor[j];
+        const int32_t art = model_.joint_art[j];
+        if (child < 0 || child >= model_.body_count) {
+            return fail("joint_child index out of bounds");
+        }
+        if (seen_child[static_cast<size_t>(child)] != 0u) {
+            return fail("multiple joints reference the same joint_child body");
+        }
+        seen_child[static_cast<size_t>(child)] = 1u;
+        if (parent < -1 || parent >= model_.body_count || parent == child) {
+            return fail("joint_parent index out of bounds");
+        }
+        if (anc < -1 || anc >= model_.joint_count || anc == static_cast<int32_t>(j)) {
+            return fail("joint_ancestor index out of bounds");
+        }
+        if (art < 0 || art >= model_.articulation_count) {
+            return fail("joint_art index out of bounds");
+        }
+    }
+
+    if (model_.body_mass.size() < nb || model_.body_inertia.size() < nb) {
+        return fail("body_mass or body_inertia has insufficient length");
+    }
+    if (!model_.body_world.empty()) {
+        if (model_.body_world.size() < nb) {
+            return fail("body_world has insufficient length");
+        }
+        for (size_t b = 0; b < nb; ++b) {
+            if (model_.body_world[b] < 0 || model_.body_world[b] >= model_.world_count) {
+                return fail("body_world index out of bounds");
+            }
+        }
+    }
+
+    if (model_.closure_body_b.size() != nc || model_.closure_r_a.size() < nc ||
+        model_.closure_r_b.size() < nc || model_.closure_rest_rot.size() < nc ||
+        model_.closure_lock_rot.size() < nc || model_.closure_hinge_axis_a.size() < nc ||
+        model_.closure_hinge_axis_b.size() < nc || model_.closure_armature.size() < nc ||
+        model_.closure_damping.size() < nc || model_.closure_fracture.size() < nc ||
+        model_.closure_fracture_linear.size() < nc) {
+        return fail("closure arrays have inconsistent lengths");
+    }
+    for (size_t c = 0; c < nc; ++c) {
+        const int32_t ba = model_.closure_body_a[c];
+        const int32_t bb = model_.closure_body_b[c];
+        if (ba < -1 || ba >= model_.body_count || bb < -1 || bb >= model_.body_count) {
+            return fail("closure body index out of bounds");
+        }
+        const bool starts_released =
+            c < model_.closure_starts_released.size() && model_.closure_starts_released[c] != 0;
+        if (!starts_released && bb < 0) {
+            return fail("active closure_body_b index out of bounds");
+        }
+    }
+
+    return Status::Ok;
+}
+
+Status RefSolver::validate_options(const Options& opt, std::string* err) {
+    auto fail = [&](const std::string& msg) -> Status {
+        if (err != nullptr) *err = msg;
+        return Status::InvalidArgument;
+    };
+    if (!std::isfinite(opt.omega) || !(opt.omega > 0.0f)) {
+        return fail("omega must be finite and positive");
+    }
+    if (!std::isfinite(opt.beta)) {
+        return fail("beta must be finite");
+    }
+    if (!std::isfinite(opt.cfm) || opt.cfm < 0.0f) {
+        return fail("cfm must be finite and nonnegative");
+    }
+    if (opt.iterations < 0) {
+        return fail("iterations must be nonnegative");
+    }
+    if (opt.velocity_iterations < 0) {
+        return fail("velocity_iterations must be nonnegative");
+    }
+    if (opt.mass_matrix_interval < 1) {
+        return fail("mass_matrix_interval must be >= 1");
+    }
+    if (opt.propagation_interval < 1) {
+        return fail("propagation_interval must be >= 1");
+    }
+    if (std::isnan(opt.speculative_contact_gap_max) || std::isinf(opt.speculative_contact_gap_max)) {
+        return fail("speculative_contact_gap_max must be finite");
+    }
+    if (std::isnan(opt.contact_gap_gate) || opt.contact_gap_gate < 0.0f) {
+        return fail("contact_gap_gate must be nonnegative");
+    }
+    if (!std::isfinite(opt.contact_warmstart_decay) || opt.contact_warmstart_decay < 0.0f) {
+        return fail("contact_warmstart_decay must be finite and nonnegative");
+    }
+    if (!std::isfinite(opt.angular_damping)) {
+        return fail("angular_damping must be finite");
+    }
+    if (!std::isfinite(opt.mass_matrix_relative_load) || opt.mass_matrix_relative_load < 0.0f) {
+        return fail("mass_matrix_relative_load must be finite and nonnegative");
+    }
+    if (opt.closure_direct_solve) {
+        if (!std::isfinite(opt.closure_direct_eps) || opt.closure_direct_eps <= 0.0f) {
+            return fail("closure_direct_eps must be finite and positive");
+        }
+        if (opt.closure_direct_refinements < 0 || opt.closure_direct_refinements > 64 ||
+            opt.closure_direct_response_refinements < 0 || opt.closure_direct_response_refinements > 64) {
+            return fail("closure_direct refinements must be in [0, 64]");
+        }
+        const float floor = opt.effective_closure_direct_pivot_floor();
+        if (!std::isfinite(opt.closure_direct_pivot_shift) || opt.closure_direct_pivot_shift <= floor) {
+            return fail("closure_direct_pivot_shift must exceed pivot floor");
+        }
+    }
+    return Status::Ok;
+}
+
 Status RefSolver::validate_configuration(std::string* err) const {
     auto fail = [&](Status st, const std::string& msg) -> Status {
         if (err != nullptr) *err = msg;
         return st;
     };
+
+    if (const Status st = validate_options(options_, err); st != Status::Ok) {
+        return st;
+    }
 
     if (response_ == ContactResponse::Propagation && !model_.closure_body_a.empty()) {
         return fail(Status::Unsupported,
@@ -553,6 +772,7 @@ void RefSolver::record_checkpoint(StageId id, const StateView& state) const {
     if (state.qd != nullptr && model_.dof_count > 0) {
         cp.qd.assign(state.qd, state.qd + model_.dof_count);
     }
+    std::lock_guard<std::mutex> lock(registry_->verifier_mutex);
     registry_->checkpoint_sink->push_back(std::move(cp));
 }
 
@@ -1004,12 +1224,12 @@ Status RefSolver::run_stage(StageId id, StepContext& ctx, StageFn default_fn) {
             report.passed = false;
         }
 
+        const bool passed = report.passed;
         if (registry_->verifier.reports != nullptr) {
+            std::lock_guard<std::mutex> lock(registry_->verifier_mutex);
             registry_->verifier.reports->push_back(std::move(report));
-            if (!registry_->verifier.reports->back().passed && registry_->verifier.abort_on_failure) {
-                return Status::InternalError;
-            }
-        } else if (!report.passed && registry_->verifier.abort_on_failure) {
+        }
+        if (!passed && registry_->verifier.abort_on_failure) {
             return Status::InternalError;
         }
     } else if (override_fn != nullptr) {
@@ -1066,6 +1286,14 @@ bool RefSolver::run_fused_articulations(
                 model_, art, shadow_ws.L_ptr(art), shadow_ws.body_q.data(),
                 shadow_ws.qd_work.data(), shadow_ws.tau.data(), shadow_ws.v_hat.data(), ctx.dt);
 
+            const int32_t nd = model_.art_dof_count[ai];
+            const int32_t d0 = model_.art_dof_start[ai];
+            for (int32_t d = 0; d < nd; ++d) {
+                const size_t idx = static_cast<size_t>(d0 + d);
+                shadow_ws.v_out[idx] = shadow_ws.v_hat[idx];
+                shadow_ws.v_snap[idx] = shadow_ws.v_hat[idx];
+            }
+
             ks->fused_prepare(model_, options_, ctx.state, ctx.dt, art, ws_, ks->user_ctx);
 
             VerificationReport report;
@@ -1096,8 +1324,6 @@ bool RefSolver::run_fused_articulations(
             check(diff_transforms("body_q", ref_q.data(), act_q.data(), nb, abs_tol, rel_tol));
             check(diff_vec3s("body_com_world", ref_com.data(), act_com.data(), nb, abs_tol, rel_tol));
 
-            const int32_t nd = model_.art_dof_count[ai];
-            const int32_t d0 = model_.art_dof_start[ai];
             if (nd > 0) {
                 const size_t nn = static_cast<size_t>(nd * nd);
                 check(diff_float_buffers("H", shadow_ws.H_ptr(art), ws_.H_ptr(art), nn, abs_tol, rel_tol));
@@ -1106,10 +1332,15 @@ bool RefSolver::run_fused_articulations(
                                          static_cast<size_t>(nd), abs_tol, rel_tol));
                 check(diff_float_buffers("v_hat", shadow_ws.v_hat.data() + d0, ws_.v_hat.data() + d0,
                                          static_cast<size_t>(nd), abs_tol, rel_tol));
+                check(diff_float_buffers("v_out", shadow_ws.v_out.data() + d0, ws_.v_out.data() + d0,
+                                         static_cast<size_t>(nd), abs_tol, rel_tol));
+                check(diff_float_buffers("v_snap", shadow_ws.v_snap.data() + d0, ws_.v_snap.data() + d0,
+                                         static_cast<size_t>(nd), abs_tol, rel_tol));
             }
 
             const bool passed = report.passed;
             if (registry_->verifier.reports != nullptr) {
+                std::lock_guard<std::mutex> lock(registry_->verifier_mutex);
                 registry_->verifier.reports->push_back(std::move(report));
             }
             if (!passed && registry_->verifier.abort_on_failure) {
@@ -1168,19 +1399,26 @@ Status RefSolver::prepare_step(StateView& state, float dt) {
     }
 
     if (all_active_fused) {
-        // Zero inactive articulations & copy v_hat -> v_out/v_snap.
+        // Zero inactive articulations & copy v_hat -> v_out/v_snap for active articulations.
         for (int32_t art = 0; art < model_.articulation_count; ++art) {
             const size_t ai = static_cast<size_t>(art);
-            if (ws_.art_active[ai] != 0) continue;
             const int32_t base = model_.art_dof_start[ai];
             const int32_t n = model_.art_dof_count[ai];
-            for (int32_t d = 0; d < n; ++d) {
-                const size_t idx = static_cast<size_t>(base + d);
-                ws_.tau[idx] = 0.0f;
-                ws_.qd_work[idx] = 0.0f;
-                ws_.v_hat[idx] = 0.0f;
-                ws_.v_out[idx] = 0.0f;
-                ws_.v_snap[idx] = 0.0f;
+            if (ws_.art_active[ai] == 0) {
+                for (int32_t d = 0; d < n; ++d) {
+                    const size_t idx = static_cast<size_t>(base + d);
+                    ws_.tau[idx] = 0.0f;
+                    ws_.qd_work[idx] = 0.0f;
+                    ws_.v_hat[idx] = 0.0f;
+                    ws_.v_out[idx] = 0.0f;
+                    ws_.v_snap[idx] = 0.0f;
+                }
+            } else {
+                for (int32_t d = 0; d < n; ++d) {
+                    const size_t idx = static_cast<size_t>(base + d);
+                    ws_.v_out[idx] = ws_.v_hat[idx];
+                    ws_.v_snap[idx] = ws_.v_hat[idx];
+                }
             }
         }
         ws_.mass_factor_dt = dt;
@@ -1196,13 +1434,107 @@ Status RefSolver::prepare_step(StateView& state, float dt) {
     }
 
     if (any_fused) {
-        // Hybrid case: some articulations used fused_prepare, remaining run standard per-art stages.
+        // Hybrid case: some articulations used fused_prepare, remaining run standard per-art stages
+        // (routed through differential verification when enabled on the registry).
+        const uint64_t opt_hash = options_.compute_dynamics_options_hash();
+        const bool verify = (registry_ != nullptr && registry_->verifier.enabled);
+        const double abs_tol = verify ? registry_->verifier.abs_tol : 0.0;
+        const double rel_tol = verify ? registry_->verifier.rel_tol : 0.0;
+
+        auto finish_report = [&](VerificationReport&& report) -> Status {
+            const bool passed = report.passed;
+            if (registry_->verifier.reports != nullptr) {
+                std::lock_guard<std::mutex> lock(registry_->verifier_mutex);
+                registry_->verifier.reports->push_back(std::move(report));
+            }
+            if (!passed && registry_->verifier.abort_on_failure) {
+                return Status::InternalError;
+            }
+            return Status::Ok;
+        };
+
+        auto run_predictor_for_art = [&](int32_t art, Workspace& target_ws,
+                                         const SpecializationRegistry* reg,
+                                         bool has_custom_chol) {
+            const size_t ai = static_cast<size_t>(art);
+            const int32_t base = model_.art_dof_start[ai];
+            const int32_t n = model_.art_dof_count[ai];
+            if (!has_custom_chol || reg == nullptr) {
+                predictor_art<float>(
+                    model_, art, target_ws.L_ptr(art), target_ws.body_q.data(),
+                    target_ws.qd_work.data(), target_ws.tau.data(), target_ws.v_hat.data(), dt);
+                return;
+            }
+            const bool is_kinematic = ai < model_.art_is_kinematic.size() &&
+                                      model_.art_is_kinematic[ai] != 0;
+            if (is_kinematic) {
+                for (int32_t d = 0; d < n; ++d) {
+                    target_ws.tau[static_cast<size_t>(base + d)] = 0.0f;
+                }
+            } else if (n > 0) {
+                stages::dispatch_cholesky_solve_art(model_, art, target_ws.tau.data() + base, target_ws, reg);
+            }
+            for (int32_t d = 0; d < n; ++d) {
+                const size_t idx = static_cast<size_t>(base + d);
+                target_ws.v_hat[idx] = target_ws.qd_work[idx] + target_ws.tau[idx] * dt;
+            }
+            const int32_t j_start = model_.art_joint_start[ai];
+            const int32_t j_end = model_.art_joint_start[ai + 1];
+            for (int32_t j = j_start; j < j_end; ++j) {
+                if (!model_.joint_is_prescribed(j)) continue;
+                for (int32_t d = model_.joint_qd_start[static_cast<size_t>(j)];
+                     d < model_.joint_qd_start[static_cast<size_t>(j + 1)]; ++d) {
+                    target_ws.v_hat[static_cast<size_t>(d)] = target_ws.qd_work[static_cast<size_t>(d)];
+                }
+            }
+            if (!is_kinematic && model_.art_root_is_free[ai] != 0 && j_end == j_start + 1) {
+                const int32_t body = model_.joint_child[static_cast<size_t>(j_start)];
+                const Vec3f& principal = model_.body_inertia[static_cast<size_t>(body)];
+                if (principal.x != principal.y || principal.y != principal.z) {
+                    const int32_t d = model_.joint_qd_start[static_cast<size_t>(j_start)] + 3;
+                    const Vec3f omega(target_ws.qd_work[static_cast<size_t>(d)],
+                                      target_ws.qd_work[static_cast<size_t>(d + 1)],
+                                      target_ws.qd_work[static_cast<size_t>(d + 2)]);
+                    const Vec3f predicted(target_ws.v_hat[static_cast<size_t>(d)],
+                                          target_ws.v_hat[static_cast<size_t>(d + 1)],
+                                          target_ws.v_hat[static_cast<size_t>(d + 2)]);
+                    if (omega.x != 0.0f || omega.y != 0.0f || omega.z != 0.0f ||
+                        predicted.x != 0.0f || predicted.y != 0.0f || predicted.z != 0.0f) {
+                        const float* factor = target_ws.L_ptr(art);
+                        Mat3f angular;
+                        angular.m[0][0] = factor[21];
+                        angular.m[1][0] = factor[27];
+                        angular.m[1][1] = factor[28];
+                        angular.m[2][0] = factor[33];
+                        angular.m[2][1] = factor[34];
+                        angular.m[2][2] = factor[35];
+                        const Quatf frame = model_.joint_xp[static_cast<size_t>(j_start)].rot.inverse() *
+                                            target_ws.body_q[static_cast<size_t>(body)].rot;
+                        const Mat3f basis = frame.to_mat3();
+                        const Mat3f mass = basis.transpose() * (angular * angular.transpose()) * basis;
+                        const Vec3f result = frame.act(gyroscopic_velocity<float>(
+                            principal, mass, frame.act_inv(omega), frame.act_inv(predicted), dt));
+                        target_ws.v_hat[static_cast<size_t>(d + 0)] = result.x;
+                        target_ws.v_hat[static_cast<size_t>(d + 1)] = result.y;
+                        target_ws.v_hat[static_cast<size_t>(d + 2)] = result.z;
+                    }
+                }
+            }
+        };
+
         for (int32_t art = 0; art < model_.articulation_count; ++art) {
             const size_t ai = static_cast<size_t>(art);
-            if (handled_arts[ai] != 0) continue;
+            const int32_t base = model_.art_dof_start[ai];
+            const int32_t n = model_.art_dof_count[ai];
+            if (handled_arts[ai] != 0) {
+                for (int32_t d = 0; d < n; ++d) {
+                    const size_t idx = static_cast<size_t>(base + d);
+                    ws_.v_out[idx] = ws_.v_hat[idx];
+                    ws_.v_snap[idx] = ws_.v_hat[idx];
+                }
+                continue;
+            }
             if (ws_.art_active[ai] == 0) {
-                const int32_t base = model_.art_dof_start[ai];
-                const int32_t n = model_.art_dof_count[ai];
                 for (int32_t d = 0; d < n; ++d) {
                     const size_t idx = static_cast<size_t>(base + d);
                     ws_.tau[idx] = 0.0f;
@@ -1213,16 +1545,147 @@ Status RefSolver::prepare_step(StateView& state, float dt) {
                 }
                 continue;
             }
-            stages::dispatch_fk_art(model_, state.q, art, ws_, registry_);
-            stages::dispatch_inverse_dynamics_art(model_, state, dt, art, ws_, registry_);
-            stages::dispatch_compute_tau_art(model_, options_, state, dt, art, ws_, registry_);
-            stages::dispatch_mass_matrix_art(model_, art, ws_, registry_);
-            stages::dispatch_factorize_art(model_, options_, art, ws_, registry_);
-            predictor_art<float>(
-                model_, art, ws_.L_ptr(art), ws_.body_q.data(),
-                ws_.qd_work.data(), ws_.tau.data(), ws_.v_hat.data(), dt);
-            const int32_t base = model_.art_dof_start[ai];
-            const int32_t n = model_.art_dof_count[ai];
+
+            const auto* ks = (registry_ != nullptr)
+                ? registry_->find_articulation_kernels(art, model_.art_morphology_hash[ai], opt_hash)
+                : nullptr;
+            const int32_t j0 = model_.art_joint_start[ai];
+            const int32_t j1 = model_.art_joint_start[ai + 1];
+            const size_t nb = static_cast<size_t>(std::max(j1 - j0, 0));
+
+            // ForwardKinematics
+            if (verify && ks != nullptr && ks->fk != nullptr) {
+                Workspace shadow_ws = ws_;
+                stages::dispatch_fk_art(model_, state.q, art, shadow_ws, nullptr);
+                stages::dispatch_fk_art(model_, state.q, art, ws_, registry_);
+                VerificationReport report;
+                report.stage = StageId::ForwardKinematics;
+                report.articulation = art;
+                report.specialization_name = "art_kernel:ForwardKinematics";
+                report.passed = true;
+                std::vector<Transformf> rq(nb), aq(nb);
+                std::vector<Vec3f> rc(nb), ac(nb);
+                for (int32_t j = j0; j < j1; ++j) {
+                    const size_t b = static_cast<size_t>(model_.joint_child[static_cast<size_t>(j)]);
+                    const size_t lj = static_cast<size_t>(j - j0);
+                    rq[lj] = shadow_ws.body_q[b]; aq[lj] = ws_.body_q[b];
+                    rc[lj] = shadow_ws.body_com_world[b]; ac[lj] = ws_.body_com_world[b];
+                }
+                auto check = [&](BufferDiff d) { if (!d.passed) report.passed = false; report.diffs.push_back(std::move(d)); };
+                check(diff_transforms("body_q", rq.data(), aq.data(), nb, abs_tol, rel_tol));
+                check(diff_vec3s("body_com_world", rc.data(), ac.data(), nb, abs_tol, rel_tol));
+                check(diff_vec3s("art_origin", &shadow_ws.art_origin[ai], &ws_.art_origin[ai], 1u, abs_tol, rel_tol));
+                if (const Status st = finish_report(std::move(report)); st != Status::Ok) return st;
+            } else {
+                stages::dispatch_fk_art(model_, state.q, art, ws_, registry_);
+            }
+
+            // InverseDynamics
+            if (verify && ks != nullptr && ks->inverse_dynamics != nullptr) {
+                Workspace shadow_ws = ws_;
+                stages::dispatch_inverse_dynamics_art(model_, state, dt, art, shadow_ws, nullptr);
+                stages::dispatch_inverse_dynamics_art(model_, state, dt, art, ws_, registry_);
+                VerificationReport report;
+                report.stage = StageId::InverseDynamics;
+                report.articulation = art;
+                report.specialization_name = "art_kernel:InverseDynamics";
+                report.passed = true;
+                std::vector<SpatialVecf> rv(nb), av(nb), rb(nb), ab(nb), ra(nb), aa(nb);
+                for (int32_t j = j0; j < j1; ++j) {
+                    const size_t b = static_cast<size_t>(model_.joint_child[static_cast<size_t>(j)]);
+                    const size_t lj = static_cast<size_t>(j - j0);
+                    rv[lj] = shadow_ws.body_v[b]; av[lj] = ws_.body_v[b];
+                    rb[lj] = shadow_ws.body_bias[b]; ab[lj] = ws_.body_bias[b];
+                    ra[lj] = shadow_ws.body_a[b]; aa[lj] = ws_.body_a[b];
+                }
+                auto check = [&](BufferDiff d) { if (!d.passed) report.passed = false; report.diffs.push_back(std::move(d)); };
+                check(diff_spatials("body_v", rv.data(), av.data(), nb, abs_tol, rel_tol));
+                check(diff_spatials("body_bias", rb.data(), ab.data(), nb, abs_tol, rel_tol));
+                check(diff_spatials("body_a", ra.data(), aa.data(), nb, abs_tol, rel_tol));
+                if (const Status st = finish_report(std::move(report)); st != Status::Ok) return st;
+            } else {
+                stages::dispatch_inverse_dynamics_art(model_, state, dt, art, ws_, registry_);
+            }
+
+            // ComputeTau
+            if (verify && ks != nullptr && ks->compute_tau != nullptr) {
+                Workspace shadow_ws = ws_;
+                stages::dispatch_compute_tau_art(model_, options_, state, dt, art, shadow_ws, nullptr);
+                stages::dispatch_compute_tau_art(model_, options_, state, dt, art, ws_, registry_);
+                VerificationReport report;
+                report.stage = StageId::ComputeTau;
+                report.articulation = art;
+                report.specialization_name = "art_kernel:ComputeTau";
+                report.passed = true;
+                auto check = [&](BufferDiff d) { if (!d.passed) report.passed = false; report.diffs.push_back(std::move(d)); };
+                check(diff_float_buffers("tau", shadow_ws.tau.data() + base, ws_.tau.data() + base,
+                                         static_cast<size_t>(n), abs_tol, rel_tol));
+                check(diff_float_buffers("drive_k", shadow_ws.drive_k.data() + base, ws_.drive_k.data() + base,
+                                         static_cast<size_t>(n), abs_tol, rel_tol));
+                if (const Status st = finish_report(std::move(report)); st != Status::Ok) return st;
+            } else {
+                stages::dispatch_compute_tau_art(model_, options_, state, dt, art, ws_, registry_);
+            }
+
+            // MassMatrix
+            if (verify && ks != nullptr && ks->mass_matrix != nullptr) {
+                Workspace shadow_ws = ws_;
+                stages::dispatch_mass_matrix_art(model_, art, shadow_ws, nullptr);
+                stages::dispatch_mass_matrix_art(model_, art, ws_, registry_);
+                VerificationReport report;
+                report.stage = StageId::MassMatrix;
+                report.articulation = art;
+                report.specialization_name = "art_kernel:MassMatrix";
+                report.passed = true;
+                const size_t nn = static_cast<size_t>(n * n);
+                auto d = diff_float_buffers("H", shadow_ws.H_ptr(art), ws_.H_ptr(art), nn, abs_tol, rel_tol);
+                if (!d.passed) report.passed = false;
+                report.diffs.push_back(std::move(d));
+                if (const Status st = finish_report(std::move(report)); st != Status::Ok) return st;
+            } else {
+                stages::dispatch_mass_matrix_art(model_, art, ws_, registry_);
+            }
+
+            // Factorize
+            if (verify && ks != nullptr && ks->factorize != nullptr) {
+                Workspace shadow_ws = ws_;
+                stages::dispatch_factorize_art(model_, options_, art, shadow_ws, nullptr);
+                stages::dispatch_factorize_art(model_, options_, art, ws_, registry_);
+                VerificationReport report;
+                report.stage = StageId::Factorize;
+                report.articulation = art;
+                report.specialization_name = "art_kernel:Factorize";
+                report.passed = true;
+                const size_t nn = static_cast<size_t>(n * n);
+                auto check = [&](BufferDiff d) { if (!d.passed) report.passed = false; report.diffs.push_back(std::move(d)); };
+                check(diff_float_buffers("L", shadow_ws.L_ptr(art), ws_.L_ptr(art), nn, abs_tol, rel_tol));
+                check(diff_float_buffers("factor_scale", shadow_ws.factor_scale.data() + base,
+                                         ws_.factor_scale.data() + base, static_cast<size_t>(n), abs_tol, rel_tol));
+                if (const Status st = finish_report(std::move(report)); st != Status::Ok) return st;
+            } else {
+                stages::dispatch_factorize_art(model_, options_, art, ws_, registry_);
+            }
+
+            // Predictor
+            const bool has_custom_chol = (ks != nullptr && ks->cholesky_solve != nullptr);
+            if (verify && has_custom_chol) {
+                Workspace shadow_ws = ws_;
+                run_predictor_for_art(art, shadow_ws, nullptr, false);
+                run_predictor_for_art(art, ws_, registry_, true);
+                VerificationReport report;
+                report.stage = StageId::Predictor;
+                report.articulation = art;
+                report.specialization_name = "art_kernel:Predictor";
+                report.passed = true;
+                auto d = diff_float_buffers("v_hat", shadow_ws.v_hat.data() + base, ws_.v_hat.data() + base,
+                                            static_cast<size_t>(n), abs_tol, rel_tol);
+                if (!d.passed) report.passed = false;
+                report.diffs.push_back(std::move(d));
+                if (const Status st = finish_report(std::move(report)); st != Status::Ok) return st;
+            } else {
+                run_predictor_for_art(art, ws_, registry_, has_custom_chol);
+            }
+
             for (int32_t d = 0; d < n; ++d) {
                 const size_t idx = static_cast<size_t>(base + d);
                 ws_.v_out[idx] = ws_.v_hat[idx];
@@ -1468,6 +1931,11 @@ void RefSolver::forward_kinematics(const float* q) {
 }
 
 void RefSolver::update_body_motion(const StateView& state) {
+    if (state.coord_count != model_.coord_count || state.dof_count != model_.dof_count ||
+        (model_.coord_count > 0 && state.q == nullptr) ||
+        (model_.dof_count > 0 && state.qd == nullptr)) {
+        return;
+    }
     if (state.qd != nullptr) {
         for (int32_t d = 0; d < model_.dof_count; ++d) {
             ws_.qd_work[static_cast<size_t>(d)] = state.qd[d];
@@ -1475,6 +1943,7 @@ void RefSolver::update_body_motion(const StateView& state) {
     }
     forward_kinematics(state.q);
     for (int32_t art = 0; art < model_.articulation_count; ++art) {
+        if (ws_.art_active[static_cast<size_t>(art)] == 0) continue;
         motion_sweep_art<float>(
             model_, art, state.q, ws_.qd_work.data(),
             ws_.body_q.data(), ws_.body_com_world.data(), ws_.art_origin[static_cast<size_t>(art)],

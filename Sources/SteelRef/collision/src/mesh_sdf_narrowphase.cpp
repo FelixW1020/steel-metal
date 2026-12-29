@@ -7,6 +7,8 @@
 // `narrow_phase.py`. See Documentation/THIRD_PARTY_NOTICES.md.
 
 #include "steel_ref/collision/mesh_sdf.hpp"
+#include "steel_ref/collision/analytic.hpp"
+#include "steel_ref/collision/broadphase.hpp"
 #include "steel_ref/collision/convex.hpp"
 
 #include <algorithm>
@@ -81,16 +83,29 @@ inline float round_to_nearest_even(float x) noexcept {
     return (half == std::floor(half)) ? fl : (fl + 1.0f);
 }
 
-inline Transformf collider_world_pose_proxy(const ColliderDesc& c, const CollisionProxy& owner) noexcept {
-    return Transformf(
-        owner.position + owner.rotation.act(c.local_position),
-        (owner.rotation * c.local_rotation.normalized()).normalized());
+inline bool mul_u64_checked(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a != 0u && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    out = a * b;
+    return true;
 }
 
-inline Vec3f mesh_owner_anchor(const Vec3f& world_pt, const CollisionProxy& body, const ColliderDesc& col) noexcept {
-    return col.uses_world_space_round_anchor
-        ? (world_pt - body.position)
-        : body.rotation.inverse().act(world_pt - body.position);
+inline bool coarse_grid_size_valid(const int32_t coarse_dims[3], size_t coarse_distances_size) noexcept {
+    if (coarse_dims[0] < 2 || coarse_dims[1] < 2 || coarse_dims[2] < 2) return false;
+    uint64_t xy = 0;
+    uint64_t total = 0;
+    if (!mul_u64_checked(static_cast<uint64_t>(coarse_dims[0]), static_cast<uint64_t>(coarse_dims[1]), xy)) {
+        return false;
+    }
+    if (!mul_u64_checked(xy, static_cast<uint64_t>(coarse_dims[2]), total)) {
+        return false;
+    }
+    return total <= static_cast<uint64_t>(coarse_distances_size);
+}
+
+inline bool cell_size_positive_finite(const Vec3f& cs) noexcept {
+    return std::isfinite(cs.x) && cs.x > 0.0f &&
+           std::isfinite(cs.y) && cs.y > 0.0f &&
+           std::isfinite(cs.z) && cs.z > 0.0f;
 }
 
 // ── MeshReduction (20 bins x 7 + 100 voxels = 240 slots) ───────────────────
@@ -607,16 +622,80 @@ int32_t edge_contacts(
 
 // ── Public API ─────────────────────────────────────────────────────────────
 
+bool validate_mesh_sdf_data(const MeshSDFData& field, std::string* err) {
+    auto fail = [&](const char* msg) -> bool {
+        if (err != nullptr) *err = msg;
+        return false;
+    };
+
+    if (!is_finite_vec(field.center) || !is_finite_vec(field.size) ||
+        !is_finite_vec(field.origin) || !std::isfinite(field.voxel_size)) {
+        return fail("mesh SDF has non-finite metadata");
+    }
+    if (!cell_size_positive_finite(field.cell_size)) {
+        return fail("mesh SDF cell_size components must be strictly positive and finite");
+    }
+    if (field.dims[0] < 2 || field.dims[1] < 2 || field.dims[2] < 2) {
+        return fail("mesh SDF dims must be at least 2 along every axis");
+    }
+    if (!coarse_grid_size_valid(field.coarse_dims, field.coarse_distances.size())) {
+        return fail("mesh SDF coarse_dims overflow or exceed coarse_distances length");
+    }
+    const bool has_bricks = !field.brick_table.empty() || !field.brick_distances.empty();
+    if (has_bricks) {
+        if (field.brick_dims[0] <= 0 || field.brick_dims[1] <= 0 || field.brick_dims[2] <= 0) {
+            return fail("mesh SDF brick_dims must be strictly positive when bricks are present");
+        }
+        uint64_t bxy = 0;
+        uint64_t btotal = 0;
+        if (!mul_u64_checked(static_cast<uint64_t>(field.brick_dims[0]),
+                             static_cast<uint64_t>(field.brick_dims[1]), bxy) ||
+            !mul_u64_checked(bxy, static_cast<uint64_t>(field.brick_dims[2]), btotal)) {
+            return fail("mesh SDF brick_dims product overflows");
+        }
+        const uint64_t brick_dist_count = static_cast<uint64_t>(field.brick_distances.size());
+        for (uint32_t brick_id : field.brick_table) {
+            if (brick_id == kEmptyBrick) continue;
+            uint64_t end_idx = 0;
+            if (!mul_u64_checked(static_cast<uint64_t>(brick_id) + 1ULL,
+                                 static_cast<uint64_t>(kBrickSampleCount), end_idx) ||
+                end_idx > brick_dist_count) {
+                return fail("mesh SDF brick_table references out-of-range brick_id");
+            }
+        }
+    }
+    for (const Vec3f& v : field.vertices) {
+        if (!is_finite_vec(v)) {
+            return fail("mesh SDF contains non-finite vertex");
+        }
+    }
+    if (field.triangles.size() % 3 != 0) {
+        return fail("mesh SDF triangles length must be a multiple of 3");
+    }
+    const size_t vertex_count = field.vertices.size();
+    for (uint32_t tri_idx : field.triangles) {
+        if (static_cast<size_t>(tri_idx) >= vertex_count) {
+            return fail("mesh SDF triangle index out of vertex bounds");
+        }
+    }
+    for (const MeshFeatureEdge& edge : field.contact_edges) {
+        if (!is_finite_vec(edge.v0) || !is_finite_vec(edge.v1)) {
+            return fail("mesh SDF contact edge contains non-finite endpoint");
+        }
+    }
+    return true;
+}
+
 bool mesh_sdf_sample(
     const MeshSDFData& field,
     const Vec3f& point,
     float& out_dist,
     Vec3f& out_grad
 ) noexcept {
-    if (field.dims[0] < 2 || field.dims[1] < 2 || field.dims[2] < 2 ||
-        field.coarse_dims[0] < 2 || field.coarse_dims[1] < 2 || field.coarse_dims[2] < 2 ||
-        field.coarse_distances.empty() ||
-        field.cell_size.x == 0.0f || field.cell_size.y == 0.0f || field.cell_size.z == 0.0f) {
+    if (!is_finite_vec(point) || !is_finite_vec(field.origin) ||
+        !cell_size_positive_finite(field.cell_size) ||
+        field.dims[0] < 2 || field.dims[1] < 2 || field.dims[2] < 2 ||
+        !coarse_grid_size_valid(field.coarse_dims, field.coarse_distances.size())) {
         return false;
     }
 
@@ -640,11 +719,12 @@ bool mesh_sdf_sample(
 
     const int32_t bd0 = field.brick_dims[0];
     const int32_t bd1 = field.brick_dims[1];
+    const int32_t bd2 = field.brick_dims[2];
     const int32_t cd0 = field.coarse_dims[0];
     const int32_t cd1 = field.coarse_dims[1];
     const int32_t cd2 = field.coarse_dims[2];
-    const int32_t cy = cd0;
-    const int32_t cz = cy * cd1;
+    const size_t cy = static_cast<size_t>(cd0);
+    const size_t cz = cy * static_cast<size_t>(cd1);
     const float* coarse = field.coarse_distances.data();
 
     auto sample_coarse_value = [&](const Vec3f& cp) noexcept -> float {
@@ -652,22 +732,53 @@ bool mesh_sdf_sample(
         const int32_t cby = std::min(static_cast<int32_t>(cp.y), cd1 - 2);
         const int32_t cbz = std::min(static_cast<int32_t>(cp.z), cd2 - 2);
         const Vec3f cf = cp - Vec3f(static_cast<float>(cbx), static_cast<float>(cby), static_cast<float>(cbz));
-        const size_t ci = static_cast<size_t>(cbx + cy * cby + cz * cbz);
+        const size_t ci =
+            static_cast<size_t>(cbx) + cy * static_cast<size_t>(cby) + cz * static_cast<size_t>(cbz);
         const float z0y0 = lerp_f(coarse[ci], coarse[ci + 1], cf.x);
-        const float z0y1 = lerp_f(coarse[ci + static_cast<size_t>(cy)], coarse[ci + static_cast<size_t>(cy) + 1], cf.x);
-        const float z1y0 = lerp_f(coarse[ci + static_cast<size_t>(cz)], coarse[ci + static_cast<size_t>(cz) + 1], cf.x);
+        const float z0y1 = lerp_f(coarse[ci + cy], coarse[ci + cy + 1], cf.x);
+        const float z1y0 = lerp_f(coarse[ci + cz], coarse[ci + cz + 1], cf.x);
         const float z1y1 = lerp_f(
-            coarse[ci + static_cast<size_t>(cz + cy)],
-            coarse[ci + static_cast<size_t>(cz + cy) + 1],
+            coarse[ci + cz + cy],
+            coarse[ci + cz + cy + 1],
             cf.x);
         return lerp_f(lerp_f(z0y0, z0y1, cf.y), lerp_f(z1y0, z1y1, cf.y), cf.z);
     };
 
-    const size_t brick_flat = static_cast<size_t>(bix + bd0 * (biy + bd1 * biz));
-    const uint32_t brick_id =
-        (brick_flat < field.brick_table.size()) ? field.brick_table[brick_flat] : kEmptyBrick;
+    const bool has_valid_brick_dims = (bd0 > 0 && bd1 > 0 && bd2 > 0);
+    auto lookup_brick_id = [&](int32_t ix, int32_t iy, int32_t iz) noexcept -> uint32_t {
+        if (!has_valid_brick_dims ||
+            ix < 0 || ix >= bd0 || iy < 0 || iy >= bd1 || iz < 0 || iz >= bd2) {
+            return kEmptyBrick;
+        }
+        uint64_t flat = 0;
+        uint64_t row_off = 0;
+        if (!mul_u64_checked(static_cast<uint64_t>(bd1), static_cast<uint64_t>(iz), row_off)) {
+            return kEmptyBrick;
+        }
+        const uint64_t yz = static_cast<uint64_t>(iy) + row_off;
+        if (!mul_u64_checked(static_cast<uint64_t>(bd0), yz, flat)) {
+            return kEmptyBrick;
+        }
+        flat += static_cast<uint64_t>(ix);
+        if (flat >= static_cast<uint64_t>(field.brick_table.size())) {
+            return kEmptyBrick;
+        }
+        return field.brick_table[static_cast<size_t>(flat)];
+    };
+
+    auto brick_id_in_bounds = [&](uint32_t bid) noexcept -> bool {
+        uint64_t end_idx = 0;
+        return mul_u64_checked(static_cast<uint64_t>(bid) + 1ULL,
+                               static_cast<uint64_t>(kBrickSampleCount), end_idx) &&
+               end_idx <= static_cast<uint64_t>(field.brick_distances.size());
+    };
+
+    const uint32_t brick_id = lookup_brick_id(bix, biy, biz);
 
     if (brick_id != kEmptyBrick) {
+        if (!brick_id_in_bounds(brick_id)) {
+            return false;
+        }
         const Vec3f f = p - Vec3f(static_cast<float>(bx), static_cast<float>(by), static_cast<float>(bz));
         const int32_t lx = bx & 7;
         const int32_t ly = by & 7;
@@ -686,14 +797,14 @@ bool mesh_sdf_sample(
             return true;
         }
 
+        bool corners_valid = true;
         auto fine_corner = [&](int32_t gx, int32_t gy, int32_t gz) noexcept -> float {
-            const int32_t cbix = gx >> 3;
-            const int32_t cbiy = gy >> 3;
-            const int32_t cbiz = gz >> 3;
-            const size_t cflat = static_cast<size_t>(cbix + bd0 * (cbiy + bd1 * cbiz));
-            const uint32_t cid =
-                (cflat < field.brick_table.size()) ? field.brick_table[cflat] : kEmptyBrick;
+            const uint32_t cid = lookup_brick_id(gx >> 3, gy >> 3, gz >> 3);
             if (cid != kEmptyBrick) {
+                if (!brick_id_in_bounds(cid)) {
+                    corners_valid = false;
+                    return 0.0f;
+                }
                 const size_t idx =
                     static_cast<size_t>(cid) * kBrickSampleCount +
                     static_cast<size_t>((gx & 7) + 8 * ((gy & 7) + 8 * (gz & 7)));
@@ -704,12 +815,16 @@ bool mesh_sdf_sample(
                 (1.0f / static_cast<float>(kCoarseStride)));
         };
 
-        trilinear_eval(
-            fine_corner(bx, by, bz), fine_corner(bx + 1, by, bz),
-            fine_corner(bx, by + 1, bz), fine_corner(bx + 1, by + 1, bz),
-            fine_corner(bx, by, bz + 1), fine_corner(bx + 1, by, bz + 1),
-            fine_corner(bx, by + 1, bz + 1), fine_corner(bx + 1, by + 1, bz + 1),
-            f, inv_cell, out_dist, out_grad);
+        const float d000 = fine_corner(bx, by, bz);
+        const float d100 = fine_corner(bx + 1, by, bz);
+        const float d010 = fine_corner(bx, by + 1, bz);
+        const float d110 = fine_corner(bx + 1, by + 1, bz);
+        const float d001 = fine_corner(bx, by, bz + 1);
+        const float d101 = fine_corner(bx + 1, by, bz + 1);
+        const float d011 = fine_corner(bx, by + 1, bz + 1);
+        const float d111 = fine_corner(bx + 1, by + 1, bz + 1);
+        if (!corners_valid) return false;
+        trilinear_eval(d000, d100, d010, d110, d001, d101, d011, d111, f, inv_cell, out_dist, out_grad);
         return true;
     }
 
@@ -718,20 +833,23 @@ bool mesh_sdf_sample(
     const int32_t cby = std::min(static_cast<int32_t>(cp.y), cd1 - 2);
     const int32_t cbz = std::min(static_cast<int32_t>(cp.z), cd2 - 2);
     const Vec3f cf = cp - Vec3f(static_cast<float>(cbx), static_cast<float>(cby), static_cast<float>(cbz));
-    const size_t ci = static_cast<size_t>(cbx + cy * cby + cz * cbz);
+    const size_t ci =
+        static_cast<size_t>(cbx) + cy * static_cast<size_t>(cby) + cz * static_cast<size_t>(cbz);
     const Vec3f coarse_cell = field.cell_size * static_cast<float>(kCoarseStride);
     const Vec3f inv_coarse_cell(1.0f / coarse_cell.x, 1.0f / coarse_cell.y, 1.0f / coarse_cell.z);
     trilinear_eval(
         coarse[ci], coarse[ci + 1],
-        coarse[ci + static_cast<size_t>(cy)], coarse[ci + static_cast<size_t>(cy) + 1],
-        coarse[ci + static_cast<size_t>(cz)], coarse[ci + static_cast<size_t>(cz) + 1],
-        coarse[ci + static_cast<size_t>(cz + cy)], coarse[ci + static_cast<size_t>(cz + cy) + 1],
+        coarse[ci + cy], coarse[ci + cy + 1],
+        coarse[ci + cz], coarse[ci + cz + 1],
+        coarse[ci + cz + cy], coarse[ci + cz + cy + 1],
         cf, inv_coarse_cell, out_dist, out_grad);
     return true;
 }
 
 float mesh_sdf_sample_clamped(const MeshSDFData& field, const Vec3f& point) noexcept {
-    if (field.dims[0] < 2 || field.dims[1] < 2 || field.dims[2] < 2) {
+    if (!is_finite_vec(point) || !is_finite_vec(field.origin) ||
+        !cell_size_positive_finite(field.cell_size) ||
+        field.dims[0] < 2 || field.dims[1] < 2 || field.dims[2] < 2) {
         return std::numeric_limits<float>::max();
     }
     const Vec3f upper = field.origin + hadamard(
@@ -758,8 +876,8 @@ void collide_mesh_sdf(
     float surface_margins,
     std::vector<RawContactPoint>& out_contacts
 ) {
-    const Transformf pose_a = collider_world_pose_proxy(a, body_a);
-    const Transformf pose_b = collider_world_pose_proxy(b, body_b);
+    const Transformf pose_a = collider_world_pose(a, Transformf(body_a.position, body_a.rotation));
+    const Transformf pose_b = collider_world_pose(b, Transformf(body_b.position, body_b.rotation));
     const bool mesh_a = (a.mesh_sdf != nullptr);
     const ColliderDesc& mesh = mesh_a ? a : b;
     const ColliderDesc& other = mesh_a ? b : a;
@@ -878,8 +996,8 @@ void collide_mesh_sdf(
     for (const MeshCandidate& w : winners) {
         RawContactPoint cp{};
         cp.feature_key = static_cast<int32_t>(static_cast<uint32_t>(w.id));
-        cp.r_a = mesh_owner_anchor(w.point_a, body_a, a);
-        cp.r_b = mesh_owner_anchor(w.point_b, body_b, b);
+        cp.r_a = owner_anchor(w.point_a, body_a, a);
+        cp.r_b = owner_anchor(w.point_b, body_b, b);
         cp.has_normal_ab = true;
         cp.normal_ab = w.normal;
         out_contacts.push_back(cp);

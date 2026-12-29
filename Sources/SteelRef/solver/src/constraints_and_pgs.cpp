@@ -12,10 +12,10 @@
 #include "steel_ref/constraints/propagation.hpp"
 #include "steel_ref/constraints/row_assembly.hpp"
 #include "steel_ref/dynamics/dynamics_kernels.hpp"
+#include "runtime_internal.hpp"
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -43,37 +43,6 @@ inline float depenetration_speed(const ModelData& m, const Options& opt, int32_t
         return authored > 0.0f ? authored : opt.max_depenetration_velocity;
     };
     return std::min(speed(body_a), speed(body_b));
-}
-
-inline float row_coupling_jy(const WorldRows& r, int32_t test, int32_t response, bool use_split = false) noexcept {
-    float value = 0.0f;
-    const size_t ti = static_cast<size_t>(test);
-    const size_t ri = static_cast<size_t>(response);
-    for (int32_t ts = 0; ts < 2; ++ts) {
-        const int32_t tw = r.block_width[ti * 2u + static_cast<size_t>(ts)];
-        if (tw <= 0) continue;
-        const int32_t tb = r.block_start[ti * 2u + static_cast<size_t>(ts)];
-        const float* jt_base = r.j_slot(test, ts);
-        for (int32_t ys = 0; ys < 2; ++ys) {
-            const int32_t yw = r.block_width[ri * 2u + static_cast<size_t>(ys)];
-            if (yw <= 0) continue;
-            const int32_t yb = r.block_start[ri * 2u + static_cast<size_t>(ys)];
-            if (use_split && r.slot_body[ti * 2u + static_cast<size_t>(ts)] !=
-                                 r.slot_body[ri * 2u + static_cast<size_t>(ys)]) {
-                continue;
-            }
-            const int32_t lo = std::max(tb, yb);
-            const int32_t hi = std::min(tb + tw, yb + yw);
-            if (lo >= hi) continue;
-            const float* jt = jt_base + (lo - tb);
-            const float* yr = (use_split ? r.y_split_slot(response, ys) : r.y_slot(response, ys)) + (lo - yb);
-            const int32_t len = hi - lo;
-            for (int32_t k = 0; k < len; ++k) {
-                value += jt[k] * yr[k];
-            }
-        }
-    }
-    return value;
 }
 
 inline bool art_holds_cable(const ModelData& m, int32_t art) noexcept {
@@ -439,7 +408,8 @@ void accumulate_point_block(
     const Vec3f& point, const Vec3f& dir, float sign
 ) {
     if (body < 0) return;
-    const int32_t art = m.joint_art[static_cast<size_t>(body)];
+    const int32_t art = m.art_of_body(body);
+    if (art < 0) return;
     const Vec3f rel = point - ws.art_origin[static_cast<size_t>(art)];
     accumulate_point_block_relative(m, ws, r, row, slot, body, rel, dir, sign);
 }
@@ -450,7 +420,8 @@ void accumulate_point_block_relative(
     const Vec3f& rel_point, const Vec3f& dir, float sign
 ) {
     if (body < 0) return;
-    int32_t joint = body;
+    int32_t joint = m.joint_of_body(body);
+    if (joint < 0) return;
     const int32_t art = m.joint_art[static_cast<size_t>(joint)];
     const int32_t art_base = m.art_dof_start[static_cast<size_t>(art)];
     const int32_t width = m.art_dof_count[static_cast<size_t>(art)];
@@ -477,7 +448,8 @@ void accumulate_angular_block(
     const Vec3f& dir, float sign
 ) {
     if (body < 0) return;
-    int32_t joint = body;
+    int32_t joint = m.joint_of_body(body);
+    if (joint < 0) return;
     const int32_t art = m.joint_art[static_cast<size_t>(joint)];
     const int32_t art_base = m.art_dof_start[static_cast<size_t>(art)];
     const int32_t width = m.art_dof_count[static_cast<size_t>(art)];
@@ -509,6 +481,37 @@ float row_dot_velocity(const WorldRows& r, int32_t row, const float* v) noexcept
         }
     }
     return s;
+}
+
+float row_coupling_jy(const WorldRows& r, int32_t test, int32_t response, bool use_split) noexcept {
+    float value = 0.0f;
+    const size_t ti = static_cast<size_t>(test);
+    const size_t ri = static_cast<size_t>(response);
+    for (int32_t ts = 0; ts < 2; ++ts) {
+        const int32_t tw = r.block_width[ti * 2u + static_cast<size_t>(ts)];
+        if (tw <= 0) continue;
+        const int32_t tb = r.block_start[ti * 2u + static_cast<size_t>(ts)];
+        const float* jt_base = r.j_slot(test, ts);
+        for (int32_t ys = 0; ys < 2; ++ys) {
+            const int32_t yw = r.block_width[ri * 2u + static_cast<size_t>(ys)];
+            if (yw <= 0) continue;
+            const int32_t yb = r.block_start[ri * 2u + static_cast<size_t>(ys)];
+            if (use_split && r.slot_body[ti * 2u + static_cast<size_t>(ts)] !=
+                                 r.slot_body[ri * 2u + static_cast<size_t>(ys)]) {
+                continue;
+            }
+            const int32_t lo = std::max(tb, yb);
+            const int32_t hi = std::min(tb + tw, yb + yw);
+            if (lo >= hi) continue;
+            const float* jt = jt_base + (lo - tb);
+            const float* yr = (use_split ? r.y_split_slot(response, ys) : r.y_slot(response, ys)) + (lo - yb);
+            const int32_t len = hi - lo;
+            for (int32_t k = 0; k < len; ++k) {
+                value += jt[k] * yr[k];
+            }
+        }
+    }
+    return value;
 }
 
 void apply_row_impulse(
@@ -609,7 +612,7 @@ void prepare_propagation_responses(
                 if (body_seen[static_cast<size_t>(body)] != 0) continue;
                 body_seen[static_cast<size_t>(body)] = 1;
                 bodies.push_back(body);
-                int32_t joint = body;
+                int32_t joint = m.joint_of_body(body);
                 while (joint >= 0) {
                     sharing[static_cast<size_t>(joint)] += 1;
                     joint = m.joint_ancestor[static_cast<size_t>(joint)];
@@ -632,7 +635,7 @@ void prepare_propagation_responses(
                 const int32_t body = r.slot_body[iu * 2u + static_cast<size_t>(slot)];
                 const int32_t base = r.block_start[iu * 2u + static_cast<size_t>(slot)];
                 bool shared = false;
-                int32_t joint = body;
+                int32_t joint = m.joint_of_body(body);
                 while (joint >= 0) {
                     if (sharing[static_cast<size_t>(joint)] > 1) {
                         shared = true;
@@ -684,7 +687,7 @@ void prepare_propagation_responses(
 
         for (int32_t body : bodies) {
             body_seen[static_cast<size_t>(body)] = 0;
-            int32_t joint = body;
+            int32_t joint = m.joint_of_body(body);
             while (joint >= 0) {
                 sharing[static_cast<size_t>(joint)] = 0;
                 joint = m.joint_ancestor[static_cast<size_t>(joint)];
@@ -834,11 +837,13 @@ void solve_pinch_blocks_world(
             const size_t ru = static_cast<size_t>(blk_contact_rows[i]);
             const int32_t bx = r.obs_body_a[ru];
             const int32_t by = r.obs_body_b[ru];
-            if (bx >= 0 && m.art_root_is_free[static_cast<size_t>(m.joint_art[static_cast<size_t>(bx)])] != 0) {
-                has_free = true;
+            if (bx >= 0) {
+                const int32_t art_x = m.art_of_body(bx);
+                if (art_x >= 0 && m.art_root_is_free[static_cast<size_t>(art_x)] != 0) has_free = true;
             }
-            if (by >= 0 && m.art_root_is_free[static_cast<size_t>(m.joint_art[static_cast<size_t>(by)])] != 0) {
-                has_free = true;
+            if (by >= 0) {
+                const int32_t art_y = m.art_of_body(by);
+                if (art_y >= 0 && m.art_root_is_free[static_cast<size_t>(art_y)] != 0) has_free = true;
             }
         }
         if (has_free) {
@@ -849,7 +854,8 @@ void solve_pinch_blocks_world(
                 const int32_t by = r.obs_body_b[rru];
                 if ((bx >= 0) == (by >= 0)) continue;
                 const int32_t body = (bx >= 0) ? bx : by;
-                if (m.art_root_is_free[static_cast<size_t>(m.joint_art[static_cast<size_t>(body)])] == 0) {
+                const int32_t art_body = m.art_of_body(body);
+                if (art_body < 0 || m.art_root_is_free[static_cast<size_t>(art_body)] == 0) {
                     continue;
                 }
                 bool in_comp = false;
@@ -1350,7 +1356,7 @@ Status build_rows(StepContext& ctx, void* /*user_ctx*/) {
         if (!cap.has_constraint_families) return 0;
         const bool same =
             c.body_a >= 0 && c.body_b >= 0 &&
-            m.joint_art[static_cast<size_t>(c.body_a)] == m.joint_art[static_cast<size_t>(c.body_b)];
+            m.art_of_body(c.body_a) == m.art_of_body(c.body_b);
         if (ctx.response == ContactResponse::Propagation && !same) return 2;
         return (is_free_rigid_or_static(m, c.body_a) && is_free_rigid_or_static(m, c.body_b)) ? 1 : 0;
     };
@@ -1364,7 +1370,7 @@ Status build_rows(StepContext& ctx, void* /*user_ctx*/) {
         const size_t iu = static_cast<size_t>(i);
         const bool same_art =
             c.body_a >= 0 && c.body_b >= 0 &&
-            m.joint_art[static_cast<size_t>(c.body_a)] == m.joint_art[static_cast<size_t>(c.body_b)];
+            m.art_of_body(c.body_a) == m.art_of_body(c.body_b);
         accumulate_point_block(m, ws, r, i, 0, c.body_a, pt_a, dir, 1.0f);
         const int32_t side_slot = (same_art || c.body_a < 0) ? 0 : 1;
         accumulate_point_block(m, ws, r, i, side_slot, c.body_b, pt_b, dir, -1.0f);
@@ -1388,7 +1394,7 @@ Status build_rows(StepContext& ctx, void* /*user_ctx*/) {
         const size_t iu = static_cast<size_t>(i);
         const bool same_art =
             c.body_a >= 0 && c.body_b >= 0 &&
-            m.joint_art[static_cast<size_t>(c.body_a)] == m.joint_art[static_cast<size_t>(c.body_b)];
+            m.art_of_body(c.body_a) == m.art_of_body(c.body_b);
         accumulate_angular_block(m, ws, r, i, 0, c.body_a, axis, 1.0f);
         const int32_t side_slot = (same_art || c.body_a < 0) ? 0 : 1;
         accumulate_angular_block(m, ws, r, i, side_slot, c.body_b, axis, -1.0f);
@@ -1773,7 +1779,7 @@ Status build_rows(StepContext& ctx, void* /*user_ctx*/) {
                 const int32_t b = r.obs_body_b[lu];
                 const bool same_art =
                     a >= 0 && b >= 0 &&
-                    m.joint_art[static_cast<size_t>(a)] == m.joint_art[static_cast<size_t>(b)];
+                    m.art_of_body(a) == m.art_of_body(b);
                 const int32_t fam =
                     (cap.has_constraint_families && ctx.response == ContactResponse::Propagation && !same_art)
                         ? 2 : 0;
@@ -1940,7 +1946,7 @@ Status compute_responses(StepContext& ctx, void* user_ctx) {
     }
 
     prepare_propagation_responses(m, ctx.response, ws, rows);
-    prepare_closure_factors(m, opt, ws, rows, -1, false);
+    prepare_closure_factors(m, opt, ctx.dt, ws, rows, -1, false);
     return Status::Ok;
 }
 
@@ -2457,8 +2463,8 @@ void gs_solve_world(
         if (prop_interval > 1) {
             for (size_t idx = 0; idx < bodies.size(); ++idx) {
                 const int32_t body = bodies[idx];
-                const int32_t art = m.joint_art[static_cast<size_t>(body)];
-                if (art_holds_cable(m, art)) {
+                const int32_t art = m.art_of_body(body);
+                if (art >= 0 && art_holds_cable(m, art)) {
                     deferred_body[idx] = 1;
                     deferred_set.insert(body);
                 }
@@ -2481,7 +2487,8 @@ void gs_solve_world(
                 for (size_t idx = 0; idx < bodies.size(); ++idx) {
                     if (!need_prop_reset && deferred_body[idx] != 0) continue;
                     const int32_t body = bodies[idx];
-                    const int32_t art = m.joint_art[static_cast<size_t>(body)];
+                    const int32_t art = m.art_of_body(body);
+                    if (art < 0) continue;
                     const int32_t base = m.art_dof_start[static_cast<size_t>(art)];
                     const int32_t width = m.art_dof_count[static_cast<size_t>(art)];
                     float* copy = pv + static_cast<size_t>(body) * static_cast<size_t>(block_dofs);
@@ -2605,12 +2612,7 @@ void gs_solve_world(
 namespace stages {
 
 Status solve_constraints(StepContext& ctx, void* /*user_ctx*/) {
-    auto now_ns = []() noexcept -> uint64_t {
-        return static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count());
-    };
+    using detail::steady_now_ns;
     const ModelData& m = ctx.model;
     const Options& opt = ctx.options;
     Workspace& ws = ctx.ws;
@@ -2618,12 +2620,12 @@ Status solve_constraints(StepContext& ctx, void* /*user_ctx*/) {
     const float dt = ctx.dt;
     const size_t nw = static_cast<size_t>(m.world_count);
 
-    uint64_t t_stage = now_ns();
+    uint64_t t_stage = steady_now_ns();
     ws.v_out = ws.v_hat;
     const IterationBudget budget = opt.iteration_budget();
 
     if (opt.contact_warmstart && opt.friction_model == FrictionModel::Patch) {
-        seed_friction_patch_impulses(m, opt, dt, ws, rows, {}, {});
+        seed_friction_patch_impulses(m, opt, dt, ws, rows);
     }
 
     // Coupled direct loop-closure solve (position pass).
@@ -2631,7 +2633,7 @@ Status solve_constraints(StepContext& ctx, void* /*user_ctx*/) {
     if (opt.closure_direct_solve && ws.closure_direct_plan) {
         direct_states = solve_direct_closures(m, opt, ws, rows, /*unbiased=*/false);
         if (!direct_states.empty()) {
-            prepare_closure_factors(m, opt, ws, rows, -1, false);
+            prepare_closure_factors(m, opt, dt, ws, rows, -1, false);
         }
     }
 
@@ -2649,7 +2651,7 @@ Status solve_constraints(StepContext& ctx, void* /*user_ctx*/) {
             }
         }
     }
-    uint64_t t_now = now_ns();
+    uint64_t t_now = steady_now_ns();
     ws.last_timings.warm_start = static_cast<double>(t_now - t_stage) * 1.0e-9;
     t_stage = t_now;
 
@@ -2673,7 +2675,7 @@ Status solve_constraints(StepContext& ctx, void* /*user_ctx*/) {
     if (!direct_states.empty()) {
         apply_direct_closure_reaction(m, ws, rows, direct_states);
     }
-    t_now = now_ns();
+    t_now = steady_now_ns();
     ws.last_timings.position_pgs = static_cast<double>(t_now - t_stage) * 1.0e-9;
     t_stage = t_now;
 
@@ -2687,6 +2689,9 @@ Status solve_constraints(StepContext& ctx, void* /*user_ctx*/) {
         }
         for (int32_t i = 0; i < r.count; ++i) {
             snap[static_cast<size_t>(i)] = r.lambda[static_cast<size_t>(i)];
+        }
+        for (size_t i = static_cast<size_t>(std::max(r.count, 0)); i < snap.size(); ++i) {
+            snap[i] = 0.0f;
         }
     }
 
@@ -2708,7 +2713,7 @@ Status solve_constraints(StepContext& ctx, void* /*user_ctx*/) {
     if (opt.closure_warmstart) {
         transfer_closure_loads(m, opt, dt, ws, rows, /*storing=*/true);
     }
-    t_now = now_ns();
+    t_now = steady_now_ns();
     ws.last_timings.warm_persistence = static_cast<double>(t_now - t_stage) * 1.0e-9;
     t_stage = t_now;
 
@@ -2735,7 +2740,7 @@ Status solve_constraints(StepContext& ctx, void* /*user_ctx*/) {
         (may_need_impact_completion && opt.impact_model == ImpactModel::AnalyticTargets);
 
     if (needs_velocity_solve) {
-        t_stage = now_ns();
+        t_stage = steady_now_ns();
         std::vector<uint8_t> world_impact;
         compute_velocity_pass_rhs(m, opt, dt, ws, rows, world_impact);
 
@@ -2789,7 +2794,7 @@ Status solve_constraints(StepContext& ctx, void* /*user_ctx*/) {
                 }
             }
         }
-        ws.last_timings.velocity_pgs = static_cast<double>(now_ns() - t_stage) * 1.0e-9;
+        ws.last_timings.velocity_pgs = static_cast<double>(steady_now_ns() - t_stage) * 1.0e-9;
     }
 
     if (opt.friction_model == FrictionModel::Patch) {

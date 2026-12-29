@@ -10,9 +10,11 @@
 
 #include <cstdint>
 #include <string>
-#include <vector>
 
 namespace steel_ref {
+
+/// Returns the shared compiler version tag string mixed into compilation hashes and binary cache keys.
+const char* compiler_version_tag() noexcept;
 
 /// Bitmask controlling which physical parameters remain runtime symbolic `TraceInput`
 /// buffers (e.g., for per-world RL domain randomization) instead of being folded as
@@ -51,40 +53,6 @@ struct BakedArticulationTape {
     int32_t art_dof_count = 0;
     int32_t art_coord_count = 0;
     int32_t art_joint_count = 0;
-};
-
-/// 2-stage fissioned world dynamics plan for high-DOF worlds (> ~28 DOFs)
-/// separating Stage 0 (`FK + ID + Tau + CRBA`) from Stage 1 (`ReverseTreeCholesky + Predictor`).
-struct StagedDynamicsPlan {
-    TraceTape stage0_fk_rnea_crba;
-    TraceTape stage1_factor_predict;
-    int32_t coords_per_world = 0;
-    int32_t dofs_per_world = 0;
-    int32_t bodies_per_world = 0;
-    int32_t hnz_count = 0;
-    int32_t lnz_count = 0;
-    bool used_reverse_cholesky = true;
-
-    /// End-to-end concrete evaluation running Stage 0 -> intermediate buffers -> Stage 1.
-    void evaluate(
-        const float* q,
-        const float* qd,
-        const float* target_pos,
-        const float* target_vel,
-        const float* applied_tau,
-        const float* gravity,
-        float dt,
-        float* out_body_pos,
-        float* out_body_rot,
-        float* out_lnz,
-        float* out_vhat
-    ) const;
-};
-
-/// Result of tracing a world's full `SteelMetalSolver`-compatible dynamics stage.
-struct SolverDynamicsTraceResult {
-    TraceTape tape;
-    SolverDynamicsMetalLayout layout;
 };
 
 /// Deterministic profitability strategy returned by `choose_compilation_plan`.
@@ -145,26 +113,13 @@ TraceTape trace_articulation_free_dynamics(
     const ModelData& m, const Options& opt, int32_t art, float dt_hint);
 
 /// Trace one complete world substep (prescale -> FK -> ID -> Tau -> CRBA -> Cholesky ->
-/// Predictor -> Joint Limits/Drives/VelLimits PGS -> Integrate) for contact-free worlds.
+/// Predictor -> Joint Limits/Drives/VelLimits/Mimics PGS -> Integrate) for contact-free worlds.
 ///   Inputs:  q[nq], qd[nd], target_pos[nd], target_vel[nd], applied_tau[nd], gravity[3], dt[1]
+///            [, optional drive_lam[n_drives] when `cfg.dynamic_mask == 0` and finite drives exist]
 ///            [, optional dynamic slots when `cfg.dynamic_mask != 0`]
 ///   Outputs: q_next[nq], qd_next[nd]
+///            [, optional drive_lam_next[n_drives] when `drive_lam` input slot is present]
 TraceTape trace_world_full_step(
-    const ModelData& m, const Options& opt, int32_t world = 0, const BakeConfig& cfg = {});
-
-/// Trace one world's standalone dynamics stage (`body_pos`, `body_rot`, `L_nz`, `v_hat`).
-TraceTape trace_world_dynamics(
-    const ModelData& m, const Options& opt, int32_t world = 0, const BakeConfig& cfg = {});
-
-/// Trace one world's full `SteelMetalSolver`-compatible dynamics stage outputting every buffer
-/// required by downstream contact, row-building, PGS, and integration kernels.
-SolverDynamicsTraceResult trace_world_solver_dynamics(
-    const ModelData& m, const Options& opt, int32_t world = 0, const BakeConfig& cfg = {});
-
-/// Trace one world's dynamics split into two register-friendly stages:
-///   Stage 0: FK + ID + Tau + CRBA -> (body_pos, body_rot, H_nz, tau, qd_work)
-///   Stage 1: ReverseTreeCholesky + Predictor -> (L_nz, v_hat)
-StagedDynamicsPlan trace_world_staged_dynamics(
     const ModelData& m, const Options& opt, int32_t world = 0, const BakeConfig& cfg = {});
 
 /// Convenience builder that traces both FK and runtime-`dt` free dynamics for articulation `art`.

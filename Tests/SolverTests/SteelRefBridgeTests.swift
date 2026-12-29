@@ -681,4 +681,55 @@ final class SteelRefBridgeTests: XCTestCase {
             XCTAssertThrowsError(try asolver.setBodyMassProperties([1], tilted))
         }
     }
+
+    // 12. P0-3 + P2: authoredBodyRotations, jointXp/jointXc mirroring, INVALID_ARGUMENT mapping, live pinchBlocksInactiveReason
+    func testAuthoredRotationsJointFrameMirroringAndLivePinchReason() throws {
+        // 12a. Authored body rotations passed at init are reflected by worldBodyStates and preserved across edits.
+        let model = makePendulumModel(links: 2, gravity: F3(0, 0, -9.81))
+        let initRot = Quat(angle: .pi / 4, axis: simd_normalize(F3(0, 0, 1)))
+        let identity = Quat(real: 1, imag: .zero)
+        let authored = [initRot, identity]
+
+        let solver = try SteelCPUSolver(
+            model: model,
+            options: SteelOptions(),
+            configuration: .immediate,
+            authoredBodyRotations: authored)
+        let state0 = SteelState(model: solver.model)
+        let rawPose0 = solver.worldPoses(state0)[0]
+        let authoredState0 = solver.worldBodyStates(state0)[0]
+        let expectedAuthoredRot = (rawPose0.rotation * initRot.inverse).normalized
+        let dot0 = abs(simd_dot(authoredState0.pose.rotation.vector, expectedAuthoredRot.vector))
+        XCTAssertEqual(dot0, 1.0, accuracy: 1e-5)
+
+        // 12b. Off-diagonal inertia edit mirrors updated jointXp/jointXc back into solver.model.
+        let xpBefore = solver.model.jointXp
+        let xcBefore = solver.model.jointXc
+        let angle: Float = .pi / 3
+        let c = cos(angle), s = sin(angle)
+        let R = simd_float3x3(SIMD3(c, s, 0), SIMD3(-s, c, 0), SIMD3(0, 0, 1))
+        let tensor = R * simd_float3x3(diagonal: SIMD3(0.05, 0.12, 0.25)) * R.transpose
+        let newRot = try XCTUnwrap(try solver.setBodyMassProperties(world: 0, body: 0, inertia: tensor))
+        XCTAssertEqual(simd_length(newRot.vector), 1.0, accuracy: 1e-5)
+        XCTAssertNotEqual(solver.model.jointXc[0].rotation.vector, xcBefore[0].rotation.vector)
+        XCTAssertNotEqual(solver.model.jointXp[1].rotation.vector, xpBefore[1].rotation.vector)
+
+        // 12c. Out-of-range world/body maps to SteelRefInvalidArgumentError (not .unsupported).
+        XCTAssertThrowsError(try solver.setBodyMassProperties(world: 99, body: 0, mass: 2.0)) { error in
+            XCTAssertTrue(error is SteelRefInvalidArgumentError, "expected SteelRefInvalidArgumentError, got \(error)")
+        }
+        XCTAssertThrowsError(try solver.setBodyMassProperties(world: 0, body: 99, mass: 2.0)) { error in
+            XCTAssertTrue(error is SteelRefInvalidArgumentError, "expected SteelRefInvalidArgumentError, got \(error)")
+        }
+
+        // 12d. pinchBlocksInactiveReason tracks live options.pinchBlocks mutations.
+        var opts = SteelOptions()
+        opts.pinchBlocks = false
+        let pinchSolver = try SteelCPUSolver(model: model, options: opts, configuration: .immediate)
+        XCTAssertEqual(pinchSolver.pinchBlocksInactiveReason, "disabled by SteelOptions.pinchBlocks = false")
+        pinchSolver.options.pinchBlocks = true
+        XCTAssertNotEqual(pinchSolver.pinchBlocksInactiveReason, "disabled by SteelOptions.pinchBlocks = false")
+        pinchSolver.options.pinchBlocks = false
+        XCTAssertEqual(pinchSolver.pinchBlocksInactiveReason, "disabled by SteelOptions.pinchBlocks = false")
+    }
 }

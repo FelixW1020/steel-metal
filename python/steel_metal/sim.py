@@ -62,17 +62,21 @@ class _Export:
         self.shape, self.writable = shape, writable
 
     def __dlpack_device__(self) -> tuple[int, int]:
+        if self.mtl_buffer == 0:
+            return (_dlpack.KDL_CPU, 0)
         return (_dlpack.KDL_METAL, 0)
 
     def __dlpack__(self, *, stream=None, max_version=None, dl_device=None, copy=None):
         self._owner.check_open()
         if copy:
             raise BufferError("steel_metal buffers export without copying only")
-        cpu = dl_device is not None and tuple(dl_device)[0] == _dlpack.KDL_CPU
+        cpu = (dl_device is not None and tuple(dl_device)[0] == _dlpack.KDL_CPU) or (
+            dl_device is None and self.mtl_buffer == 0
+        )
         if dl_device is not None and not cpu and tuple(dl_device) != (_dlpack.KDL_METAL, 0):
             raise BufferError(f"cannot export to DLPack device {dl_device}")
         versioned = max_version is not None and max_version[0] >= 1
-        if cpu:  # unified memory: the same bytes through their CPU address
+        if cpu:  # unified memory or headless CPU buffer: export CPU address
             return _dlpack.export_capsule(data=self.address, device=(_dlpack.KDL_CPU, 0), shape=self.shape,
                                           owner=self._owner, versioned=versioned, read_only=not self.writable)
         if self.mtl_buffer == 0:
@@ -460,6 +464,14 @@ class Sim:
     Exceeding the aggregate budget reports a batch capacity failure.
     ``mass_matrix_relative_load`` loads the factored mass matrix as
     ``H + load * diag(H)``; the default 0 factors ``H`` as Newton does.
+
+    Execution backend and kernel compilation: ``backend`` selects ``"auto"``
+    (default; Metal when available, otherwise CPU), ``"metal"``, or ``"cpu"``
+    (the C++20 ``SteelRef`` solver). Passing ``compile=True`` (or a mode string
+    ``"auto"``, ``"full_step"``, ``"dynamics"``, ``"disabled"``) traces,
+    compiles, and injects specialized kernels at construction; ``compile_verify``
+    enables differential verification before injection and ``compile_cache_dir``
+    selects a persistent Metal binary-archive cache directory.
     """
 
     OUTPUTS = ("joint_q", "joint_qd", "body_position", "body_rotation")
@@ -493,7 +505,7 @@ class Sim:
                  contact_damping_ratio: Optional[float] = None,
                  observables=(),
                  bucket_inputs: bool = False,
-                 backend: str = "metal",
+                 backend: str = "auto",
                  compile: Union[bool, str] = False,
                  compile_cache_dir: Optional[Union[str, os.PathLike]] = None,
                  compile_verify: bool = True):
@@ -805,10 +817,9 @@ class Sim:
         if not isinstance(mode, str) or mode not in native.COMPILE_MODE:
             raise InvalidArgumentError(
                 f"mode must be one of {sorted(native.COMPILE_MODE)}, not {mode!r}")
-        if isinstance(verify_steps, bool) or not isinstance(verify_steps, (int, np.integer)) or int(verify_steps) < 0:
-            raise InvalidArgumentError("verify_steps must be a non-negative integer")
-        if verify and int(verify_steps) < 1:
-            raise InvalidArgumentError("verify_steps must be at least 1 when verify=True")
+        if (isinstance(verify_steps, bool) or not isinstance(verify_steps, (int, np.integer))
+                or not 1 <= int(verify_steps) <= 0xffffffff):
+            raise InvalidArgumentError("verify_steps must be an integer in [1, 4294967295]")
         tol = float(verify_tolerance)
         if not np.isfinite(tol) or tol < 0:
             raise InvalidArgumentError("verify_tolerance must be finite and non-negative")

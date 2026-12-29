@@ -21,7 +21,6 @@ namespace {
 
 using detail::art_of_body;
 using detail::is_quat_unit;
-using detail::is_vec3_finite;
 using detail::is_vec3_nonzero;
 using detail::joint_of_body;
 using detail::pair_world;
@@ -107,8 +106,12 @@ inline bool edited_source_affects(
 
 }  // namespace
 
-void RefSolver::set_options(const Options& opt) {
+Status RefSolver::set_options(const Options& opt) {
+    if (const Status st = validate_options(opt, nullptr); st != Status::Ok) {
+        return st;
+    }
     const float prev_ang_damping = options_.angular_damping;
+    const float prev_rel_load = options_.mass_matrix_relative_load;
     const bool prev_closure_warm = options_.closure_warmstart;
     const bool prev_contact_warm = options_.contact_warmstart;
     const bool prev_direct = options_.closure_direct_solve;
@@ -127,7 +130,8 @@ void RefSolver::set_options(const Options& opt) {
         }
     }
 
-    if (options_.angular_damping != prev_ang_damping) {
+    if (options_.angular_damping != prev_ang_damping ||
+        options_.mass_matrix_relative_load != prev_rel_load) {
         invalidate_mass_matrix();
     }
     if (options_.closure_warmstart != prev_closure_warm) {
@@ -157,6 +161,7 @@ void RefSolver::set_options(const Options& opt) {
         ws_.last_body_parent_forces.size() != static_cast<size_t>(std::max(model_.body_count, 0))) {
         ws_.last_body_parent_forces.assign(static_cast<size_t>(std::max(model_.body_count, 0)), SpatialForce{});
     }
+    return Status::Ok;
 }
 
 int32_t RefSolver::broken_closure_count() const noexcept {
@@ -380,7 +385,7 @@ Status RefSolver::reset_history_masked(const uint8_t* mask, int32_t count) {
 }
 
 void RefSolver::set_uniform_gravity(const Vec3f& g) {
-    if (!is_vec3_finite(g)) return;
+    if (!is_finite_vec(g)) return;
     std::vector<uint8_t> changed_mask(static_cast<size_t>(std::max(model_.world_count, 1)), 0u);
     bool any_changed = false;
     for (int32_t art = 0; art < model_.articulation_count; ++art) {
@@ -401,7 +406,7 @@ void RefSolver::set_uniform_gravity(const Vec3f& g) {
 Status RefSolver::set_world_gravity(const Vec3f* vectors, int32_t count) {
     if (vectors == nullptr || count != model_.world_count) return Status::InvalidArgument;
     for (int32_t w = 0; w < count; ++w) {
-        if (!is_vec3_finite(vectors[w])) return Status::InvalidArgument;
+        if (!is_finite_vec(vectors[w])) return Status::InvalidArgument;
     }
     std::vector<uint8_t> changed_mask(static_cast<size_t>(count), 0u);
     bool any_changed = false;
@@ -576,10 +581,10 @@ Status RefSolver::update_link_frames(
 ) {
     if (bodies == nullptr || count <= 0) return Status::InvalidArgument;
     if (parent == nullptr && child == nullptr) return Status::InvalidArgument;
-    if (parent != nullptr && (!is_vec3_finite(parent->pos) || !is_quat_unit(parent->rot))) {
+    if (parent != nullptr && (!is_finite_vec(parent->pos) || !is_quat_unit(parent->rot))) {
         return Status::InvalidArgument;
     }
-    if (child != nullptr && (!is_vec3_finite(child->pos) || !is_quat_unit(child->rot))) {
+    if (child != nullptr && (!is_finite_vec(child->pos) || !is_quat_unit(child->rot))) {
         return Status::InvalidArgument;
     }
 
@@ -603,11 +608,22 @@ Status RefSolver::update_link_frames(
         touched_worlds.insert(model_.body_world[static_cast<size_t>(b)]);
         touched_arts.insert(model_.joint_art[static_cast<size_t>(j)]);
     }
+    std::vector<int32_t> touched_art_bodies;
     for (int32_t art : touched_arts) {
-        model_.art_morphology_hash[static_cast<size_t>(art)] = model_.compute_morphology_hash(art);
+        const size_t ai = static_cast<size_t>(art);
+        model_.art_morphology_hash[ai] = model_.compute_morphology_hash(art);
+        if (ai < ws_.carried_valid.size()) {
+            ws_.carried_valid[ai] = 0u;
+        }
+        for (int32_t j = model_.art_joint_start[ai]; j < model_.art_joint_start[ai + 1]; ++j) {
+            touched_art_bodies.push_back(model_.joint_child[static_cast<size_t>(j)]);
+        }
     }
     std::vector<int32_t> worlds(touched_worlds.begin(), touched_worlds.end());
     invalidate_mass_matrix_worlds(worlds);
+    if (!touched_art_bodies.empty()) {
+        clear_contact_history_touching_bodies(touched_art_bodies);
+    }
     if (options_.sleep_enabled) {
         steel_ref::wake_bodies(model_, ws_, bodies, count, 1u);
     }
@@ -763,7 +779,7 @@ Status RefSolver::set_body_inertia(
 ) {
     if (bodies == nullptr || count <= 0) return Status::InvalidArgument;
     if (!std::isfinite(mass) || !(mass > 0.0f) ||
-        !is_vec3_finite(principal_inertia) ||
+        !is_finite_vec(principal_inertia) ||
         !(principal_inertia.x > 0.0f && principal_inertia.y > 0.0f && principal_inertia.z > 0.0f)) {
         return Status::InvalidArgument;
     }
@@ -800,27 +816,20 @@ Status RefSolver::set_body_mass_properties(
     int32_t world, int32_t body,
     const float* mass, const Vec3f* com, const Mat3f* inertia_3x3
 ) {
+    if (body < 0) return Status::InvalidArgument;
     std::vector<int32_t> target_bodies;
     if (world < 0) {
         for (int32_t w = 0; w < model_.world_count; ++w) {
             int32_t b0 = 0, b1 = 0;
             world_body_range(model_, w, b0, b1);
-            const int32_t g = b0 + body;
-            if (g < b0 || g >= b1) return Status::InvalidArgument;
-            target_bodies.push_back(g);
+            if (body >= b1 - b0) return Status::InvalidArgument;
+            target_bodies.push_back(b0 + body);
         }
     } else if (world < model_.world_count) {
         int32_t b0 = 0, b1 = 0;
         world_body_range(model_, world, b0, b1);
-        int32_t g = -1;
-        if (body >= b0 && body < b1) {
-            g = body;
-        } else if (body >= 0 && b0 + body < b1) {
-            g = b0 + body;
-        } else {
-            return Status::InvalidArgument;
-        }
-        target_bodies.push_back(g);
+        if (body >= b1 - b0) return Status::InvalidArgument;
+        target_bodies.push_back(b0 + body);
     } else {
         return Status::InvalidArgument;
     }
@@ -836,7 +845,7 @@ Status RefSolver::set_body_mass_properties_batch(
 ) {
     if (mass == nullptr && com == nullptr && inertia_3x3 == nullptr) return Status::InvalidArgument;
     if (mass != nullptr && (!std::isfinite(*mass) || !(*mass > 0.0f))) return Status::InvalidArgument;
-    if (com != nullptr && !is_vec3_finite(*com)) return Status::InvalidArgument;
+    if (com != nullptr && !is_finite_vec(*com)) return Status::InvalidArgument;
     if (count < 0 || (count > 0 && bodies == nullptr)) return Status::InvalidArgument;
 
     Vec3f principal = Vec3f::zero();
@@ -860,8 +869,6 @@ Status RefSolver::set_body_mass_properties_batch(
         }
         target_bodies.push_back(b);
     }
-
-    const int32_t per_world = std::max(model_.body_count / std::max(model_.world_count, 1), 1);
 
     // Transactional validation across all target bodies before mutating model_.
     for (int32_t b : target_bodies) {
@@ -888,7 +895,9 @@ Status RefSolver::set_body_mass_properties_batch(
                         }
                     }
                 }
-                const int32_t expected_b = model_.contact_body_of_shape_is_global ? b : (b % per_world);
+                int32_t bw0 = 0, bw1 = 0;
+                world_body_range(model_, model_.body_world[bi], bw0, bw1);
+                const int32_t expected_b = model_.contact_body_of_shape_is_global ? b : (b - bw0);
                 for (int32_t owner : model_.contact_body_of_shape) {
                     if (owner == expected_b) return Status::Unsupported;
                 }
@@ -1043,12 +1052,17 @@ void RefSolver::clear_contact_history_touching_bodies(const std::vector<int32_t>
     }
 
     if (!ws_.external_pair_identity.empty() && !model_.contact_body_of_shape.empty()) {
-        const int32_t bodies_per_world = model_.contact_body_of_shape_is_global
-            ? 0 : (model_.body_count / std::max(model_.world_count, 1));
         auto shape_touches = [&](int32_t shape, int32_t world) -> bool {
             if (shape < 0 || static_cast<size_t>(shape) >= model_.contact_body_of_shape.size()) return false;
             const int32_t local = model_.contact_body_of_shape[static_cast<size_t>(shape)];
-            return local >= 0 && touched.count(local + world * bodies_per_world) != 0;
+            if (local < 0) return false;
+            if (model_.contact_body_of_shape_is_global) {
+                return touched.count(local) != 0;
+            }
+            int32_t b0 = 0, b1 = 0;
+            world_body_range(model_, world, b0, b1);
+            const int32_t global_body = b0 + local;
+            return global_body >= b0 && global_body < b1 && touched.count(global_body) != 0;
         };
         for (const auto& kv : ws_.external_pair_identity) {
             if (shape_touches(kv.first.shape_a, kv.first.world) ||
@@ -1057,6 +1071,12 @@ void RefSolver::clear_contact_history_touching_bodies(const std::vector<int32_t>
                 const size_t base = static_cast<size_t>(id) * static_cast<size_t>(WarmLayout::kRowsPerPair);
                 for (int32_t k = 0; k < WarmLayout::kRowsPerPair && base + static_cast<size_t>(k) < ws_.warm_lambda.size(); ++k) {
                     ws_.warm_lambda[base + static_cast<size_t>(k)] = 0.0f;
+                }
+                if (!ws_.warm_contact_normals.empty()) {
+                    const size_t nbase = static_cast<size_t>(id) * static_cast<size_t>(WarmLayout::kContactsPerPair);
+                    for (int32_t k = 0; k < WarmLayout::kContactsPerPair && nbase + static_cast<size_t>(k) < ws_.warm_contact_normals.size(); ++k) {
+                        ws_.warm_contact_normals[nbase + static_cast<size_t>(k)] = Vec3f::zero();
+                    }
                 }
                 if (id >= 0 && static_cast<size_t>(id) < ws_.external_feature_slots.size()) {
                     ws_.external_feature_slots[static_cast<size_t>(id)].reset();
@@ -1102,16 +1122,36 @@ Status RefSolver::set_grasp(
     if (closure_idx < 0 || static_cast<size_t>(closure_idx) >= model_.closure_body_a.size()) {
         return Status::InvalidArgument;
     }
+    const size_t ci = static_cast<size_t>(closure_idx);
+    if (ci < model_.closure_is_cable.size() && model_.closure_is_cable[ci] != 0) {
+        return Status::InvalidArgument;
+    }
     if (child_body < 0 || child_body >= model_.body_count || parent_body >= model_.body_count) {
         return Status::InvalidArgument;
     }
-    if (!is_vec3_finite(r_a) || !is_vec3_finite(r_b) || !is_quat_unit(rest_rot, 1.0e-2f)) {
+    const int32_t norm_parent = parent_body < 0 ? -1 : parent_body;
+    if (norm_parent == child_body) {
         return Status::InvalidArgument;
     }
-    const size_t ci = static_cast<size_t>(closure_idx);
+    int32_t closure_world = -1;
+    for (int32_t w = 0; w < model_.world_count; ++w) {
+        int32_t c0 = 0, c1 = 0;
+        world_closure_range(model_, w, c0, c1);
+        if (closure_idx >= c0 && closure_idx < c1) {
+            closure_world = w;
+            break;
+        }
+    }
+    if (closure_world < 0 ||
+        model_.body_world[static_cast<size_t>(child_body)] != closure_world ||
+        (norm_parent >= 0 && model_.body_world[static_cast<size_t>(norm_parent)] != closure_world)) {
+        return Status::InvalidArgument;
+    }
+    if (!is_finite_vec(r_a) || !is_finite_vec(r_b) || !is_quat_unit(rest_rot, 1.0e-2f)) {
+        return Status::InvalidArgument;
+    }
     const int32_t prev_a = model_.closure_body_a[ci];
     const int32_t prev_b = model_.closure_body_b[ci];
-    const int32_t norm_parent = parent_body < 0 ? -1 : parent_body;
     const bool retarget = (prev_a != norm_parent) || (prev_b != child_body);
 
     model_.closure_body_a[ci] = norm_parent;
@@ -1123,10 +1163,30 @@ Status RefSolver::set_grasp(
     model_.closure_rest_rot[ci] = rest_rot.normalized();
     if (retarget || ws_.closure_broken[ci] != 0) {
         clear_closure_warm(closure_idx);
+        for (size_t k = 0; k < 6u; ++k) {
+            if (ci * 6u + k < ws_.closure_row_scale.size()) {
+                ws_.closure_row_scale[ci * 6u + k] = 1.0f;
+            }
+            if (ci * 6u + k < ws_.closure_basis.size()) {
+                ws_.closure_basis[ci * 6u + k] = Vec3f::zero();
+            }
+        }
+        if ((ci + 1u) * 36u <= ws_.closure_factors.size()) {
+            std::fill(ws_.closure_factors.begin() + static_cast<ptrdiff_t>(ci * 36u),
+                      ws_.closure_factors.begin() + static_cast<ptrdiff_t>((ci + 1u) * 36u),
+                      0.0f);
+        }
     }
     ws_.closure_broken[ci] = 0;
     model_.closure_target_linear[ci] = Vec3f::zero();
     model_.closure_target_angular[ci] = Vec3f::zero();
+
+    if (retarget) {
+        if (options_.closure_direct_solve && !model_.closure_body_a.empty()) {
+            ws_.closure_direct_plan = build_closure_direct_model_plan(model_);
+        }
+        invalidate_mass_matrix_worlds({closure_world});
+    }
 
     if (options_.sleep_enabled) {
         int32_t to_wake[4];
@@ -1144,7 +1204,7 @@ Status RefSolver::update_grasp(int32_t closure_idx, const Vec3f& r_a, const Quat
     if (closure_idx < 0 || static_cast<size_t>(closure_idx) >= model_.closure_body_a.size()) {
         return Status::InvalidArgument;
     }
-    if (!is_vec3_finite(r_a) || !is_quat_unit(rest_rot, 1.0e-2f)) {
+    if (!is_finite_vec(r_a) || !is_quat_unit(rest_rot, 1.0e-2f)) {
         return Status::InvalidArgument;
     }
     const size_t ci = static_cast<size_t>(closure_idx);
@@ -1160,7 +1220,7 @@ Status RefSolver::update_grasp(
     if (closure_idx < 0 || static_cast<size_t>(closure_idx) >= model_.closure_body_a.size()) {
         return Status::InvalidArgument;
     }
-    if (!is_vec3_finite(r_a) || !is_vec3_finite(r_b) || !is_quat_unit(rest_rot, 1.0e-2f)) {
+    if (!is_finite_vec(r_a) || !is_finite_vec(r_b) || !is_quat_unit(rest_rot, 1.0e-2f)) {
         return Status::InvalidArgument;
     }
     const size_t ci = static_cast<size_t>(closure_idx);
@@ -1175,7 +1235,7 @@ Status RefSolver::set_grasp_target_velocity(int32_t closure_idx, const Vec3f& li
     if (closure_idx < 0 || static_cast<size_t>(closure_idx) >= model_.closure_body_a.size()) {
         return Status::InvalidArgument;
     }
-    if (!is_vec3_finite(lin) || !is_vec3_finite(ang)) return Status::InvalidArgument;
+    if (!is_finite_vec(lin) || !is_finite_vec(ang)) return Status::InvalidArgument;
     const size_t ci = static_cast<size_t>(closure_idx);
     model_.closure_target_linear[ci] = lin;
     model_.closure_target_angular[ci] = ang;
