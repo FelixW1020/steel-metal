@@ -210,7 +210,11 @@ extension SteelMetalSolver {
         guard let radii = device.makeBuffer(bytes: builtin.contents(), length: builtin.length, options: .storageModeShared) else {
             throw SteelMetalRunError.scratchAllocationFailed(name: "external friction body radii", bytes: builtin.length)
         }
+        // Materializing lazy patch-leaf defaults does not alter dynamics or mass parameters;
+        // preserve `modelRevision` so pre-installed compiled hooks are not spuriously invalidated.
+        let savedRevision = modelRevision
         model.preparePatchLeafDefaults()
+        modelRevision = savedRevision
         bModel["patchLeafSupport"] = buffer
         bModel["externalPatchBodyRadius"] = radii
         if model.contactBodyOfShapeIsGlobal {
@@ -283,7 +287,11 @@ extension SteelMetalSolver {
     }
 
     func updatePatchLeafFriction(_ friction: Float, shapes: Set<Int>, worlds: Set<Int>) {
+        // Materializing lazy patch-leaf defaults does not alter dynamics or mass parameters;
+        // preserve `modelRevision` so pre-installed compiled hooks are not spuriously invalidated.
+        let savedRevision = modelRevision
         model.preparePatchLeafDefaults()
+        modelRevision = savedRevision
         let packed = externalPatchLeafSupport?.contents().assumingMemoryBound(to: SIMD4<Float>.self)
         if model.contactBodyOfShapeIsGlobal {
             for s in shapes {

@@ -95,13 +95,14 @@ def test_metal_compile_full_step_parity_vs_metal_and_cpu():
             _assert_quat_allclose(compiled.body_rotation.numpy(), ref.body_rotation.numpy(), atol=2e-3)
 
 
-def test_metal_compile_dynamics_with_ground_contact():
+@pytest.mark.parametrize("contacts", ["built-in", "pipeline"])
+def test_metal_compile_dynamics_with_ground_contact(contacts):
     model = _ground_contact_pendulum()
     worlds = 16
 
     with (
-        sm.Sim(model, worlds=worlds, dt=1.0 / 240.0, iterations=10, backend="metal", compile=True) as compiled,
-        sm.Sim(model, worlds=worlds, dt=1.0 / 240.0, iterations=10, backend="metal", compile=False) as metal_ref,
+        sm.Sim(model, worlds=worlds, dt=1.0 / 240.0, iterations=10, contacts=contacts, backend="metal", compile=True) as compiled,
+        sm.Sim(model, worlds=worlds, dt=1.0 / 240.0, iterations=10, contacts=contacts, backend="metal", compile=False) as metal_ref,
     ):
         report = compiled.compile_report
         assert isinstance(report, sm.CompileReport)
