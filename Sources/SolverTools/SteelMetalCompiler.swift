@@ -66,10 +66,12 @@ extension SteelMetalSolver {
                 installOnResident: installOnResident, rationale: "compilation disabled by options")
         }
 
+        let allowAutoFallback = (opts.mode == .automatic) && opts.allowFallbackOnVerificationFailure
+
         let bakeConfig = opts.bakeConfig
         if bakeConfig.dynamicMask != .none {
             let msg = "BakeConfig.dynamicMask is not yet supported for drop-in Metal compilation; use SteelTraceTape directly for CPU/custom Metal codegen"
-            if opts.mode == .automatic {
+            if allowAutoFallback {
                 return try fallbackReport(installOnResident: installOnResident, rationale: msg)
             }
             throw SteelCompilationError.unsupportedModel(msg)
@@ -81,7 +83,7 @@ extension SteelMetalSolver {
             model: model, options: self.options, profile: profile,
             isHeterogeneousWorlds: isHeterogeneousWorlds, allActive: allActive)
         {
-            if opts.mode == .automatic {
+            if allowAutoFallback {
                 return try fallbackReport(installOnResident: installOnResident, rationale: reason)
             }
             throw SteelCompilationError.unsupportedModel(reason)
@@ -89,7 +91,7 @@ extension SteelMetalSolver {
 
         guard let singleModel = steelExtractWorldZeroModel(from: model) else {
             let reason = "unable to extract uniform world-0 prototype"
-            if opts.mode == .automatic {
+            if allowAutoFallback {
                 return try fallbackReport(installOnResident: installOnResident, rationale: reason)
             }
             throw SteelCompilationError.unsupportedModel(reason)
@@ -101,7 +103,7 @@ extension SteelMetalSolver {
             || builtInPairCount > 0 || contactStorage != .compatible
         let cacheHash = cpuRef.worldCompilationHash(world: 0, config: bakeConfig)
         let fullStepReason = steelFullStepIneligibilityReason(
-            model: model, options: self.options, profile: profile,
+            model: model, singleModel: singleModel, options: self.options, profile: profile,
             hasContacts: hasContacts, hasExternalProducer: hasExternalProducer, observables: observables)
         let dynReason = steelDynamicsStageIneligibilityReason(observables: observables)
 
@@ -120,10 +122,12 @@ extension SteelMetalSolver {
                     if dynReason == nil {
                         chosenStrategy = .dynamicsStage1TPerWorld
                         rationale = "\(reason); fell back to dynamicsStage1TPerWorld"
-                    } else {
+                    } else if allowAutoFallback {
                         return try fallbackReport(
                             installOnResident: installOnResident, cacheHash: cacheHash,
                             rationale: "\(reason); falling back to general solver")
+                    } else {
+                        throw SteelCompilationError.unsupportedModel(reason)
                     }
                 } else {
                     chosenStrategy = .fullStep1TPerWorld
@@ -131,9 +135,12 @@ extension SteelMetalSolver {
                 }
             case .dynamicsStage1TPerWorld:
                 if let reason = dynReason {
-                    return try fallbackReport(
-                        installOnResident: installOnResident, cacheHash: cacheHash,
-                        rationale: "\(reason); falling back to general solver")
+                    if allowAutoFallback {
+                        return try fallbackReport(
+                            installOnResident: installOnResident, cacheHash: cacheHash,
+                            rationale: "\(reason); falling back to general solver")
+                    }
+                    throw SteelCompilationError.unsupportedModel(reason)
                 }
                 chosenStrategy = .dynamicsStage1TPerWorld
                 rationale = "automatic profitability model selected \(decision.strategy)"
@@ -142,9 +149,12 @@ extension SteelMetalSolver {
                     chosenStrategy = .dynamicsStage1TPerWorld
                     rationale = "automatic profitability model selected compiled dynamics/constraint specialization (maxArtDof=\(maxArtNd))"
                 } else {
-                    return try fallbackReport(
-                        installOnResident: installOnResident, cacheHash: cacheHash,
-                        rationale: "high-DOF articulation (\(maxArtNd) DOFs) exceeds specialization budget; falling back to general cooperative Metal solver")
+                    let msg = "high-DOF articulation (\(maxArtNd) DOFs) exceeds specialization budget; falling back to general cooperative Metal solver"
+                    if allowAutoFallback {
+                        return try fallbackReport(
+                            installOnResident: installOnResident, cacheHash: cacheHash, rationale: msg)
+                    }
+                    throw SteelCompilationError.unsupportedModel(msg)
                 }
             case .fallbackGeneral:
                 if maxArtNd > 0 && maxArtNd <= 48,
@@ -154,9 +164,12 @@ extension SteelMetalSolver {
                     chosenStrategy = .dynamicsStage1TPerWorld
                     rationale = "automatic profitability model selected per-articulation / constraint specialization (\(singleModel.articulationCount) arts, maxArtDof=\(maxArtNd))"
                 } else {
-                    return try fallbackReport(
-                        installOnResident: installOnResident, cacheHash: cacheHash,
-                        rationale: "automatic profitability model selected \(decision.strategy)")
+                    let msg = "automatic profitability model selected \(decision.strategy)"
+                    if allowAutoFallback {
+                        return try fallbackReport(
+                            installOnResident: installOnResident, cacheHash: cacheHash, rationale: msg)
+                    }
+                    throw SteelCompilationError.unsupportedModel(msg)
                 }
             }
         case .fullStep:
@@ -199,7 +212,7 @@ extension SteelMetalSolver {
         let (nq, nd) = (singleModel.coordCount, singleModel.dofCount)
         let tTrace0 = CFAbsoluteTimeGetCurrent()
         guard let tape = cpuRef.traceWorldFullStep(world: 0, config: bakeConfig), tape.outputCount > 0 else {
-            if opts.mode == .automatic {
+            if opts.mode == .automatic && opts.allowFallbackOnVerificationFailure {
                 return try fallbackReport(
                     installOnResident: installOnResident, cacheHash: cacheHash,
                     rationale: "traceWorldFullStep declined model; falling back to general solver")
@@ -260,12 +273,13 @@ extension SteelMetalSolver {
                 var params = SteelBakedStepParamsGPU(
                     worldCount: UInt32(ctx.worldCount), substeps: UInt32(ctx.steps), ctrlPerWorld: 1,
                     dt: ctx.dt, gx: ctx.gravity.x, gy: ctx.gravity.y, gz: ctx.gravity.z,
-                    iterations: UInt32(ctx.iterations))
+                    iterations: UInt32(ctx.iterations), lamStride: UInt32(ctx.maxRowsPerWorld))
                 ctx.encoder.setComputePipelineState(pso)
                 ctx.encoder.setBytes(&params, length: MemoryLayout<SteelBakedStepParamsGPU>.stride, index: 0)
                 ctx.encoder.setBuffer(ctx.bQ, offset: 0, index: 1)
                 ctx.encoder.setBuffer(ctx.bQd, offset: 0, index: 2)
                 ctx.encoder.setBuffer(ctx.bControls, offset: 0, index: 3)
+                ctx.encoder.setBuffer(ctx.bPositionLambda, offset: 0, index: 4)
                 let tg = max(1, min(pso.maxTotalThreadsPerThreadgroup, min(256, ctx.worldCount)))
                 ctx.encoder.dispatchThreads(
                     MTLSize(width: ctx.worldCount, height: 1, depth: 1),
@@ -309,7 +323,7 @@ extension SteelMetalSolver {
             let built = try buildArticulationClassDynamics(
                 opts: opts, singleModel: singleModel, cpuRef: cpuRef, cache: cache)
             if let failure = built.declineReason {
-                if opts.mode == .automatic {
+                if opts.mode == .automatic && opts.allowFallbackOnVerificationFailure {
                     return try fallbackReport(
                         installOnResident: installOnResident, cacheHash: cacheHash, rationale: failure)
                 }
@@ -324,7 +338,7 @@ extension SteelMetalSolver {
         } else if compileDynamicsStage {
             let tTrace0 = CFAbsoluteTimeGetCurrent()
             guard let dynTape = cpuRef.traceWorldMetalDynamics(world: 0), dynTape.outputCount > 0 else {
-                if opts.mode == .automatic {
+                if opts.mode == .automatic && opts.allowFallbackOnVerificationFailure {
                     return try fallbackReport(
                         installOnResident: installOnResident, cacheHash: cacheHash,
                         rationale: "traceWorldMetalDynamics declined model; falling back to general solver")
@@ -353,10 +367,14 @@ extension SteelMetalSolver {
         let fromMemoryCache = (dynamicsEncoder != nil) && dynamicsFromMemoryCache && !constraintSpec.coldCompiled
 
         if dynamicsEncoder == nil && constraintSpec.responsePipeline == nil && constraintSpec.gsSolve == nil {
-            return try fallbackReport(
-                installOnResident: installOnResident, cacheHash: cacheHash,
-                traceSeconds: traceSec, compileSeconds: compileSec,
-                rationale: "no profitable dynamics or constraint specialization available; falling back to general solver")
+            let msg = "no profitable dynamics or constraint specialization available; falling back to general solver"
+            if opts.mode == .automatic && opts.allowFallbackOnVerificationFailure {
+                return try fallbackReport(
+                    installOnResident: installOnResident, cacheHash: cacheHash,
+                    traceSeconds: traceSec, compileSeconds: compileSec,
+                    rationale: msg)
+            }
+            throw SteelCompilationError.unsupportedModel(msg)
         }
 
         var verPassed: Bool? = nil

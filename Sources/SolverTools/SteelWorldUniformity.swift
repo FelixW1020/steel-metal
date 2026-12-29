@@ -438,9 +438,49 @@ func steelDynamicsStageIneligibilityReason(observables: SteelObservables) -> Str
         ? "dynamics-stage compilation does not support .bodyParentForce observables" : nil
 }
 
+/// Worst-case per-world constraint row count that general Metal (`steel_build_rows` +
+/// `steel_vel_limit_rows`) can demand for a contact-free, closure-free, dry-friction-free world.
+/// Full-step compilation bakes joint constraints into registers without using the solver's row
+/// buffer, so it must only activate when `capacity.maxRowsPerWorld` covers this upper bound —
+/// otherwise explicit small row caps would silently bypass `RowCapacityError`.
+func steelMaxFullStepRowsPerWorld(singleModel: SteelModel, options: SteelOptions) -> Int {
+    var worst = singleModel.mimicConstraints.count
+    let infFrac = options.velocityLimitActivationFraction.isInfinite
+    for j in 0..<singleModel.jointCount {
+        guard let jt = SteelJointType(rawValue: singleModel.jointType[j]) else { continue }
+        let dStart = Int(singleModel.jointQdStart[j])
+        let dEnd = Int(singleModel.jointQdStart[j + 1])
+        let isScalar = jt.hasScalarCoordinates
+        if isScalar {
+            for d in dStart..<dEnd {
+                if singleModel.limitLower[d].isFinite { worst += 1 }
+                if singleModel.limitUpper[d].isFinite { worst += 1 }
+                let cap = singleModel.effortLimit[d]
+                let hasDrive = (singleModel.targetKe[d] > 0 || singleModel.targetKd[d] > 0)
+                let boundedDrive = cap.isFinite && cap > 0 && hasDrive
+                if boundedDrive { worst += 1 }
+            }
+        }
+        if isScalar || jt == .free {
+            for d in dStart..<dEnd {
+                let vlim = singleModel.velocityLimit[d]
+                guard vlim > 0 && vlim.isFinite && !infFrac else { continue }
+                let cap = singleModel.effortLimit[d]
+                let hasDrive = (singleModel.targetKe[d] > 0 || singleModel.targetKd[d] > 0)
+                let boundedDrive = isScalar && cap.isFinite && cap > 0 && hasDrive
+                if !(boundedDrive && options.fuseJointVelocityLimits) {
+                    worst += 2
+                }
+            }
+        }
+    }
+    return worst
+}
+
 /// Additional eligibility checks for compiled full-step rollout hooks beyond `steelCommonIneligibilityReason`.
 func steelFullStepIneligibilityReason(
     model: SteelModel,
+    singleModel: SteelModel? = nil,
     options: SteelOptions,
     profile: SteelMetalCompilationProfile?,
     hasContacts: Bool,
@@ -459,6 +499,12 @@ func steelFullStepIneligibilityReason(
     if options.impactModel != .steelBias { return "full-step compilation requires impactModel == .steelBias" }
     if options.nesterovMomentum { return "full-step compilation does not support Nesterov momentum" }
     if options.convergenceEpsilon > 0 { return "full-step compilation does not support early-exit convergenceEpsilon" }
+    if let cap = profile?.maxRowsPerWorld, let proto = singleModel {
+        let worstRows = steelMaxFullStepRowsPerWorld(singleModel: proto, options: options)
+        if worstRows > cap {
+            return "full-step compilation requires maxRowsPerWorld (\(cap)) >= worst-case joint constraint rows (\(worstRows))"
+        }
+    }
     return nil
 }
 

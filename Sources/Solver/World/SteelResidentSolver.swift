@@ -1471,7 +1471,9 @@ public final class SteelResidentSolver {
                     modelRevision: solver.modelRevision,
                     options: solver.options,
                     hasExternalProducer: producer != nil,
-                    hasCallbacks: false)
+                    hasCallbacks: false,
+                    positionLambda: solver.bPositionLambda,
+                    maxRowsPerWorld: solver.capacity.maxRowsPerWorld)
                 if try activeFullStep.encodeFullStep(into: command, context: ctx) {
                     fusedFullStepHandled = true
                     usedFullStepInRun = true
@@ -1513,7 +1515,9 @@ public final class SteelResidentSolver {
                         modelRevision: solver.modelRevision,
                         options: solver.options,
                         hasExternalProducer: producer != nil,
-                        hasCallbacks: beforeStep != nil || afterStep != nil || afterReset != nil)
+                        hasCallbacks: beforeStep != nil || afterStep != nil || afterReset != nil,
+                        positionLambda: solver.bPositionLambda,
+                        maxRowsPerWorld: solver.capacity.maxRowsPerWorld)
                     if try activeFullStep.encodeFullStep(into: command, context: ctx) {
                         stepHandledByFullStep = true
                         usedFullStepInRun = true

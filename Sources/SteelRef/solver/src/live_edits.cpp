@@ -517,6 +517,40 @@ Status RefSolver::set_body_active(int32_t body, bool active) {
     return Status::Ok;
 }
 
+Status RefSolver::set_world_active(const uint8_t* active, int32_t world_count) {
+    if (active == nullptr || world_count != model_.world_count) return Status::InvalidArgument;
+
+    std::vector<int32_t> changed_arts, changed_bodies, changed_worlds;
+    for (int32_t w = 0; w < model_.world_count; ++w) {
+        const uint8_t want = active[w] != 0 ? 1u : 0u;
+        bool world_changed = false;
+        const int32_t a0 = model_.world_art_start[static_cast<size_t>(w)];
+        const int32_t a1 = model_.world_art_start[static_cast<size_t>(w + 1)];
+        for (int32_t art = a0; art < a1; ++art) {
+            const size_t ai = static_cast<size_t>(art);
+            if (ws_.art_active[ai] != want) {
+                ws_.art_active[ai] = want;
+                changed_arts.push_back(art);
+                world_changed = true;
+                if (ai < ws_.carried_valid.size()) ws_.carried_valid[ai] = 0;
+            }
+            for (int32_t j = model_.art_joint_start[ai]; j < model_.art_joint_start[ai + 1]; ++j) {
+                const int32_t child = model_.joint_child[static_cast<size_t>(j)];
+                if (ws_.body_active[static_cast<size_t>(child)] != want) {
+                    ws_.body_active[static_cast<size_t>(child)] = want;
+                    changed_bodies.push_back(child);
+                    world_changed = true;
+                }
+            }
+        }
+        if (world_changed) changed_worlds.push_back(w);
+    }
+    if (!changed_worlds.empty()) {
+        finish_activity_change(changed_arts, changed_bodies, changed_worlds);
+    }
+    return Status::Ok;
+}
+
 void RefSolver::finish_activity_change(
     const std::vector<int32_t>& changed_arts,
     const std::vector<int32_t>& changed_bodies,

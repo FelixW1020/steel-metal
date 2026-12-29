@@ -625,7 +625,8 @@ steel_status steel_sim_step_encoded(steel_sim* sim, uint32_t substeps, uint32_t 
    not read outputs or write inputs: queued steps read the inputs when they
    execute. Per-step inputs therefore go through steel_sim_bind_device_input,
    whose copy is part of the step. Time and substep count advance at once;
-   world failures are reported by the synchronization. */
+   world failures are reported by the synchronization.
+   Only supported on the Metal backend; returns STEEL_ERROR_UNSUPPORTED on CPU. */
 steel_status steel_sim_step_async(steel_sim* sim, uint32_t substeps);
 
 /* Wait for queued steps and report their outcome as steel_sim_step would

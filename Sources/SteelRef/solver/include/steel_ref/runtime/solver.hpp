@@ -146,6 +146,7 @@ public:
     Status set_articulation_activity(const uint8_t* active, int32_t count);
     Status set_articulation_active(int32_t art, bool active);
     Status set_body_active(int32_t body, bool active);
+    Status set_world_active(const uint8_t* active, int32_t world_count);
 
     Status update_link_frames(
         const int32_t* bodies, int32_t count,

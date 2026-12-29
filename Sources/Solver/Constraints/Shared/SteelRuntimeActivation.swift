@@ -201,6 +201,22 @@ extension SteelCPUSolver {
                 "setBodyActive only supports standalone free bodies; use setArticulationActive for articulated links")
         }
     }
+
+    /// Whole-world activation mask for failure isolation and auto-reset. Unlike per-articulation
+    /// activation, suspending an entire world is safe on models with mimic constraints or closures
+    /// because all coupled endpoints within a world transition together.
+    package func setWorldActive(_ active: [Bool]) throws {
+        precondition(
+            active.count == model.worldCount,
+            "setWorldActive requires one Bool per world (\(model.worldCount)), got \(active.count)")
+        let raw = active.map { UInt8($0 ? 1 : 0) }
+        let rc = raw.withUnsafeBufferPointer { p in
+            steel_ref_set_world_active(refSolver, p.baseAddress, Int32(raw.count))
+        }
+        guard rc == Int32(STEEL_REF_OK.rawValue) else {
+            throw SteelConfigurationError.unsupported("setWorldActive failed (status \(rc))")
+        }
+    }
 }
 
 // MARK: - SteelMetalSolver Runtime Activation

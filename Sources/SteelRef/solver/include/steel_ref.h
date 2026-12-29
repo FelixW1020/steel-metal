@@ -651,6 +651,14 @@ int32_t steel_ref_set_art_activity(
 );
 int32_t steel_ref_set_art_active(steel_ref_solver* solver, int32_t art, bool active);
 int32_t steel_ref_set_body_active(steel_ref_solver* solver, int32_t body, bool active);
+/* Whole-world activation mask (one byte per world: nonzero = active, 0 = suspended).
+ * Applies uniformly to all articulations and bodies in each world, including models
+ * with mimic constraints or loop closures. */
+int32_t steel_ref_set_world_active(
+    steel_ref_solver* solver,
+    const uint8_t* active,
+    int32_t world_count
+);
 
 int32_t steel_ref_update_link_frames(
     steel_ref_solver* solver,

@@ -143,37 +143,52 @@ func steelVerifyCompiledFullStep(
             packedCtrl[nd + i] = st0.targetVel[i]
             packedCtrl[2 * nd + i] = st0.appliedTau[i]
         }
+        let lamStride = max(1, nd)
+        var zeroLam = [Float](repeating: 0, count: lamStride)
         guard let bCtrl = device.makeBuffer(
                 bytes: packedCtrl,
                 length: packedCtrl.count * MemoryLayout<Float>.stride,
                 options: .storageModeShared),
-              let cb = queue.makeCommandBuffer(),
-              let enc = cb.makeComputeCommandEncoder()
+              let bPosLam = device.makeBuffer(
+                bytes: &zeroLam,
+                length: lamStride * MemoryLayout<Float>.stride,
+                options: .storageModeShared)
         else {
             return .infinity
         }
 
-        var params = SteelBakedStepParamsGPU(
-            worldCount: 1,
-            substeps: UInt32(verifySteps),
-            ctrlPerWorld: 1,
-            dt: verifyDT,
-            gx: cpuRef.gravity.x,
-            gy: cpuRef.gravity.y,
-            gz: cpuRef.gravity.z,
-            iterations: UInt32(cpuRef.options.iterations))
-        enc.setComputePipelineState(pipeline)
-        enc.setBytes(&params, length: MemoryLayout<SteelBakedStepParamsGPU>.stride, index: 0)
-        enc.setBuffer(bQ, offset: 0, index: 1)
-        enc.setBuffer(bQd, offset: 0, index: 2)
-        enc.setBuffer(bCtrl, offset: 0, index: 3)
-        enc.dispatchThreads(
-            MTLSize(width: 1, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
-        enc.endEncoding()
-        cb.commit()
-        cb.waitUntilCompleted()
-        guard cb.status == .completed else { return .infinity }
+        // Dispatch one substep at a time when verifySteps > 1 so cross-dispatch drive warm-start
+        // persistence through bPositionLambda is verified alongside substep dynamics/PGS parity.
+        for _ in 0..<verifySteps {
+            guard let cb = queue.makeCommandBuffer(),
+                  let enc = cb.makeComputeCommandEncoder()
+            else {
+                return .infinity
+            }
+            var params = SteelBakedStepParamsGPU(
+                worldCount: 1,
+                substeps: 1,
+                ctrlPerWorld: 1,
+                dt: verifyDT,
+                gx: cpuRef.gravity.x,
+                gy: cpuRef.gravity.y,
+                gz: cpuRef.gravity.z,
+                iterations: UInt32(cpuRef.options.iterations),
+                lamStride: UInt32(lamStride))
+            enc.setComputePipelineState(pipeline)
+            enc.setBytes(&params, length: MemoryLayout<SteelBakedStepParamsGPU>.stride, index: 0)
+            enc.setBuffer(bQ, offset: 0, index: 1)
+            enc.setBuffer(bQd, offset: 0, index: 2)
+            enc.setBuffer(bCtrl, offset: 0, index: 3)
+            enc.setBuffer(bPosLam, offset: 0, index: 4)
+            enc.dispatchThreads(
+                MTLSize(width: 1, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+            enc.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            guard cb.status == .completed else { return .infinity }
+        }
 
         let gpuQ = Array(UnsafeBufferPointer(
             start: bQ.contents().assumingMemoryBound(to: Float.self), count: nq))
@@ -222,18 +237,30 @@ func steelVerifyCompiledDynamicsAndConstraints(
     let verifyConfig = SteelSolverConfiguration(
         solveMode: solver.configuration.solveMode,
         articulatedContactResponse: solver.articulatedContactResponse)
+    // Size the scratch verification solver so an intentionally tiny runtime `maxRowsPerWorld`
+    // (tested for RowCapacityError during stepping) does not abort differential verification
+    // inside `compile()`. The real solver retains its exact user-specified `capacity`.
+    let minVerifyRows = max(
+        solver.capacity.maxRowsPerWorld,
+        max(steelMaxFullStepRowsPerWorld(singleModel: singleModel, options: solverOptions), 64))
+    let verifyCapacity = (minVerifyRows == solver.capacity.maxRowsPerWorld)
+        ? solver.capacity
+        : SteelCapacity(
+            maxRowsPerWorld: minVerifyRows,
+            maxContactPairsPerWorld: max(solver.capacity.maxContactPairsPerWorld, 32),
+            constraintFamilies: nil)
     let refMetal = try SteelMetalSolver(
         model: verifyModel,
         options: solverOptions,
         configuration: verifyConfig,
-        capacity: solver.capacity,
+        capacity: verifyCapacity,
         device: solver.device,
         contactStorage: .compatible)
     let testMetal = try SteelMetalSolver(
         model: verifyModel,
         options: solverOptions,
         configuration: verifyConfig,
-        capacity: solver.capacity,
+        capacity: verifyCapacity,
         device: solver.device,
         contactStorage: .compatible)
     refMetal.gravity = solver.gravity
@@ -276,13 +303,16 @@ func steelVerifyCompiledDynamicsAndConstraints(
             } catch {
                 return .infinity
             }
+            let verifyLamBytes = (gsSpec.cooperativeLambdaBytes == 0)
+                ? 0
+                : verifyCapacity.maxRowsPerWorld * MemoryLayout<Float>.stride
             guard steelValidateGsSolvePipeline(
                 pso,
                 device: solver.device,
                 maxWorldDofs: testProfile.maxWorldDofs,
                 closureScratchBytes: testProfile.closureScratchBytes,
                 worldLanes: gsSpec.worldLanes,
-                cooperativeLambdaBytes: gsSpec.cooperativeLambdaBytes)
+                cooperativeLambdaBytes: verifyLamBytes)
             else {
                 return .infinity
             }
@@ -290,7 +320,7 @@ func steelVerifyCompiledDynamicsAndConstraints(
                 label: gsSpec.label,
                 pipeline: pso,
                 worldLanes: gsSpec.worldLanes,
-                cooperativeLambdaBytes: gsSpec.cooperativeLambdaBytes)
+                cooperativeLambdaBytes: verifyLamBytes)
         }
     }
 

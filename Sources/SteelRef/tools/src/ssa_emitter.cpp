@@ -1009,6 +1009,7 @@ std::string emit_metal_batched_world_step(
        << "    float gy;\n"
        << "    float gz;\n"
        << "    uint iterations;\n"
+       << "    uint lamStride;\n"
        << "};\n\n";
 
     // Register-resident 1-substep inline helper.
@@ -1129,12 +1130,14 @@ std::string emit_metal_batched_world_step(
         emit_entry("frame_soa", true, true);
     }
 
-    // SteelMetalSolver-compatible full-step entry point (reads packed bControls = [tpos, tvel, atau]).
+    // SteelMetalSolver-compatible full-step entry point (reads packed bControls = [tpos, tvel, atau]
+    // and persists finite-effort drive warm-start impulses across dispatches via bPositionLambda).
     os << "kernel void " << pfx << "_solver_full_step(\n"
        << "    constant BakedStepParams& P [[buffer(0)]],\n"
        << "    device float* qBuf [[buffer(1)]],\n"
        << "    device float* qdBuf [[buffer(2)]],\n"
        << "    const device float* ctrlBuf [[buffer(3)]],\n"
+       << "    device float* posLamBuf [[buffer(4)]],\n"
        << "    uint w [[thread_position_in_grid]]\n"
        << ") {\n"
        << "    if (w >= P.worldCount) return;\n"
@@ -1149,7 +1152,15 @@ std::string emit_metal_batched_world_step(
        << "    float rtvel[" << std::max(1, nd) << "] = {0.0f};\n"
        << "    float ratau[" << std::max(1, nd) << "] = {0.0f};\n";
     if (has_drive_warm) {
-        os << "    float rlam[" << n_drv << "] = {0.0f};\n";
+        os << "    float rlam[" << n_drv << "] = {0.0f};\n"
+           << "    const ulong lb = wu * ulong(P.lamStride);\n"
+           << "    if (P.lamStride >= " << n_drv << "u) {\n";
+        for (uint32_t k = 0; k < n_drv; ++k) {
+            os << "        rlam[" << k << "] = posLamBuf[lb + " << k << "ul];\n";
+        }
+        os << "    }\n";
+    } else {
+        os << "    (void)posLamBuf;\n";
     }
     os << "    const float rgrav[3] = {P.gx, P.gy, P.gz};\n"
        << "    const float rdt[1] = {P.dt};\n";
@@ -1164,6 +1175,13 @@ std::string emit_metal_batched_world_step(
        << "        " << pfx << "_step_reg(rq, rqd, rtpos, rtvel, ratau, rgrav, rdt"
        << (has_drive_warm ? ", rlam" : "") << ");\n"
        << "    }\n";
+    if (has_drive_warm) {
+        os << "    if (P.lamStride >= " << n_drv << "u) {\n";
+        for (uint32_t k = 0; k < n_drv; ++k) {
+            os << "        posLamBuf[lb + " << k << "ul] = rlam[" << k << "];\n";
+        }
+        os << "    }\n";
+    }
     for (int32_t i = 0; i < nq; ++i) os << "    qBuf[qb + " << i << "ul] = rq[" << i << "];\n";
     for (int32_t i = 0; i < nd; ++i) os << "    qdBuf[db + " << i << "ul] = rqd[" << i << "];\n";
     os << "}\n";

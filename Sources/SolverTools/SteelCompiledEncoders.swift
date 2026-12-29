@@ -17,6 +17,7 @@ struct SteelBakedStepParamsGPU {
     var gy: Float
     var gz: Float
     var iterations: UInt32
+    var lamStride: UInt32 = 0
 }
 
 struct SteelBakedDynamicsParamsGPU {
@@ -321,12 +322,14 @@ public final class SteelMetalCompiledSolverFullStepEncoder: SteelMetalFullStepEn
             gx: context.gravity.x,
             gy: context.gravity.y,
             gz: context.gravity.z,
-            iterations: UInt32(context.options.iterations))
+            iterations: UInt32(context.options.iterations),
+            lamStride: UInt32(context.maxRowsPerWorld))
         encoder.setComputePipelineState(pipeline)
         encoder.setBytes(&params, length: MemoryLayout<SteelBakedStepParamsGPU>.stride, index: 0)
         encoder.setBuffer(context.state.coordinates, offset: 0, index: 1)
         encoder.setBuffer(context.state.velocities, offset: 0, index: 2)
         encoder.setBuffer(context.state.controls, offset: 0, index: 3)
+        encoder.setBuffer(context.positionLambda, offset: 0, index: 4)
         let tg = max(1, min(pipeline.maxTotalThreadsPerThreadgroup, min(256, context.state.worldCount)))
         encoder.dispatchThreads(
             MTLSize(width: context.state.worldCount, height: 1, depth: 1),

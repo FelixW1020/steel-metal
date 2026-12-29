@@ -1316,8 +1316,9 @@ class Sim:
         state. A world failure is handled as ``on_failure`` says.
 
         ``wait=False`` submits the step and returns at once (pipelined
-        submission, at most two steps queued). Until ``synchronize()`` the GPU
-        owns the sim's memory: do not read outputs (numpy or MLX views) or
+        submission, at most two steps queued; supported on the Metal backend
+        only — raises ``UnsupportedModelError`` on CPU). Until ``synchronize()``
+        the GPU owns the sim's memory: do not read outputs (numpy or MLX views) or
         write inputs in place. Pass per-step inputs as MLX arrays, which are
         copied inside the step; a numpy input synchronizes first. Every other
         Sim call synchronizes first, and failures surface there."""

@@ -170,6 +170,8 @@ final class SteelCPUSimulation {
     /// Caller-requested articulation activity vs currently applied solver activity (when worlds are suppressed).
     private var userArticulationActive: [Bool]
     private var appliedArticulationActive: [Bool]
+    /// Whole-world activity mask applied via `setWorldActive` on models with mimics/closures.
+    private var appliedWorldActive: [Bool]
 
     private let coordinatesStorage: CPUBufferStorage
     private let velocitiesStorage: CPUBufferStorage
@@ -243,6 +245,7 @@ final class SteelCPUSimulation {
         let allActive = Array(repeating: true, count: cpuSolver.model.articulationCount)
         self.userArticulationActive = allActive
         self.appliedArticulationActive = allActive
+        self.appliedWorldActive = Array(repeating: true, count: worlds)
 
         self.coordinatesStorage = try CPUBufferStorage(floatCount: worlds * coordsPerWorld, device: device)
         self.velocitiesStorage = try CPUBufferStorage(floatCount: worlds * dofsPerWorld, device: device)
@@ -643,8 +646,9 @@ final class SteelCPUSimulation {
     }
 
     private func activeFailingWorlds(_ candidates: [Int], excluding suppressed: Set<Int>) -> [Int] {
-        let filtered = candidates.filter { !suppressed.contains($0) }
-        if !filtered.isEmpty { return filtered }
+        if !candidates.isEmpty {
+            return candidates.filter { !suppressed.contains($0) }
+        }
         return (0..<worlds).filter { !suppressed.contains($0) }
     }
 
@@ -712,18 +716,30 @@ final class SteelCPUSimulation {
     }
 
     private func syncEffectiveActivity(suppressed: Set<Int>) {
-        guard supportsRuntimeActivity, model.articulationCount > 0 else { return }
-        var desired = userArticulationActive
-        if !suppressed.isEmpty {
-            for art in 0..<model.articulationCount {
-                if suppressed.contains(Int(model.articulationWorld[art])) {
-                    desired[art] = false
+        if supportsRuntimeActivity {
+            guard model.articulationCount > 0 else { return }
+            var desired = userArticulationActive
+            if !suppressed.isEmpty {
+                for art in 0..<model.articulationCount {
+                    if suppressed.contains(Int(model.articulationWorld[art])) {
+                        desired[art] = false
+                    }
                 }
             }
+            guard desired != appliedArticulationActive else { return }
+            if (try? solver.setArticulationActivity(desired)) != nil {
+                appliedArticulationActive = desired
+                for w in 0..<worlds { appliedWorldActive[w] = !suppressed.contains(w) }
+            }
+            return
         }
-        guard desired != appliedArticulationActive else { return }
-        if (try? solver.setArticulationActivity(desired)) != nil {
-            appliedArticulationActive = desired
+        var desiredWorlds = Array(repeating: true, count: worlds)
+        for w in suppressed where (0..<worlds).contains(w) {
+            desiredWorlds[w] = false
+        }
+        guard desiredWorlds != appliedWorldActive else { return }
+        if (try? solver.setWorldActive(desiredWorlds)) != nil {
+            appliedWorldActive = desiredWorlds
         }
     }
 

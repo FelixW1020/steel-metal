@@ -141,7 +141,8 @@ public final class SteelMetalSolver {
             hasConstraintSolutionTape: constraintSolutionTape != nil,
             usesBodyWrenches: readsBodyWrenches,
             hasNonUniformGravityState: gravityState.usesAuthored || !gravityState.worldOverrides.isEmpty,
-            canBuildSpecializedConstraintLibrary: specializedConstraintLibraryBuilder != nil)
+            canBuildSpecializedConstraintLibrary: specializedConstraintLibraryBuilder != nil,
+            maxRowsPerWorld: capacity.maxRowsPerWorld)
     }
 
     /// Recompile the solver's constraint-stage Metal library with optional sparse-response helpers
@@ -3692,7 +3693,9 @@ public final class SteelMetalSolver {
                     options: options,
                     bQ: bQ,
                     bQd: bQd,
-                    bControls: bControls)
+                    bControls: bControls,
+                    bPositionLambda: bPositionLambda,
+                    maxRowsPerWorld: capacity.maxRowsPerWorld)
                 if fullHook(ctx) {
                     ranCompiledFullStep = true
                     lastStepUsedSpecializedDynamics = false

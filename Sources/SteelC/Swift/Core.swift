@@ -1635,6 +1635,11 @@ final class SteelSimulation {
         encodeObservation: ((MTLCommandBuffer, Int) throws -> Void)? = nil
     ) throws {
         if let cpu {
+            guard wait else {
+                throw SteelCError(
+                    Int32(STEEL_ERROR_UNSUPPORTED),
+                    "asynchronous stepping (steel_sim_step_async / wait=False) is only supported on the Metal backend")
+            }
             guard encodeControl == nil && encodeObservation == nil && observationInterval == nil else {
                 throw SteelCError(
                     Int32(STEEL_ERROR_UNSUPPORTED),

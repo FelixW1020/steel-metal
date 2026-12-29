@@ -75,6 +75,7 @@ package struct SteelMetalCompilationProfile: Sendable {
     package let usesBodyWrenches: Bool
     package let hasNonUniformGravityState: Bool
     package let canBuildSpecializedConstraintLibrary: Bool
+    package let maxRowsPerWorld: Int
 }
 
 /// Compiled `steel_gs_solve` pipeline paired with the optimal SIMD lane width (`8`, `16`, or `32`)
@@ -225,6 +226,8 @@ public struct SteelMetalFullStepContext {
     public let options: SteelOptions
     public let hasExternalProducer: Bool
     public let hasCallbacks: Bool
+    public let positionLambda: MTLBuffer
+    public let maxRowsPerWorld: Int
 }
 
 /// Injectable Metal fused full-step rollout stage replacing the inner substep loop of
@@ -351,6 +354,8 @@ public struct SteelMetalCompiledFullStepContext {
     public let bQ: MTLBuffer
     public let bQd: MTLBuffer
     public let bControls: MTLBuffer
+    public let bPositionLambda: MTLBuffer
+    public let maxRowsPerWorld: Int
 
     public init(
         encoder: MTLComputeCommandEncoder,
@@ -363,7 +368,9 @@ public struct SteelMetalCompiledFullStepContext {
         options: SteelOptions = SteelOptions(),
         bQ: MTLBuffer,
         bQd: MTLBuffer,
-        bControls: MTLBuffer
+        bControls: MTLBuffer,
+        bPositionLambda: MTLBuffer,
+        maxRowsPerWorld: Int
     ) {
         self.encoder = encoder
         self.steps = steps
@@ -377,5 +384,7 @@ public struct SteelMetalCompiledFullStepContext {
         self.bQ = bQ
         self.bQd = bQd
         self.bControls = bControls
+        self.bPositionLambda = bPositionLambda
+        self.maxRowsPerWorld = maxRowsPerWorld
     }
 }

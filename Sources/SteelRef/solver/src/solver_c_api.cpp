@@ -1551,6 +1551,21 @@ int32_t steel_ref_set_body_active(steel_ref_solver* solver, int32_t body, bool a
     }
 }
 
+int32_t steel_ref_set_world_active(
+    steel_ref_solver* solver,
+    const uint8_t* active,
+    int32_t world_count
+) {
+    if (solver == nullptr) return STEEL_REF_INVALID_ARGUMENT;
+    try {
+        return static_cast<int32_t>(solver->impl->set_world_active(active, world_count));
+    } catch (const std::bad_alloc&) {
+        return STEEL_REF_CAPACITY_EXCEEDED;
+    } catch (...) {
+        return STEEL_REF_INTERNAL_ERROR;
+    }
+}
+
 int32_t steel_ref_update_link_frames(
     steel_ref_solver* solver,
     const int32_t* bodies,

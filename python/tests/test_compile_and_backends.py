@@ -561,3 +561,100 @@ def test_headless_cpu_dlpack_export():
 
     with pytest.raises(BufferError, match="Metal"):
         export.__dlpack__(dl_device=(_dlpack.KDL_METAL, 0))
+
+
+def test_full_step_keeps_drive_history_between_dispatches():
+    links = [
+        sm.Link(
+            joint="revolute",
+            parent=i - 1,
+            axis=(0, 0, 1) if i % 2 == 0 else (0, 1, 0),
+            parent_anchor=sm.Pose((0, 0, 0.25 if i else 0)),
+            child_anchor=sm.Pose((0, 0, -0.12)),
+            mass=1.5 - 0.1 * i,
+            inertia=(0.015, 0.015, 0.008),
+            limits=(-0.25, 0.25),
+            stiffness=80.0,
+            damping=8.0,
+            effort_limit=40.0,
+            velocity_limit=4.0,
+        )
+        for i in range(4)
+    ]
+    model = sm.Model().add_articulation(links)
+
+    def velocity(compiled: bool, group: int) -> np.ndarray:
+        with sm.Sim(model, worlds=8, backend="metal", iterations=12, dt=1 / 240, compile=compiled) as sim:
+            sim.target_pos.numpy()[:] = 0.48
+            for _ in range(20 // group):
+                sim.step(group)
+            return sim.joint_qd.numpy().copy()
+
+    ref = velocity(False, 20)
+    np.testing.assert_array_equal(velocity(False, 1), ref)
+    np.testing.assert_allclose(velocity(True, 20), ref, rtol=0.0, atol=2e-3)
+    np.testing.assert_allclose(velocity(True, 1), ref, rtol=0.0, atol=2e-3)
+
+
+@pytest.mark.parametrize("policy", ["isolate", "reset"])
+def test_cpu_overflow_only_affects_one_world_with_mimic(policy):
+    model = sm.Model(ground=sm.Ground())
+    model.add_articulation(
+        [
+            sm.Link(
+                joint="free",
+                parent_anchor=sm.Pose((0, 0, 0.05)),
+                mass=1.0,
+                inertia=(0.01,) * 3,
+                shape=sm.Sphere(0.1),
+            )
+        ]
+    )
+    model.add_articulation(
+        [
+            sm.Link(joint="revolute", parent=i - 1, axis=(0, 1, 0), mass=1.0, inertia=(0.01,) * 3)
+            for i in range(2)
+        ]
+    )
+    model.add_constraint(sm.Mimic(follower=2, leader=1))
+    with sm.Sim(model, worlds=2, backend="cpu", max_rows_per_world=2, on_failure=policy) as sim:
+        q = sim.joint_q.numpy().copy()
+        q[:, 2] = [5.0, 0.05]
+        sim.set_state(q)
+        sim.step(10)
+        assert sim.last_step_failures.tolist() == [False, True]
+        assert float(sim.joint_q.numpy()[0, 2]) == pytest.approx(4.9906325, abs=1e-5)
+
+
+def test_auto_respects_strict_compilation():
+    model = sm.pendulum_chain(3, length=0.5, mass=1.0, stiffness=15.0, damping=1.5)
+    with sm.Sim(model, worlds=8, backend="metal", sleeping=True) as sim:
+        with pytest.raises(sm.UnsupportedModelError):
+            sim.compile(mode="auto", allow_fallback=False)
+
+
+def test_async_cpu_rejects_asynchronous_step():
+    with sm.Sim(sm.pendulum_chain(3), worlds=8, backend="cpu") as sim:
+        sim.joint_torque.numpy()[2, 0] = np.nan
+        with pytest.raises(sm.UnsupportedModelError):
+            sim.step(wait=False)
+
+
+def test_compilation_preserves_explicit_row_cap():
+    links = [
+        sm.Link(
+            parent=i - 1,
+            parent_anchor=sm.Pose((0.25, 0, 0)) if i else sm.Pose(),
+            child_anchor=sm.Pose((-0.25, 0, 0)),
+            axis=(0, 1, 0),
+            inertia=(1e-4, 0.02, 0.02),
+            limits=(-0.01, 0.01),
+        )
+        for i in range(4)
+    ]
+    model = sm.Model().add_articulation(links)
+    for compiled in (False, True):
+        with sm.Sim(model, worlds=8, max_rows_per_world=1, backend="metal", compile=compiled) as sim:
+            with pytest.raises(sm.RowCapacityError):
+                for _ in range(10):
+                    sim.step(1)
