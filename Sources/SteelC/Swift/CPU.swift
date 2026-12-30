@@ -459,47 +459,17 @@ final class SteelCPUSimulation {
                 continue
             }
 
-            let preStepQ: [Float]? = failurePolicy == .strict ? nil : state.q
-            let preStepQd: [Float]? = failurePolicy == .strict ? nil : state.qd
-
-            func handlePreIntegrateOverflow(worlds bad: [Int], lastBit: UInt8, error: Error) throws {
-                if failurePolicy == .strict {
-                    try failStrict(
-                        worlds: bad, lastBit: lastBit,
-                        restoreTime: substepStartTime, error: error)
-                }
-                if let q = preStepQ, let qd = preStepQd {
-                    state.q = q
-                    state.qd = qd
-                }
-                state.time = substepStartTime
-                suppressFailedWorlds(
-                    bad, lastBit: lastBit,
-                    snapshotFrom: (preStepQ ?? state.q, preStepQd ?? state.qd),
-                    suppressed: &suppressedWorlds,
-                    pendingAutoReset: &pendingAutoResetWorlds)
-            }
-
-            retry: for _ in 0...worlds {
-                if suppressedWorlds.count >= worlds {
-                    state.time = substepStartTime + Double(dt)
-                    completed += 1
-                    substepCount += 1
-                    break retry
-                }
-                let compiledActive = solver.hasCompiledHooks
+            let compiledActive = solver.hasCompiledHooks
+            if failurePolicy == .strict {
                 do {
                     if let ext = externalCollision {
                         let poses = solver.bodyPoseStream(state, sceneBodyOfSteelBody: ext.bodyTargets)
-                        let rawStream = try ext.producer.detect(
+                        let stream = try ext.producer.detect(
                             poses: poses, capacity: ext.contactCapacity, predictionHorizon: dt)
-                        if rawStream.candidateCount > rawStream.count {
+                        if stream.candidateCount > stream.count {
                             throw SteelContactStreamError.capacityExceeded(
-                                demanded: rawStream.candidateCount, emitted: rawStream.count)
+                                demanded: stream.candidateCount, emitted: stream.count)
                         }
-                        let stream = suppressedWorlds.isEmpty
-                            ? rawStream
-                            : Self.filterContactStream(rawStream, excluding: suppressedWorlds)
                         if let budget = ext.pairBudget {
                             let pairs = Self.countDistinctPairs(in: stream)
                             if pairs > budget {
@@ -512,42 +482,25 @@ final class SteelCPUSimulation {
                     } else {
                         try solver.stepChecked(&state, dt: dt)
                     }
-                    if !supportsRuntimeActivity && !suppressedWorlds.isEmpty {
-                        for w in suppressedWorlds {
-                            sanitizeWorkingWorld(w, resetPose: true)
-                        }
-                    }
                     completed += 1
                     substepCount += 1
                     if compiledActive && solver.hasCompiledHooks {
                         usedCompiled = true
                     }
-                    break retry
                 } catch let error as SteelStepError {
                     switch error {
                     case .rowCapacityExceeded(let usage):
                         let bad = activeFailingWorlds(
                             usage.enumerated().compactMap { w, u in (w < worlds && u.overflowed) ? w : nil },
                             excluding: suppressedWorlds)
-                        try handlePreIntegrateOverflow(
-                            worlds: bad, lastBit: UInt8(STEEL_WORLD_LAST_CAPACITY), error: error)
-                        continue retry
+                        try failStrict(
+                            worlds: bad, lastBit: UInt8(STEEL_WORLD_LAST_CAPACITY),
+                            restoreTime: substepStartTime, error: error)
                     case .nonFiniteState:
-                        // C++ Integrate already ran for all worlds; healthy worlds are done for this substep.
                         let bad = activeFailingWorlds(nonFiniteWorlds(), excluding: suppressedWorlds)
-                        if failurePolicy == .strict {
-                            try failStrict(
-                                worlds: bad, lastBit: UInt8(STEEL_WORLD_LAST_NON_FINITE),
-                                restoreTime: substepStartTime, error: error)
-                        }
-                        suppressFailedWorlds(
-                            bad, lastBit: UInt8(STEEL_WORLD_LAST_NON_FINITE),
-                            snapshotFrom: (state.q, state.qd),
-                            suppressed: &suppressedWorlds,
-                            pendingAutoReset: &pendingAutoResetWorlds)
-                        completed += 1
-                        substepCount += 1
-                        break retry
+                        try failStrict(
+                            worlds: bad, lastBit: UInt8(STEEL_WORLD_LAST_NON_FINITE),
+                            restoreTime: substepStartTime, error: error)
                     }
                 } catch let error as SteelContactStreamError {
                     switch error {
@@ -560,16 +513,16 @@ final class SteelCPUSimulation {
                         let bad = activeFailingWorlds(
                             (0..<worlds).contains(w) ? [w] : [],
                             excluding: suppressedWorlds)
-                        try handlePreIntegrateOverflow(
-                            worlds: bad, lastBit: UInt8(STEEL_WORLD_LAST_CONTACTS), error: error)
-                        continue retry
+                        try failStrict(
+                            worlds: bad, lastBit: UInt8(STEEL_WORLD_LAST_CONTACTS),
+                            restoreTime: substepStartTime, error: error)
                     case .capacityExceeded:
                         let bad = activeFailingWorlds([], excluding: suppressedWorlds)
                         stickyExternalOverflow[worlds] = true
                         for w in bad { stickyExternalOverflow[w] = true }
-                        try handlePreIntegrateOverflow(
-                            worlds: bad, lastBit: UInt8(STEEL_WORLD_LAST_CONTACTS), error: error)
-                        continue retry
+                        try failStrict(
+                            worlds: bad, lastBit: UInt8(STEEL_WORLD_LAST_CONTACTS),
+                            restoreTime: substepStartTime, error: error)
                     default:
                         lastStepUsedCompiled = false
                         state.time = substepStartTime
@@ -580,15 +533,83 @@ final class SteelCPUSimulation {
                     let bad = activeFailingWorlds([], excluding: suppressedWorlds)
                     stickyExternalOverflow[worlds] = true
                     for w in bad { stickyExternalOverflow[w] = true }
-                    try handlePreIntegrateOverflow(
-                        worlds: bad, lastBit: UInt8(STEEL_WORLD_LAST_CONTACTS), error: error)
-                    continue retry
+                    try failStrict(
+                        worlds: bad, lastBit: UInt8(STEEL_WORLD_LAST_CONTACTS),
+                        restoreTime: substepStartTime, error: error)
                 } catch {
                     lastStepUsedCompiled = false
                     state.time = substepStartTime
                     publish(includeParentWrenches: false)
                     throw error
                 }
+                continue
+            }
+
+            // Non-strict policies (ISOLATE / AUTO_RESET): run unchecked so finite worlds that
+            // exceed row or contact-pair capacities are capped per world and keep stepping on
+            // their own (matching Metal & steel.h), while only non-finite worlds are suppressed.
+            do {
+                var globalContactOverflow = false
+                if let ext = externalCollision {
+                    let poses = solver.bodyPoseStream(state, sceneBodyOfSteelBody: ext.bodyTargets)
+                    let rawStream = try ext.producer.detect(
+                        poses: poses, capacity: ext.contactCapacity, predictionHorizon: dt)
+                    if rawStream.candidateCount > rawStream.count {
+                        globalContactOverflow = true
+                    }
+                    let stream = suppressedWorlds.isEmpty
+                        ? rawStream
+                        : Self.filterContactStream(rawStream, excluding: suppressedWorlds)
+                    if let budget = ext.pairBudget, Self.countDistinctPairs(in: stream) > budget {
+                        globalContactOverflow = true
+                    }
+                    try solver.stepUnchecked(&state, contacts: stream, dt: dt)
+                } else {
+                    try solver.stepUnchecked(&state, dt: dt)
+                }
+
+                // Flag per-world row capacity overflows (finite worlds keep stepping under ISOLATE).
+                let usage = solver.rowCapacityUsage
+                for w in 0..<min(worlds, usage.count) where !suppressedWorlds.contains(w) && usage[w].overflowed {
+                    markFiniteWorldFailure(w, lastBit: UInt8(STEEL_WORLD_LAST_CAPACITY), pendingAutoReset: &pendingAutoResetWorlds)
+                }
+
+                // Flag per-world or global external contact overflows.
+                if externalCollision != nil {
+                    let pairOver = solver.externalPairOverflow
+                    for w in 0..<min(worlds, pairOver.count) where !suppressedWorlds.contains(w) && pairOver[w] {
+                        stickyExternalOverflow[w] = true
+                        markFiniteWorldFailure(w, lastBit: UInt8(STEEL_WORLD_LAST_CONTACTS), pendingAutoReset: &pendingAutoResetWorlds)
+                    }
+                    if globalContactOverflow {
+                        stickyExternalOverflow[worlds] = true
+                        for w in 0..<worlds where !suppressedWorlds.contains(w) {
+                            stickyExternalOverflow[w] = true
+                            markFiniteWorldFailure(w, lastBit: UInt8(STEEL_WORLD_LAST_CONTACTS), pendingAutoReset: &pendingAutoResetWorlds)
+                        }
+                    }
+                }
+
+                // Only worlds that actually became non-finite are snapshotted & suppressed.
+                let badNonFinite = nonFiniteWorlds().filter { !suppressedWorlds.contains($0) }
+                if !badNonFinite.isEmpty {
+                    suppressFailedWorlds(
+                        badNonFinite, lastBit: UInt8(STEEL_WORLD_LAST_NON_FINITE),
+                        snapshotFrom: (state.q, state.qd),
+                        suppressed: &suppressedWorlds,
+                        pendingAutoReset: &pendingAutoResetWorlds)
+                }
+
+                completed += 1
+                substepCount += 1
+                if compiledActive && solver.hasCompiledHooks {
+                    usedCompiled = true
+                }
+            } catch {
+                lastStepUsedCompiled = false
+                state.time = substepStartTime
+                publish(includeParentWrenches: false)
+                throw error
             }
         }
 
@@ -663,6 +684,22 @@ final class SteelCPUSimulation {
         for w in bad { status[w] |= UInt8(STEEL_WORLD_FAILED) | lastBit }
         publish(includeParentWrenches: false)
         throw error
+    }
+
+    private func markFiniteWorldFailure(
+        _ w: Int,
+        lastBit: UInt8,
+        pendingAutoReset: inout Set<Int>
+    ) {
+        switch failurePolicy {
+        case .strict:
+            break
+        case .isolate:
+            status[w] |= UInt8(STEEL_WORLD_FAILED) | lastBit
+        case .autoReset:
+            status[w] = (status[w] & ~UInt8(STEEL_WORLD_FAILED)) | lastBit
+            pendingAutoReset.insert(w)
+        }
     }
 
     private func suppressFailedWorlds(

@@ -989,6 +989,17 @@ std::string emit_metal_batched_world_step(
         return "";
     }
     const uint32_t n_drv = has_drive_warm ? in_slots[7].size : 0u;
+    std::vector<uint32_t> active_dlam;
+    if (has_drive_warm) {
+        std::vector<uint8_t> seen(static_cast<size_t>(n_drv), 0u);
+        for (const auto& out : tape.outputs()) {
+            if (out.slot == 2u && out.index < n_drv && seen[out.index] == 0u) {
+                seen[out.index] = 1u;
+                active_dlam.push_back(out.index);
+            }
+        }
+        std::sort(active_dlam.begin(), active_dlam.end());
+    }
 
     const std::string pfx = sanitize_ident(prefix, "baked_world");
     std::vector<uint8_t> live, in_used;
@@ -1033,7 +1044,7 @@ std::string emit_metal_batched_world_step(
     }
     for (int32_t i = 0; i < nq; ++i) os << "    nq_out[" << i << "] = rq[" << i << "];\n";
     for (int32_t i = 0; i < nd; ++i) os << "    nqd_out[" << i << "] = rqd[" << i << "];\n";
-    for (uint32_t k = 0; k < n_drv; ++k) os << "    nlam_out[" << k << "] = rlam[" << k << "];\n";
+    for (uint32_t k : active_dlam) os << "    nlam_out[" << k << "] = rlam[" << k << "];\n";
     os << "    (void)rq; (void)rqd; (void)rtpos; (void)rtvel; (void)ratau; (void)rgrav; (void)rdt;\n";
     if (has_drive_warm) os << "    (void)rlam;\n";
 
@@ -1052,7 +1063,7 @@ std::string emit_metal_batched_world_step(
 
     for (int32_t i = 0; i < nq; ++i) os << "    rq[" << i << "] = nq_out[" << i << "];\n";
     for (int32_t i = 0; i < nd; ++i) os << "    rqd[" << i << "] = nqd_out[" << i << "];\n";
-    for (uint32_t k = 0; k < n_drv; ++k) os << "    rlam[" << k << "] = nlam_out[" << k << "];\n";
+    for (uint32_t k : active_dlam) os << "    rlam[" << k << "] = nlam_out[" << k << "];\n";
     os << "}\n\n";
 
     if (!solver_full_step_only) {
@@ -1155,7 +1166,7 @@ std::string emit_metal_batched_world_step(
         os << "    float rlam[" << n_drv << "] = {0.0f};\n"
            << "    const ulong lb = wu * ulong(P.lamStride);\n"
            << "    if (P.lamStride >= " << n_drv << "u) {\n";
-        for (uint32_t k = 0; k < n_drv; ++k) {
+        for (uint32_t k : active_dlam) {
             os << "        rlam[" << k << "] = posLamBuf[lb + " << k << "ul];\n";
         }
         os << "    }\n";
@@ -1177,7 +1188,7 @@ std::string emit_metal_batched_world_step(
        << "    }\n";
     if (has_drive_warm) {
         os << "    if (P.lamStride >= " << n_drv << "u) {\n";
-        for (uint32_t k = 0; k < n_drv; ++k) {
+        for (uint32_t k : active_dlam) {
             os << "        posLamBuf[lb + " << k << "ul] = rlam[" << k << "];\n";
         }
         os << "    }\n";

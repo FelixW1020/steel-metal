@@ -562,6 +562,15 @@ int32_t steel_ref_step_with_contacts(
     steel_ref_error* err
 );
 
+int32_t steel_ref_step_with_contacts_checked(
+    steel_ref_solver* solver,
+    steel_ref_state_view* state,
+    const steel_ref_contact_stream* contacts,
+    float dt,
+    bool checked,
+    steel_ref_error* err
+);
+
 /* ── Queries ────────────────────────────────────────────────────────────── */
 
 int32_t steel_ref_get_world_body_states(
@@ -593,6 +602,10 @@ int32_t steel_ref_get_row_capacity_usage(
     int32_t max_worlds
 );
 const uint8_t* steel_ref_get_constraint_overflow(
+    const steel_ref_solver* solver,
+    int32_t* out_count
+);
+const uint8_t* steel_ref_get_external_pair_overflow(
     const steel_ref_solver* solver,
     int32_t* out_count
 );

@@ -27,7 +27,9 @@ Status validate_external_contact_runs(
     const ModelData& m, const Capacity& cap, const Workspace& ws,
     const ContactStreamView& stream,
     std::vector<ExternalContactRun>& out_runs,
-    std::string* err_msg = nullptr
+    std::string* err_msg = nullptr,
+    bool checked = true,
+    std::vector<uint8_t>* pair_overflow_worlds = nullptr
 );
 
 /// Solver-side wrapper around `steel_ref::collision::primitive`'s primitive/ground narrowphase

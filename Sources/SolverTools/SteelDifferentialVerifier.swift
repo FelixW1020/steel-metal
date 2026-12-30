@@ -143,7 +143,7 @@ func steelVerifyCompiledFullStep(
             packedCtrl[nd + i] = st0.targetVel[i]
             packedCtrl[2 * nd + i] = st0.appliedTau[i]
         }
-        let lamStride = max(1, nd)
+        let lamStride = max(1, max(steelMaxFullStepRowsPerWorld(singleModel: singleModel, options: cpuRef.options), nd))
         var zeroLam = [Float](repeating: 0, count: lamStride)
         guard let bCtrl = device.makeBuffer(
                 bytes: packedCtrl,
@@ -248,7 +248,7 @@ func steelVerifyCompiledDynamicsAndConstraints(
         : SteelCapacity(
             maxRowsPerWorld: minVerifyRows,
             maxContactPairsPerWorld: max(solver.capacity.maxContactPairsPerWorld, 32),
-            constraintFamilies: nil)
+            constraintFamilies: solver.capacity.constraintFamilies)
     let refMetal = try SteelMetalSolver(
         model: verifyModel,
         options: solverOptions,

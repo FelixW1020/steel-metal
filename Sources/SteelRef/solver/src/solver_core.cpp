@@ -588,6 +588,7 @@ void Workspace::allocate(
     step_contacts.clear();
     row_capacity_usage.assign(nw, RowCapacityUsage{cap.max_rows_per_world, 0, 0});
     constraint_overflow.assign(nw + 1, 0);
+    external_pair_overflow.assign(nw, 0);
     last_timings = StageTimings{};
     last_contact_forces.clear();
     last_body_parent_forces.clear();

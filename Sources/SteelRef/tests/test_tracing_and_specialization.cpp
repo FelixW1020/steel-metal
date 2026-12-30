@@ -2273,13 +2273,13 @@ void test_tier2_structured_loop_rolled_pgs_and_opaque_calls() {
     CHECK(msl.find("for (uint lp0_it = 0u; lp0_it < 16u; ++lp0_it)") != std::string::npos);
     CHECK(std::count(msl.begin(), msl.end(), '{') == std::count(msl.begin(), msl.end(), '}'));
 
-    // Multi-step rollout parity (20 steps, threading drive_lam warm-start across steps)
+    // Multi-step rollout parity (20 steps, threading row-indexed positionLambda across steps)
     CHECK(rolled.input_slots().size() == 8u);
     CHECK(rolled.output_slots().size() == 3u);
     CHECK(unrolled.input_slots().size() == 8u);
     CHECK(unrolled.output_slots().size() == 3u);
     const size_t n_warm = rolled.input_slots()[7].size;
-    CHECK(n_warm == 4u);
+    CHECK(n_warm == 12u);  // 8 finite limit rows + 4 drive rows
 
     RefSolver ref(m, opt);
     OwnedState st_ref(ref.model());
@@ -3332,12 +3332,14 @@ void test_pr_review_regressions() {
         CHECK(tape.output_slots().size() == 3u);
 
         const std::string msl = emit_metal_batched_world_step(tape, "warm_test", 4, 4, true);
-        CHECK(msl.find("float rlam[4]") != std::string::npos);
+        const size_t n_warm = tape.input_slots()[7].size;
+        CHECK(n_warm == 12u);  // 8 finite limit rows + 4 drive rows
+        CHECK(msl.find("float rlam[12]") != std::string::npos);
 
         RefSolver ref(m, low_opt);
         OwnedState st(ref.model());
-        std::vector<float> q = m.initial_q, qd = m.initial_qd, lam(4, 0.0f);
-        std::vector<float> q_n(4), qd_n(4), lam_n(4), z4(4, 0.0f);
+        std::vector<float> q = m.initial_q, qd = m.initial_qd, lam(n_warm, 0.0f);
+        std::vector<float> q_n(4), qd_n(4), lam_n(n_warm, 0.0f), z4(4, 0.0f);
         const float grav[3] = {0.0f, 0.0f, -9.81f};
         float dt_arr[1] = {0.004f};
         for (int step = 0; step < 10; ++step) {
@@ -3352,6 +3354,41 @@ void test_pr_review_regressions() {
         for (int i = 0; i < 4; ++i) {
             CHECK_NEAR(q[static_cast<size_t>(i)], st.q[static_cast<size_t>(i)], 5e-5);
             CHECK_NEAR(qd[static_cast<size_t>(i)], st.qd[static_cast<size_t>(i)], 2e-4);
+        }
+
+        // Dynamic limit-row shift with joint_limit_activation_gap = 0.0 must match RefSolver!
+        ModelData lim_m = build_constrained_4dof_chain();
+        for (int i = 0; i < 4; ++i) {
+            lim_m.limit_lower[static_cast<size_t>(i)] = -0.25f;
+            lim_m.limit_upper[static_cast<size_t>(i)] = 0.25f;
+            lim_m.initial_target_pos[static_cast<size_t>(i)] = 0.48f;
+            lim_m.effort_limit[static_cast<size_t>(i)] = 40.0f;
+            lim_m.target_ke[static_cast<size_t>(i)] = 80.0f;
+            lim_m.target_kd[static_cast<size_t>(i)] = 8.0f;
+        }
+        Options gap0_opt;
+        gap0_opt.iterations = 12;
+        gap0_opt.joint_limit_activation_gap = 0.0f;
+        const TraceTape gap0_tape = trace_world_full_step(lim_m, gap0_opt, 0, cfg);
+        const size_t n_warm0 = gap0_tape.input_slots()[7].size;
+        CHECK(n_warm0 == 12u);
+        RefSolver ref0(lim_m, gap0_opt);
+        OwnedState st0(ref0.model());
+        std::vector<float> q0 = lim_m.initial_q, qd0 = lim_m.initial_qd, lam0(n_warm0, 0.0f);
+        std::vector<float> q0_n(4), qd0_n(4), lam0_n(n_warm0, 0.0f);
+        float dt240[1] = {1.0f / 240.0f};
+        for (int step = 0; step < 20; ++step) {
+            StateView sv = st0.view();
+            CHECK(ref0.step(sv, dt240[0]) == Status::Ok);
+            const float* ins[8] = {q0.data(), qd0.data(), lim_m.initial_target_pos.data(),
+                                   lim_m.initial_target_vel.data(), z4.data(), grav, dt240, lam0.data()};
+            float* outs[3] = {q0_n.data(), qd0_n.data(), lam0_n.data()};
+            gap0_tape.evaluate(ins, outs);
+            q0 = q0_n; qd0 = qd0_n; lam0 = lam0_n;
+        }
+        for (int i = 0; i < 4; ++i) {
+            CHECK_NEAR(q0[static_cast<size_t>(i)], st0.q[static_cast<size_t>(i)], 5e-5);
+            CHECK_NEAR(qd0[static_cast<size_t>(i)], st0.qd[static_cast<size_t>(i)], 5e-4);
         }
     }
 

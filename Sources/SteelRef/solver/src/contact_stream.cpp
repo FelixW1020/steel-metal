@@ -205,7 +205,9 @@ Status validate_external_contact_runs(
     const ModelData& m, const Capacity& cap, const Workspace& ws,
     const ContactStreamView& stream,
     std::vector<ExternalContactRun>& out_runs,
-    std::string* err_msg
+    std::string* err_msg,
+    bool checked,
+    std::vector<uint8_t>* pair_overflow_worlds
 ) {
     auto fail = [&](Status st, const std::string& msg) -> Status {
         if (err_msg != nullptr) *err_msg = msg;
@@ -378,14 +380,31 @@ Status validate_external_contact_runs(
         }
 
         const int32_t pages = (count + kPageSize - 1) / kPageSize;
-        pairs_per_world[static_cast<size_t>(world)] += pages;
-        if (pairs_per_world[static_cast<size_t>(world)] > cap.max_contact_pairs_per_world) {
-            return fail(Status::CapacityExceeded,
-                        "pairCapacityExceeded:" + std::to_string(world) + ":" +
-                            std::to_string(pairs_per_world[static_cast<size_t>(world)]) + ":" +
-                            std::to_string(cap.max_contact_pairs_per_world) +
-                            "|external contact pairs exceed max_contact_pairs_per_world");
+        if (pairs_per_world[static_cast<size_t>(world)] + pages > cap.max_contact_pairs_per_world) {
+            if (checked) {
+                return fail(Status::CapacityExceeded,
+                            "pairCapacityExceeded:" + std::to_string(world) + ":" +
+                                std::to_string(pairs_per_world[static_cast<size_t>(world)] + pages) + ":" +
+                                std::to_string(cap.max_contact_pairs_per_world) +
+                                "|external contact pairs exceed max_contact_pairs_per_world");
+            }
+            if (pair_overflow_worlds != nullptr &&
+                static_cast<size_t>(world) < pair_overflow_worlds->size()) {
+                (*pair_overflow_worlds)[static_cast<size_t>(world)] = 1u;
+            }
+            const int32_t remaining = std::max(
+                0, cap.max_contact_pairs_per_world - pairs_per_world[static_cast<size_t>(world)]);
+            pairs_per_world[static_cast<size_t>(world)] += remaining;
+            for (int32_t page = 0; page < remaining; ++page) {
+                ExternalPairKey block = key;
+                block.page = page;
+                const int32_t start = index + page * kPageSize;
+                runs.push_back(ExternalContactRun{block, start, std::min(end, start + kPageSize)});
+            }
+            index = end;
+            continue;
         }
+        pairs_per_world[static_cast<size_t>(world)] += pages;
         for (int32_t page = 0; page < pages; ++page) {
             ExternalPairKey block = key;
             block.page = page;

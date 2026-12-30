@@ -96,7 +96,7 @@ public:
     Status step(StateView& state, float dt, bool checked = true, std::string* err = nullptr);
     Status step_with_contacts(
         StateView& state, const ContactStreamView& contacts,
-        float dt, std::string* err = nullptr);
+        float dt, std::string* err = nullptr, bool checked = true);
     Status prepare_step(StateView& state, float dt);
 
     // ── Stage-by-Stage Public Entry Points ─────────────────────────────────

@@ -1326,11 +1326,13 @@ class Sim:
         n = self.substeps if substeps is None else int(substeps)
         if n < 1:
             raise InvalidArgumentError("substeps must be at least 1")
-        if self.solve_mode == "colored" and self.contact_response == "propagation":
-            if not wait:
+        if not wait:
+            if self.backend == "cpu":
+                raise UnsupportedModelError("asynchronous stepping is only supported on the Metal backend")
+            if self.solve_mode == "colored":
                 raise UnsupportedModelError("asynchronous stepping is unavailable with the colored solver")
-            if n > 32:
-                raise InvalidArgumentError("colored solver requires 1–32 substeps")
+        if self.solve_mode == "colored" and self.contact_response == "propagation" and n > 32:
+            raise InvalidArgumentError("colored solver requires 1–32 substeps")
         keep = self.set_inputs(**inputs)
         if wait:
             native.check(native.lib.steel_sim_step(self._handle, n))

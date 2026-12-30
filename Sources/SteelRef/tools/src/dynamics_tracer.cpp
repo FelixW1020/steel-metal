@@ -771,6 +771,7 @@ struct TracedJointRow {
     int32_t local_dof = 0;
     int32_t leader_dof = -1;
     int32_t drive_warm_slot = -1;
+    int32_t world_row_ordinal = -1;
     TraceScalar sign;
     TraceScalar scale;
     TraceScalar diag;
@@ -783,6 +784,22 @@ struct TracedJointRow {
     std::vector<TraceScalar> y;
 };
 
+struct TracedWorldPosLamIO {
+    const std::vector<TraceScalar>* seeded_drive_lam = nullptr;
+    const std::vector<int32_t>* mimic_ord_by_global = nullptr;
+    const std::vector<int32_t>* limit_lo_ord_of_world_dof = nullptr;
+    const std::vector<int32_t>* limit_hi_ord_of_world_dof = nullptr;
+    const std::vector<int32_t>* drive_ord_of_world_dof = nullptr;
+    const std::vector<int32_t>* vlim_ord_of_world_dof = nullptr;
+    int32_t world_dof_base = 0;
+
+    std::vector<TraceScalar> mimic_lam_out;
+    std::vector<TraceScalar> limit_lam_out;
+    std::vector<TraceScalar> drive_lam_out;
+    std::vector<TraceScalar> vlim_lam_out;
+    std::vector<TraceBool> vlim_active_out;
+};
+
 void solve_art_joint_constraints_traced(
     const ModelData& m, const Options& opt, int32_t art,
     const TraceScalar* q_art, const TraceScalar* tpos_art, const TraceScalar* tvel_art,
@@ -791,9 +808,7 @@ void solve_art_joint_constraints_traced(
     const DynamicParamInputs& dyn,
     const TraceScalar* v_hat, const TraceScalar& dt,
     TraceScalar* v_out,
-    const TraceScalar* drive_lam_in,
-    TraceScalar* drive_lam_out,
-    int32_t& drive_cursor
+    TracedWorldPosLamIO* pos_lam_io
 ) {
     const int32_t j0 = m.art_joint_start[static_cast<size_t>(art)];
     const int32_t j1 = m.art_joint_start[static_cast<size_t>(art + 1)];
@@ -833,7 +848,8 @@ void solve_art_joint_constraints_traced(
     std::vector<TracedJointRow> rows;
 
     // 1. Mimics (same-articulation bilateral rows; bounds-checked for safety).
-    for (const auto& mimic : m.mimics) {
+    for (size_t mi = 0; mi < m.mimics.size(); ++mi) {
+        const auto& mimic = m.mimics[mi];
         if (!mimic.enabled) continue;
         const int32_t follower = mimic.follower_dof;
         const int32_t leader = mimic.leader_dof;
@@ -864,6 +880,10 @@ void solve_art_joint_constraints_traced(
         row.kind = TracedJointRow::Kind::Mimic;
         row.local_dof = lf;
         row.leader_dof = ll;
+        if (pos_lam_io != nullptr && pos_lam_io->mimic_ord_by_global != nullptr &&
+            mi < pos_lam_io->mimic_ord_by_global->size()) {
+            row.world_row_ordinal = (*pos_lam_io->mimic_ord_by_global)[mi];
+        }
         row.sign = one;
         row.scale = sc;
         row.y.resize(static_cast<size_t>(nd));
@@ -900,10 +920,11 @@ void solve_art_joint_constraints_traced(
             const TraceScalar reach = gap + spd_scale * dt * ops::abs(v_hat[ld]);
             const bool finite_reach = std::isfinite(opt.joint_limit_activation_gap);
 
-            auto add_lim = [&](float sgn_f, const TraceScalar& phi) {
+            auto add_lim = [&](float sgn_f, const TraceScalar& phi, int32_t lim_ord) {
                 TracedJointRow row;
                 row.kind = TracedJointRow::Kind::JointLimit;
                 row.local_dof = ld;
+                row.world_row_ordinal = lim_ord;
                 row.sign = ops::constant<TraceScalar>(sgn_f);
                 const auto& col = get_inv_h_col(ld);
                 row.y.resize(static_cast<size_t>(nd));
@@ -914,15 +935,22 @@ void solve_art_joint_constraints_traced(
                 row.active = finite_reach ? ops::le(phi, reach) : TraceBool(true);
                 rows.push_back(std::move(row));
             };
+            const int32_t wd = (pos_lam_io != nullptr) ? (d - pos_lam_io->world_dof_base) : -1;
             if (std::isfinite(lower)) {
                 const TraceScalar lo_s = (dyn.limit_lower != nullptr)
                     ? dyn.limit_lower[ddi] : ops::constant<TraceScalar>(lower);
-                add_lim(1.0f, qv - lo_s);
+                const int32_t ord = (pos_lam_io != nullptr && pos_lam_io->limit_lo_ord_of_world_dof != nullptr &&
+                                     wd >= 0 && static_cast<size_t>(wd) < pos_lam_io->limit_lo_ord_of_world_dof->size())
+                    ? (*pos_lam_io->limit_lo_ord_of_world_dof)[static_cast<size_t>(wd)] : -1;
+                add_lim(1.0f, qv - lo_s, ord);
             }
             if (std::isfinite(upper)) {
                 const TraceScalar hi_s = (dyn.limit_upper != nullptr)
                     ? dyn.limit_upper[ddi] : ops::constant<TraceScalar>(upper);
-                add_lim(-1.0f, hi_s - qv);
+                const int32_t ord = (pos_lam_io != nullptr && pos_lam_io->limit_hi_ord_of_world_dof != nullptr &&
+                                     wd >= 0 && static_cast<size_t>(wd) < pos_lam_io->limit_hi_ord_of_world_dof->size())
+                    ? (*pos_lam_io->limit_hi_ord_of_world_dof)[static_cast<size_t>(wd)] : -1;
+                add_lim(-1.0f, hi_s - qv, ord);
             }
         }
     }
@@ -968,7 +996,14 @@ void solve_art_joint_constraints_traced(
             TracedJointRow row;
             row.kind = TracedJointRow::Kind::Drive;
             row.local_dof = ld;
-            row.drive_warm_slot = (drive_lam_in != nullptr) ? drive_cursor++ : -1;
+            if (pos_lam_io != nullptr && pos_lam_io->drive_ord_of_world_dof != nullptr) {
+                const int32_t wd = d - pos_lam_io->world_dof_base;
+                if (wd >= 0 && static_cast<size_t>(wd) < pos_lam_io->drive_ord_of_world_dof->size()) {
+                    const int32_t ord = (*pos_lam_io->drive_ord_of_world_dof)[static_cast<size_t>(wd)];
+                    row.drive_warm_slot = ord;
+                    row.world_row_ordinal = ord;
+                }
+            }
             row.sign = one;
             row.y = col;
             row.mu = mu;
@@ -1033,10 +1068,20 @@ void solve_art_joint_constraints_traced(
                     act = act && (bounded_drv_traced || speed_trig);
                 }
                 const auto& col = get_inv_h_col(ld);
+                int32_t vlim_base_ord = -1;
+                if (pos_lam_io != nullptr && pos_lam_io->vlim_ord_of_world_dof != nullptr) {
+                    const int32_t wd = d - pos_lam_io->world_dof_base;
+                    if (wd >= 0 && static_cast<size_t>(wd) < pos_lam_io->vlim_ord_of_world_dof->size()) {
+                        vlim_base_ord = (*pos_lam_io->vlim_ord_of_world_dof)[static_cast<size_t>(wd)];
+                    }
+                }
+                int32_t vlim_side = 0;
                 for (float sgn_f : {1.0f, -1.0f}) {
                     TracedJointRow row;
                     row.kind = TracedJointRow::Kind::VelocityLimit;
                     row.local_dof = ld;
+                    row.world_row_ordinal = (vlim_base_ord >= 0) ? (vlim_base_ord + vlim_side) : -1;
+                    ++vlim_side;
                     row.sign = ops::constant<TraceScalar>(sgn_f);
                     row.y.resize(static_cast<size_t>(nd));
                     for (int32_t k = 0; k < nd; ++k) row.y[static_cast<size_t>(k)] = row.sign * col[static_cast<size_t>(k)];
@@ -1056,12 +1101,12 @@ void solve_art_joint_constraints_traced(
     const size_t n_rows = rows.size();
     std::vector<TraceScalar> v_init(v_hat, v_hat + nd);
     std::vector<TraceScalar> lam_init(n_rows, zero);
-    if (drive_lam_in != nullptr) {
+    if (pos_lam_io != nullptr && pos_lam_io->seeded_drive_lam != nullptr) {
         for (size_t r = 0; r < n_rows; ++r) {
             const auto& row = rows[r];
             if (row.kind != TracedJointRow::Kind::Drive || row.drive_warm_slot < 0) continue;
             const TraceBool run = row.active && ops::gt(row.diag, singular_diag);
-            const TraceScalar prev = drive_lam_in[static_cast<size_t>(row.drive_warm_slot)];
+            const TraceScalar prev = (*pos_lam_io->seeded_drive_lam)[static_cast<size_t>(row.drive_warm_slot)];
             const TraceScalar clamped = ops::min(ops::max(prev, -row.cap), row.cap);
             const TraceScalar l0 = ops::select(run, clamped, zero);
             lam_init[r] = l0;
@@ -1070,6 +1115,33 @@ void solve_art_joint_constraints_traced(
             }
         }
     }
+
+    auto export_row_lambdas = [&](auto&& get_final_lam) {
+        if (pos_lam_io == nullptr) return;
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto& row = rows[r];
+            if (row.world_row_ordinal < 0) continue;
+            const size_t ord = static_cast<size_t>(row.world_row_ordinal);
+            const TraceScalar fl = get_final_lam(r);
+            switch (row.kind) {
+                case TracedJointRow::Kind::Mimic:
+                    if (ord < pos_lam_io->mimic_lam_out.size()) pos_lam_io->mimic_lam_out[ord] = fl;
+                    break;
+                case TracedJointRow::Kind::JointLimit:
+                    if (ord < pos_lam_io->limit_lam_out.size()) pos_lam_io->limit_lam_out[ord] = fl;
+                    break;
+                case TracedJointRow::Kind::Drive:
+                    if (ord < pos_lam_io->drive_lam_out.size()) pos_lam_io->drive_lam_out[ord] = fl;
+                    break;
+                case TracedJointRow::Kind::VelocityLimit:
+                    if (ord < pos_lam_io->vlim_lam_out.size()) {
+                        pos_lam_io->vlim_lam_out[ord] = fl;
+                        pos_lam_io->vlim_active_out[ord] = row.active;
+                    }
+                    break;
+            }
+        }
+    };
 
     // Roll iterative PGS sweeps into a structured `TraceLoop` region while preserving
     // compile-time constants & zero-sparsity inside the loop body.
@@ -1218,14 +1290,9 @@ void solve_art_joint_constraints_traced(
         for (int32_t k = 0; k < nd; ++k) {
             v_out[k] = TraceScalar::from_node(final_state[static_cast<size_t>(k)]);
         }
-        if (drive_lam_out != nullptr) {
-            for (size_t r = 0; r < n_rows; ++r) {
-                if (rows[r].kind == TracedJointRow::Kind::Drive && rows[r].drive_warm_slot >= 0) {
-                    drive_lam_out[static_cast<size_t>(rows[r].drive_warm_slot)] =
-                        TraceScalar::from_node(final_state[static_cast<size_t>(nd) + r]);
-                }
-            }
-        }
+        export_row_lambdas([&](size_t r) {
+            return TraceScalar::from_node(final_state[static_cast<size_t>(nd) + r]);
+        });
         return;
     }
 
@@ -1275,13 +1342,7 @@ void solve_art_joint_constraints_traced(
             }
         }
     }
-    if (drive_lam_out != nullptr) {
-        for (size_t r = 0; r < n_rows; ++r) {
-            if (rows[r].kind == TracedJointRow::Kind::Drive && rows[r].drive_warm_slot >= 0) {
-                drive_lam_out[static_cast<size_t>(rows[r].drive_warm_slot)] = lam[r];
-            }
-        }
-    }
+    export_row_lambdas([&](size_t r) { return lam[r]; });
 }
 
 struct DynamicSlotStorage {
@@ -2042,23 +2103,91 @@ TraceTape trace_world_full_step(
     const int32_t nq = q1_w - q0_w;
     const int32_t nd = d1_w - d0_w;
 
-    // Count static finite-effort drive rows for multi-substep drive warm-starting.
+    // Track exact Solver.metal / SteelRef `bPositionLambda` row layout
+    // (`[world_mimics..., active_joint_limits..., drives..., (velocity_limits...)]` in
+    // `world_joint_start` order) so drive warm-starting matches general Metal both under
+    // finite `joint_limit_activation_gap` (dynamic limit rows) and when switching between
+    // compiled full-step and general Metal mid-simulation.
+    int32_t n_mimics_w = 0;
+    int32_t n_limits_w = 0;
     int32_t n_drive_warm = 0;
-    if (cfg.dynamic_mask == BAKE_DYNAMIC_NONE && opt.iterations > 0) {
-        for (int32_t art = a0; art < a1; ++art) {
-            if (m.art_dof_count[static_cast<size_t>(art)] <= 0) continue;
-            const int32_t j_start = m.art_joint_start[static_cast<size_t>(art)];
-            const int32_t j_end = m.art_joint_start[static_cast<size_t>(art + 1)];
-            for (int32_t j = j_start; j < j_end; ++j) {
+    int32_t n_vlim_w = 0;
+    std::vector<int32_t> mimic_ord_by_global(m.mimics.size(), -1);
+    std::vector<int32_t> limit_lo_ord_of_world_dof(static_cast<size_t>(std::max(nd, 0)), -1);
+    std::vector<int32_t> limit_hi_ord_of_world_dof(static_cast<size_t>(std::max(nd, 0)), -1);
+    std::vector<int32_t> drive_ord_of_world_dof(static_cast<size_t>(std::max(nd, 0)), -1);
+    std::vector<int32_t> vlim_ord_of_world_dof(static_cast<size_t>(std::max(nd, 0)), -1);
+    struct WorldLimitSpec {
+        int32_t local_coord = 0;
+        int32_t local_dof = 0;
+        bool is_lower = true;
+        float bound = 0.0f;
+    };
+    std::vector<WorldLimitSpec> world_limits;
+
+    if (cfg.dynamic_mask == BAKE_DYNAMIC_NONE && opt.iterations > 0 &&
+        static_cast<size_t>(world + 1) < m.world_joint_start.size()) {
+        for (size_t mi = 0; mi < m.mimics.size(); ++mi) {
+            const auto& mimic = m.mimics[mi];
+            if (mimic.follower_dof >= d0_w && mimic.follower_dof < d1_w) {
+                mimic_ord_by_global[mi] = n_mimics_w++;
+            }
+        }
+        const int32_t wj0 = m.world_joint_start[static_cast<size_t>(world)];
+        const int32_t wj1 = m.world_joint_start[static_cast<size_t>(world + 1)];
+        for (int32_t j = wj0; j < wj1; ++j) {
+            const auto type = static_cast<JointType>(m.joint_type[static_cast<size_t>(j)]);
+            if (!joint_has_scalar_coords(type)) continue;
+            const int32_t ds = m.joint_qd_start[static_cast<size_t>(j)];
+            const int32_t de = m.joint_qd_start[static_cast<size_t>(j + 1)];
+            const int32_t cs = m.joint_q_start[static_cast<size_t>(j)];
+            for (int32_t d = ds; d < de; ++d) {
+                const size_t du = static_cast<size_t>(d);
+                const int32_t wd = d - d0_w;
+                const int32_t wc = cs + (d - ds) - q0_w;
+                if (std::isfinite(m.limit_lower[du])) {
+                    limit_lo_ord_of_world_dof[static_cast<size_t>(wd)] = n_limits_w++;
+                    world_limits.push_back(WorldLimitSpec{wc, wd, true, m.limit_lower[du]});
+                }
+                if (std::isfinite(m.limit_upper[du])) {
+                    limit_hi_ord_of_world_dof[static_cast<size_t>(wd)] = n_limits_w++;
+                    world_limits.push_back(WorldLimitSpec{wc, wd, false, m.limit_upper[du]});
+                }
+            }
+        }
+        for (int32_t j = wj0; j < wj1; ++j) {
+            const auto type = static_cast<JointType>(m.joint_type[static_cast<size_t>(j)]);
+            if (!joint_has_scalar_coords(type)) continue;
+            for (int32_t d = m.joint_qd_start[static_cast<size_t>(j)];
+                 d < m.joint_qd_start[static_cast<size_t>(j + 1)]; ++d) {
+                if (dof_emits_drive_row_static(m, d)) {
+                    drive_ord_of_world_dof[static_cast<size_t>(d - d0_w)] = n_drive_warm++;
+                }
+            }
+        }
+        const bool fused_vlim_opt = opt.fuse_joint_velocity_limits &&
+                                    std::isfinite(opt.velocity_limit_activation_fraction) &&
+                                    (!opt.closure_direct_solve || m.closure_body_a.empty());
+        if (std::isfinite(opt.velocity_limit_activation_fraction)) {
+            for (int32_t j = wj0; j < wj1; ++j) {
                 const auto type = static_cast<JointType>(m.joint_type[static_cast<size_t>(j)]);
-                if (!joint_has_scalar_coords(type)) continue;
+                if (!joint_has_scalar_coords(type) && type != JointType::Free) continue;
                 for (int32_t d = m.joint_qd_start[static_cast<size_t>(j)];
                      d < m.joint_qd_start[static_cast<size_t>(j + 1)]; ++d) {
-                    if (dof_emits_drive_row_static(m, d)) ++n_drive_warm;
+                    const size_t du = static_cast<size_t>(d);
+                    const float limit = m.velocity_limit[du];
+                    if (!(limit > 0.0f) || !std::isfinite(limit)) continue;
+                    const bool always_bounded =
+                        joint_has_scalar_coords(type) && dof_emits_drive_row_static(m, d) &&
+                        m.target_ke[du] >= 0.0f && m.target_kd[du] > 0.0f;
+                    if (always_bounded && fused_vlim_opt) continue;
+                    vlim_ord_of_world_dof[static_cast<size_t>(d - d0_w)] = n_vlim_w;
+                    n_vlim_w += 2;
                 }
             }
         }
     }
+    const int32_t pos_lam_slots = (n_drive_warm > 0) ? (n_mimics_w + n_limits_w + n_drive_warm) : 0;
 
     TraceTape::Scope scope(tape);
     const uint32_t slot_q    = tape.add_input_slot("q", static_cast<uint32_t>(nq));
@@ -2070,8 +2199,8 @@ TraceTape trace_world_full_step(
     const uint32_t slot_dt   = tape.add_input_slot("dt", 1u);
 
     uint32_t slot_dlam_in = UINT32_MAX;
-    if (n_drive_warm > 0) {
-        slot_dlam_in = tape.add_input_slot("drive_lam", static_cast<uint32_t>(n_drive_warm));
+    if (pos_lam_slots > 0) {
+        slot_dlam_in = tape.add_input_slot("drive_lam", static_cast<uint32_t>(pos_lam_slots));
     }
 
     DynamicSlotStorage dyn_storage;
@@ -2080,8 +2209,8 @@ TraceTape trace_world_full_step(
     const uint32_t out_q  = tape.add_output_slot("q_next", static_cast<uint32_t>(nq));
     const uint32_t out_qd = tape.add_output_slot("qd_next", static_cast<uint32_t>(nd));
     uint32_t out_dlam = UINT32_MAX;
-    if (n_drive_warm > 0) {
-        out_dlam = tape.add_output_slot("drive_lam_next", static_cast<uint32_t>(n_drive_warm));
+    if (pos_lam_slots > 0) {
+        out_dlam = tape.add_output_slot("drive_lam_next", static_cast<uint32_t>(pos_lam_slots));
     }
 
     std::vector<TraceScalar> q(static_cast<size_t>(nq));
@@ -2101,14 +2230,30 @@ TraceTape trace_world_full_step(
         TraceScalar::input(slot_grav, 1u),
         TraceScalar::input(slot_grav, 2u));
     const TraceScalar dt_s = TraceScalar::input(slot_dt, 0u);
+    const TraceScalar zero = ops::zero<TraceScalar>();
+    const TraceScalar one = ops::one<TraceScalar>();
 
-    std::vector<TraceScalar> drive_lam_in(static_cast<size_t>(n_drive_warm));
-    std::vector<TraceScalar> drive_lam_out(static_cast<size_t>(n_drive_warm), ops::zero<TraceScalar>());
-    for (int32_t k = 0; k < n_drive_warm; ++k) {
-        drive_lam_in[static_cast<size_t>(k)] = TraceScalar::input(slot_dlam_in, static_cast<uint32_t>(k));
+    std::vector<TraceScalar> pos_lam_in(static_cast<size_t>(pos_lam_slots), zero);
+    for (int32_t s = 0; s < pos_lam_slots; ++s) {
+        pos_lam_in[static_cast<size_t>(s)] = TraceScalar::input(slot_dlam_in, static_cast<uint32_t>(s));
     }
 
-    int32_t drive_cursor = 0;
+    // Phase 1: Per-articulation FK/ID/Tau/CRBA/Cholesky/Predictor across world `world`.
+    struct ArtPrepared {
+        int32_t art = 0;
+        int32_t q_start = 0;
+        int32_t dof_start = 0;
+        int32_t art_nd = 0;
+        int32_t body_offset = 0;
+        bool use_rev = false;
+        std::vector<int32_t> dof_parent;
+        TracedArtKinDyn kd;
+        std::vector<TraceScalar> L;
+    };
+    std::vector<ArtPrepared> prepared;
+    prepared.reserve(static_cast<size_t>(std::max(a1 - a0, 0)));
+    std::vector<TraceScalar> world_v_hat(static_cast<size_t>(std::max(nd, 0)), zero);
+
     for (int32_t art = a0; art < a1; ++art) {
         const int32_t j_start = m.art_joint_start[static_cast<size_t>(art)];
         const int32_t j_end = m.art_joint_start[static_cast<size_t>(art + 1)];
@@ -2128,50 +2273,166 @@ TraceTape trace_world_full_step(
         const TraceScalar* tvel_art = tvel.data() + (dof_start - d0_w);
         const TraceScalar* atau_art = atau.data() + (dof_start - d0_w);
 
-        TracedArtKinDyn kd = trace_art_kin_id_tau_crba(
+        ArtPrepared ap;
+        ap.art = art;
+        ap.q_start = q_start;
+        ap.dof_start = dof_start;
+        ap.art_nd = art_nd;
+        ap.body_offset = body_offset;
+        ap.use_rev = cfg.use_reverse_cholesky && (j_end > j_start + 1);
+        ap.dof_parent = build_art_dof_parent(m, art);
+        ap.kd = trace_art_kin_id_tau_crba(
             m, opt, art, q_art, qd_art, tpos_art, tvel_art, atau_art,
             gravity, dt_s, dyn, q_start, dof_start, body_offset, body_span, j_start,
             /*prescale_velocities=*/true);
-
-        const bool use_rev = cfg.use_reverse_cholesky && (j_end > j_start + 1);
-        const std::vector<int32_t> dof_parent = build_art_dof_parent(m, art);
-        std::vector<TraceScalar> L(static_cast<size_t>(art_nd * art_nd), ops::zero<TraceScalar>());
-        std::vector<TraceScalar> v_hat(static_cast<size_t>(art_nd), ops::zero<TraceScalar>());
-        std::vector<TraceScalar> v_out(static_cast<size_t>(art_nd), ops::zero<TraceScalar>());
+        ap.L.assign(static_cast<size_t>(art_nd * art_nd), zero);
 
         if (art_nd > 0) {
-            std::vector<TraceScalar> scale(static_cast<size_t>(art_nd), ops::zero<TraceScalar>());
+            std::vector<TraceScalar> scale(static_cast<size_t>(art_nd), zero);
             const TraceScalar rel_load =
                 ops::constant<TraceScalar>(static_cast<double>(opt.mass_matrix_relative_load));
-            if (use_rev) {
+            if (ap.use_rev) {
                 equilibrated_reverse_cholesky_sparse<TraceScalar>(
-                    kd.H.data(), L.data(), scale.data(), dof_parent, art_nd, rel_load);
+                    ap.kd.H.data(), ap.L.data(), scale.data(), ap.dof_parent, art_nd, rel_load);
             } else {
-                equilibrated_cholesky<TraceScalar>(kd.H.data(), L.data(), scale.data(), art_nd, rel_load);
+                equilibrated_cholesky<TraceScalar>(ap.kd.H.data(), ap.L.data(), scale.data(), art_nd, rel_load);
             }
             predictor_art_traced(
-                m, art, L.data(), dof_parent, use_rev,
-                kd.body_q.data(), kd.qd_work.data(), kd.tau.data(), v_hat.data(), dt_s,
+                m, art, ap.L.data(), ap.dof_parent, ap.use_rev,
+                ap.kd.body_q.data(), ap.kd.qd_work.data(), ap.kd.tau.data(),
+                world_v_hat.data() + (dof_start - d0_w), dt_s,
                 dyn, dof_start, body_offset);
         }
-
-        solve_art_joint_constraints_traced(
-            m, opt, art, q_art, tpos_art, tvel_art, L.data(), dof_parent, use_rev,
-            cfg.loop_rolled_pgs, dyn, v_hat.data(), dt_s, v_out.data(),
-            n_drive_warm > 0 ? drive_lam_in.data() : nullptr,
-            n_drive_warm > 0 ? drive_lam_out.data() : nullptr,
-            drive_cursor);
-
-        integrate_art<TraceScalar>(
-            m, opt, art, v_out.data(), v_out.data(), dt_s,
-            kd.body_q.data(), kd.body_com.data(), kd.origin, kd.joint_s.data(),
-            q_art, qd_art, nullptr, q_start, dof_start, body_offset);
+        prepared.push_back(std::move(ap));
     }
 
+    // Phase 2: Compute active joint-limit count & row-indexed drive warm-start seeds from `pos_lam_in`.
+    const bool finite_limit_gap = std::isfinite(opt.joint_limit_activation_gap);
+    std::vector<TraceBool> world_lim_active(static_cast<size_t>(n_limits_w), TraceBool(true));
+    TraceScalar act_lim_count = ops::constant<TraceScalar>(static_cast<double>(n_limits_w));
+    std::vector<TraceScalar> seeded_drive_lam(static_cast<size_t>(n_drive_warm), zero);
+    TracedWorldPosLamIO pos_lam_io;
+
+    if (pos_lam_slots > 0) {
+        if (finite_limit_gap && n_limits_w > 0) {
+            const TraceScalar gap = ops::constant<TraceScalar>(opt.joint_limit_activation_gap);
+            const TraceScalar spd_scale = ops::constant<TraceScalar>(
+                opt.joint_limit_activation_speed_scale > 0.0f ? opt.joint_limit_activation_speed_scale : 0.0f);
+            act_lim_count = zero;
+            for (int32_t l = 0; l < n_limits_w; ++l) {
+                const auto& sp = world_limits[static_cast<size_t>(l)];
+                const TraceScalar qv = q[static_cast<size_t>(sp.local_coord)];
+                const TraceScalar phi = sp.is_lower
+                    ? (qv - ops::constant<TraceScalar>(sp.bound))
+                    : (ops::constant<TraceScalar>(sp.bound) - qv);
+                const TraceScalar reach = gap + spd_scale * dt_s * ops::abs(world_v_hat[static_cast<size_t>(sp.local_dof)]);
+                const TraceBool act = ops::le(phi, reach);
+                world_lim_active[static_cast<size_t>(l)] = act;
+                act_lim_count = act_lim_count + ops::select(act, one, zero);
+            }
+            for (int32_t k = 0; k < n_drive_warm; ++k) {
+                TraceScalar seed = pos_lam_in[static_cast<size_t>(n_mimics_w + k)];
+                for (int32_t c = 1; c <= n_limits_w; ++c) {
+                    seed = ops::select(
+                        ops::eq(act_lim_count, ops::constant<TraceScalar>(static_cast<double>(c))),
+                        pos_lam_in[static_cast<size_t>(n_mimics_w + c + k)],
+                        seed);
+                }
+                seeded_drive_lam[static_cast<size_t>(k)] = seed;
+            }
+        } else {
+            for (int32_t k = 0; k < n_drive_warm; ++k) {
+                seeded_drive_lam[static_cast<size_t>(k)] =
+                    pos_lam_in[static_cast<size_t>(n_mimics_w + n_limits_w + k)];
+            }
+        }
+
+        pos_lam_io.seeded_drive_lam = &seeded_drive_lam;
+        pos_lam_io.mimic_ord_by_global = &mimic_ord_by_global;
+        pos_lam_io.limit_lo_ord_of_world_dof = &limit_lo_ord_of_world_dof;
+        pos_lam_io.limit_hi_ord_of_world_dof = &limit_hi_ord_of_world_dof;
+        pos_lam_io.drive_ord_of_world_dof = &drive_ord_of_world_dof;
+        pos_lam_io.vlim_ord_of_world_dof = &vlim_ord_of_world_dof;
+        pos_lam_io.world_dof_base = d0_w;
+        pos_lam_io.mimic_lam_out.assign(static_cast<size_t>(n_mimics_w), zero);
+        pos_lam_io.limit_lam_out.assign(static_cast<size_t>(n_limits_w), zero);
+        pos_lam_io.drive_lam_out.assign(static_cast<size_t>(n_drive_warm), zero);
+        pos_lam_io.vlim_lam_out.assign(static_cast<size_t>(n_vlim_w), zero);
+        pos_lam_io.vlim_active_out.assign(static_cast<size_t>(n_vlim_w), TraceBool(false));
+    }
+
+    // Phase 3: Per-articulation joint PGS & symplectic integration.
+    for (auto& ap : prepared) {
+        TraceScalar* q_art = q.data() + (ap.q_start - q0_w);
+        TraceScalar* qd_art = qd.data() + (ap.dof_start - d0_w);
+        const TraceScalar* tpos_art = tpos.data() + (ap.dof_start - d0_w);
+        const TraceScalar* tvel_art = tvel.data() + (ap.dof_start - d0_w);
+        const TraceScalar* v_hat_art = world_v_hat.data() + (ap.dof_start - d0_w);
+        std::vector<TraceScalar> v_out(static_cast<size_t>(ap.art_nd), zero);
+
+        solve_art_joint_constraints_traced(
+            m, opt, ap.art, q_art, tpos_art, tvel_art, ap.L.data(), ap.dof_parent, ap.use_rev,
+            cfg.loop_rolled_pgs, dyn, v_hat_art, dt_s, v_out.data(),
+            pos_lam_slots > 0 ? &pos_lam_io : nullptr);
+
+        integrate_art<TraceScalar>(
+            m, opt, ap.art, v_out.data(), v_out.data(), dt_s,
+            ap.kd.body_q.data(), ap.kd.body_com.data(), ap.kd.origin, ap.kd.joint_s.data(),
+            q_art, qd_art, nullptr, ap.q_start, ap.dof_start, ap.body_offset);
+    }
+
+    // Phase 4: Store compacted row-indexed impulses into `pos_lam_out` matching `steel_warm_store`.
     for (int32_t i = 0; i < nq; ++i) tape.record_output(out_q, static_cast<uint32_t>(i), q[static_cast<size_t>(i)].id);
     for (int32_t i = 0; i < nd; ++i) tape.record_output(out_qd, static_cast<uint32_t>(i), qd[static_cast<size_t>(i)].id);
-    for (int32_t k = 0; k < n_drive_warm; ++k) {
-        tape.record_output(out_dlam, static_cast<uint32_t>(k), drive_lam_out[static_cast<size_t>(k)].id);
+    if (pos_lam_slots > 0) {
+        std::vector<TraceScalar> pos_lam_out = pos_lam_in;
+        for (int32_t i = 0; i < n_mimics_w; ++i) {
+            pos_lam_out[static_cast<size_t>(i)] = pos_lam_io.mimic_lam_out[static_cast<size_t>(i)];
+        }
+        if (finite_limit_gap && n_limits_w > 0) {
+            TraceScalar cur = ops::constant<TraceScalar>(static_cast<double>(n_mimics_w));
+            for (int32_t l = 0; l < n_limits_w; ++l) {
+                const TraceBool act = world_lim_active[static_cast<size_t>(l)];
+                for (int32_t s = n_mimics_w; s <= n_mimics_w + l; ++s) {
+                    const TraceBool hit = act && ops::eq(cur, ops::constant<TraceScalar>(static_cast<double>(s)));
+                    pos_lam_out[static_cast<size_t>(s)] = ops::select(
+                        hit, pos_lam_io.limit_lam_out[static_cast<size_t>(l)], pos_lam_out[static_cast<size_t>(s)]);
+                }
+                cur = cur + ops::select(act, one, zero);
+            }
+            for (int32_t k = 0; k < n_drive_warm; ++k) {
+                for (int32_t c = 0; c <= n_limits_w; ++c) {
+                    const int32_t s = n_mimics_w + c + k;
+                    pos_lam_out[static_cast<size_t>(s)] = ops::select(
+                        ops::eq(act_lim_count, ops::constant<TraceScalar>(static_cast<double>(c))),
+                        pos_lam_io.drive_lam_out[static_cast<size_t>(k)],
+                        pos_lam_out[static_cast<size_t>(s)]);
+                }
+            }
+            if (n_vlim_w > 0) {
+                TraceScalar cur_v = ops::constant<TraceScalar>(static_cast<double>(n_mimics_w + n_drive_warm)) + act_lim_count;
+                for (int32_t v = 0; v < n_vlim_w; ++v) {
+                    const TraceBool act = pos_lam_io.vlim_active_out[static_cast<size_t>(v)];
+                    for (int32_t s = n_mimics_w + n_drive_warm; s < pos_lam_slots; ++s) {
+                        const TraceBool hit = act && ops::eq(cur_v, ops::constant<TraceScalar>(static_cast<double>(s)));
+                        pos_lam_out[static_cast<size_t>(s)] = ops::select(
+                            hit, pos_lam_io.vlim_lam_out[static_cast<size_t>(v)], pos_lam_out[static_cast<size_t>(s)]);
+                    }
+                    cur_v = cur_v + ops::select(act, one, zero);
+                }
+            }
+        } else {
+            for (int32_t l = 0; l < n_limits_w; ++l) {
+                pos_lam_out[static_cast<size_t>(n_mimics_w + l)] = pos_lam_io.limit_lam_out[static_cast<size_t>(l)];
+            }
+            for (int32_t k = 0; k < n_drive_warm; ++k) {
+                pos_lam_out[static_cast<size_t>(n_mimics_w + n_limits_w + k)] =
+                    pos_lam_io.drive_lam_out[static_cast<size_t>(k)];
+            }
+        }
+        for (int32_t s = 0; s < pos_lam_slots; ++s) {
+            tape.record_output(out_dlam, static_cast<uint32_t>(s), pos_lam_out[static_cast<size_t>(s)].id);
+        }
     }
     tape.compact_dce();
     return tape;

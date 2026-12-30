@@ -658,3 +658,152 @@ def test_compilation_preserves_explicit_row_cap():
             with pytest.raises(sm.RowCapacityError):
                 for _ in range(10):
                     sim.step(1)
+
+
+def test_full_step_warm_start_matches_mid_sim_switch_and_zero_limit_gap():
+    links = [
+        sm.Link(
+            joint="revolute",
+            parent=i - 1,
+            axis=(0, 0, 1) if i % 2 == 0 else (0, 1, 0),
+            parent_anchor=sm.Pose((0, 0, 0.25 if i else 0)),
+            child_anchor=sm.Pose((0, 0, -0.12)),
+            mass=1.5 - 0.1 * i,
+            inertia=(0.015, 0.015, 0.008),
+            limits=(-0.25, 0.25),
+            stiffness=80.0,
+            damping=8.0,
+            effort_limit=40.0,
+            velocity_limit=4.0,
+        )
+        for i in range(4)
+    ]
+    model = sm.Model().add_articulation(links)
+
+    # 1. Switching compiled <-> general mid-simulation preserves bPositionLambda row indexing.
+    with (
+        sm.Sim(model, worlds=8, backend="metal", iterations=12, dt=1 / 240, compile=False) as ref,
+        sm.Sim(model, worlds=8, backend="metal", iterations=12, dt=1 / 240, compile=True) as switched,
+    ):
+        ref.target_pos.numpy()[:] = 0.48
+        switched.target_pos.numpy()[:] = 0.48
+        ref.step(8)
+        switched.step(8)
+        assert switched.last_step_used_compiled is True
+        switched.clear_compiled()
+        ref.step(6)
+        switched.step(6)
+        assert switched.last_step_used_compiled is False
+        switched.compile()
+        ref.step(6)
+        switched.step(6)
+        assert switched.last_step_used_compiled is True
+        np.testing.assert_allclose(switched.joint_q.numpy(), ref.joint_q.numpy(), rtol=0.0, atol=2e-3)
+        np.testing.assert_allclose(switched.joint_qd.numpy(), ref.joint_qd.numpy(), rtol=0.0, atol=5e-3)
+
+    # 2. Finite joint_limit_activation_gap=0.0 with finite limits + drives must not diverge.
+    with (
+        sm.Sim(
+            model, worlds=8, backend="metal", iterations=12, dt=1 / 240,
+            joint_limit_activation_gap=0.0, compile=False,
+        ) as ref0,
+        sm.Sim(
+            model, worlds=8, backend="metal", iterations=12, dt=1 / 240,
+            joint_limit_activation_gap=0.0, compile=True,
+        ) as comp0,
+    ):
+        assert comp0.compile_report is not None
+        assert comp0.compile_report.strategy == "full_step"
+        ref0.target_pos.numpy()[:] = 0.48
+        comp0.target_pos.numpy()[:] = 0.48
+        for _ in range(20):
+            ref0.step(1)
+            comp0.step(1)
+        np.testing.assert_allclose(comp0.joint_q.numpy(), ref0.joint_q.numpy(), rtol=0.0, atol=2e-3)
+        np.testing.assert_allclose(comp0.joint_qd.numpy(), ref0.joint_qd.numpy(), rtol=0.0, atol=5e-3)
+
+
+def test_compilation_preserves_constraint_family_budgets():
+    links = [
+        sm.Link(
+            joint="revolute",
+            parent=i - 1,
+            parent_anchor=sm.Pose((0.25, 0, 0)) if i else sm.Pose(),
+            child_anchor=sm.Pose((-0.25, 0, 0)),
+            axis=(0, 1, 0),
+            mass=1.0,
+            inertia=(0.01, 0.02, 0.02),
+            stiffness=80.0,
+            damping=8.0,
+            effort_limit=40.0,
+        )
+        for i in range(2)
+    ]
+    model = sm.Model().add_articulation(links)
+    with (
+        sm.Sim(
+            model, worlds=8, backend="metal", dt=1 / 240, iterations=12,
+            articulation_constraint_max=1, compile=False,
+        ) as ref,
+        sm.Sim(
+            model, worlds=8, backend="metal", dt=1 / 240, iterations=12,
+            articulation_constraint_max=1, compile=True,
+        ) as comp,
+    ):
+        ref.target_pos.numpy()[:] = 0.5
+        comp.target_pos.numpy()[:] = 0.5
+        ref.step(10)
+        comp.step(10)
+        assert comp.constraint_overflow.tolist() == ref.constraint_overflow.tolist()
+        assert any(comp.constraint_overflow)
+        np.testing.assert_allclose(comp.joint_q.numpy(), ref.joint_q.numpy(), rtol=0.0, atol=2e-3)
+        np.testing.assert_allclose(comp.joint_qd.numpy(), ref.joint_qd.numpy(), rtol=0.0, atol=5e-3)
+
+
+def test_rejected_async_cpu_step_does_not_mutate_controls():
+    model = sm.pendulum_chain(3, length=0.5, mass=1.0)
+    with (
+        sm.Sim(model, worlds=4, backend="cpu", dt=1 / 240) as sim,
+        sm.Sim(model, worlds=4, backend="cpu", dt=1 / 240) as ref,
+    ):
+        with pytest.raises(sm.UnsupportedModelError):
+            sim.step(wait=False, joint_torque=np.full((4, 3), 25.0, dtype=np.float32))
+        np.testing.assert_array_equal(sim.joint_torque.numpy(), 0.0)
+        sim.step(4)
+        ref.step(4)
+        np.testing.assert_array_equal(sim.joint_q.numpy(), ref.joint_q.numpy())
+        np.testing.assert_array_equal(sim.joint_qd.numpy(), ref.joint_qd.numpy())
+
+
+def test_cpu_isolate_finite_failed_world_keeps_stepping_like_metal():
+    model = sm.Model(ground=sm.Ground())
+    model.add_articulation(
+        [
+            sm.Link(
+                joint="free",
+                parent_anchor=sm.Pose((0, 0, 0.05)),
+                mass=1.0,
+                inertia=(0.01,) * 3,
+                shape=sm.Sphere(0.1),
+            )
+        ]
+    )
+    with (
+        sm.Sim(model, worlds=2, backend="cpu", max_rows_per_world=1, on_failure="isolate", dt=1 / 240) as cpu,
+        sm.Sim(model, worlds=2, backend="metal", max_rows_per_world=1, on_failure="isolate", dt=1 / 240) as gpu,
+    ):
+        q0 = np.array([[0, 0, 5.0, 0, 0, 0, 1], [0, 0, 0.05, 0, 0, 0, 1]], dtype=np.float32)
+        cpu.set_state(q0)
+        gpu.set_state(q0)
+        cpu.step(5)
+        gpu.step(5)
+        assert cpu.failed.tolist() == [False, True]
+        assert gpu.failed.tolist() == [False, True]
+        z1_after_5 = float(cpu.joint_q.numpy()[1, 2])
+        cpu.step(10)
+        gpu.step(10)
+        assert cpu.failed.tolist() == [False, True]
+        # Finite failed world must keep advancing on its own (not freeze at its initial/pre-step pose).
+        assert abs(float(cpu.joint_q.numpy()[1, 2]) - z1_after_5) > 1e-4
+        np.testing.assert_allclose(cpu.joint_q.numpy(), gpu.joint_q.numpy(), rtol=0.0, atol=2e-3)
+        np.testing.assert_allclose(cpu.joint_qd.numpy(), gpu.joint_qd.numpy(), rtol=0.0, atol=5e-3)

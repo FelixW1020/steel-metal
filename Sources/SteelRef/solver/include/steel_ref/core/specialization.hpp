@@ -132,6 +132,7 @@ struct Workspace {
     // Capacity tracking, overflow & timings
     std::vector<RowCapacityUsage> row_capacity_usage;
     std::vector<uint8_t> constraint_overflow;  // size world_count + 1
+    std::vector<uint8_t> external_pair_overflow;  // size world_count (per-step unchecked pair cap)
     StageTimings last_timings{};
 
     // Observables

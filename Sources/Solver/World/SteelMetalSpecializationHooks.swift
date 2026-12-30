@@ -76,6 +76,7 @@ package struct SteelMetalCompilationProfile: Sendable {
     package let hasNonUniformGravityState: Bool
     package let canBuildSpecializedConstraintLibrary: Bool
     package let maxRowsPerWorld: Int
+    package let constraintFamilies: SteelConstraintFamilyLimits?
 }
 
 /// Compiled `steel_gs_solve` pipeline paired with the optimal SIMD lane width (`8`, `16`, or `32`)

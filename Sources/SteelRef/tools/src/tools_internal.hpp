@@ -20,7 +20,7 @@ namespace steel_ref::tools_detail {
 
 // ── Shared Compiler Version Tag ────────────────────────────────────────────
 
-inline constexpr const char* kCompilerVersionTagStr = "steel-compiler-v6";
+inline constexpr const char* kCompilerVersionTagStr = "steel-compiler-v7";
 
 constexpr uint64_t fnv1a_cstr(const char* s) noexcept {
     uint64_t h = kFnv1aOffsetBasis;

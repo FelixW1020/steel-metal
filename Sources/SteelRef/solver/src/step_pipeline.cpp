@@ -1772,10 +1772,11 @@ Status RefSolver::step_impl(
     // Transactional external-contact validation BEFORE prepare_step or any state mutation.
     std::vector<ExternalContactRun> runs;
     uint64_t val_ns = 0;
+    std::fill(ws_.external_pair_overflow.begin(), ws_.external_pair_overflow.end(), uint8_t{0});
     if (external_contacts != nullptr) {
         const uint64_t val_t0 = steady_now_ns();
         if (const Status st = validate_external_contact_runs(
-                model_, capacity_, ws_, *external_contacts, runs, err);
+                model_, capacity_, ws_, *external_contacts, runs, err, checked, &ws_.external_pair_overflow);
             st != Status::Ok) {
             return st;
         }
@@ -1915,9 +1916,9 @@ Status RefSolver::step(StateView& state, float dt, bool checked, std::string* er
 
 Status RefSolver::step_with_contacts(
     StateView& state, const ContactStreamView& contacts,
-    float dt, std::string* err
+    float dt, std::string* err, bool checked
 ) {
-    return step_impl(state, &contacts, dt, true, err);
+    return step_impl(state, &contacts, dt, checked, err);
 }
 
 // ── Stage-by-Stage Public Entry Points ─────────────────────────────────────

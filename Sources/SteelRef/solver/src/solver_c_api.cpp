@@ -1201,11 +1201,12 @@ int32_t steel_ref_step(
     }
 }
 
-int32_t steel_ref_step_with_contacts(
+int32_t steel_ref_step_with_contacts_checked(
     steel_ref_solver* solver,
     steel_ref_state_view* state,
     const steel_ref_contact_stream* contacts,
     float dt,
+    bool checked,
     steel_ref_error* err
 ) {
     clear_c_error(err);
@@ -1218,7 +1219,7 @@ int32_t steel_ref_step_with_contacts(
         StateView sv = from_c_state(state);
         const ContactStreamView csv = from_c_stream(contacts);
         std::string msg;
-        const Status st = solver->impl->step_with_contacts(sv, csv, dt, &msg);
+        const Status st = solver->impl->step_with_contacts(sv, csv, dt, &msg, checked);
         if (st != Status::Ok) write_c_error(err, st, msg);
         return static_cast<int32_t>(st);
     } catch (const std::bad_alloc&) {
@@ -1228,6 +1229,16 @@ int32_t steel_ref_step_with_contacts(
         write_c_error(err, Status::InternalError, "internal error during step_with_contacts");
         return STEEL_REF_INTERNAL_ERROR;
     }
+}
+
+int32_t steel_ref_step_with_contacts(
+    steel_ref_solver* solver,
+    steel_ref_state_view* state,
+    const steel_ref_contact_stream* contacts,
+    float dt,
+    steel_ref_error* err
+) {
+    return steel_ref_step_with_contacts_checked(solver, state, contacts, dt, true, err);
 }
 
 // ── Queries ────────────────────────────────────────────────────────────────
@@ -1361,6 +1372,19 @@ const uint8_t* steel_ref_get_constraint_overflow(
         return nullptr;
     }
     const auto& v = solver->impl->workspace().constraint_overflow;
+    if (out_count != nullptr) *out_count = static_cast<int32_t>(v.size());
+    return v.data();
+}
+
+const uint8_t* steel_ref_get_external_pair_overflow(
+    const steel_ref_solver* solver,
+    int32_t* out_count
+) {
+    if (solver == nullptr) {
+        if (out_count != nullptr) *out_count = 0;
+        return nullptr;
+    }
+    const auto& v = solver->impl->workspace().external_pair_overflow;
     if (out_count != nullptr) *out_count = static_cast<int32_t>(v.size());
     return v.data();
 }

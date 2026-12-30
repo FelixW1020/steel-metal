@@ -499,9 +499,12 @@ func steelFullStepIneligibilityReason(
     if options.impactModel != .steelBias { return "full-step compilation requires impactModel == .steelBias" }
     if options.nesterovMomentum { return "full-step compilation does not support Nesterov momentum" }
     if options.convergenceEpsilon > 0 { return "full-step compilation does not support early-exit convergenceEpsilon" }
-    if let cap = profile?.maxRowsPerWorld, let proto = singleModel {
+    if let proto = singleModel {
         let worstRows = steelMaxFullStepRowsPerWorld(singleModel: proto, options: options)
-        if worstRows > cap {
+        if let families = profile?.constraintFamilies, worstRows > 0 {
+            return "full-step compilation does not enforce explicit constraint family budgets (articulation=\(families.articulation), freeBody=\(families.freeBody))"
+        }
+        if let cap = profile?.maxRowsPerWorld, worstRows > cap {
             return "full-step compilation requires maxRowsPerWorld (\(cap)) >= worst-case joint constraint rows (\(worstRows))"
         }
     }

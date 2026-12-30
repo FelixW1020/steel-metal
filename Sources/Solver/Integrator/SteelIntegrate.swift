@@ -126,4 +126,75 @@ extension SteelCPUSolver {
             throw SteelConfigurationError.unsupported(msg.isEmpty ? "step(contacts:) failed (status \(rc))" : msg)
         }
     }
+
+    /// Unchecked primitive step used by non-strict failure policies (`isolate` / `autoReset`):
+    /// caps overflowing worlds at `maxRowsPerWorld`, integrates all worlds independently, and
+    /// leaves `rowCapacityUsage` populated so callers can flag or reset failed worlds without
+    /// freezing finite failed worlds.
+    package func stepUnchecked(_ state: inout SteelState, dt: Float) throws {
+        guard model.kinematicRotations.isEmpty else {
+            throw SteelInputError.kinematicContactsRequireExternalStream
+        }
+        if let reason = constraintScheduleUnsupportedReason() {
+            throw SteelConfigurationError.unsupported(reason)
+        }
+        try steelValidateTimeStep(dt)
+        var err = steel_ref_error()
+        steel_ref_error_clear(&err)
+        let rc: Int32 = withMutableStateView(&state, bodyCount: model.bodyCount) { pState in
+            steel_ref_step(refSolver, pState, dt, false, &err)
+        }
+        guard rc == Int32(STEEL_REF_OK.rawValue) else {
+            let msg = steelRefErrorMessage(err)
+            throw SteelConfigurationError.unsupported(msg.isEmpty ? "stepUnchecked failed (status \(rc))" : msg)
+        }
+    }
+
+    /// Unchecked external-contact step used by non-strict failure policies (`isolate` / `autoReset`):
+    /// caps overflowing per-world contact pairs and constraint rows while integrating every world
+    /// independently, exposing per-world overflows via `externalPairOverflow` and `rowCapacityUsage`.
+    package func stepUnchecked(
+        _ state: inout SteelState, contacts: RigidContactStream,
+        dt: Float
+    ) throws {
+        if let reason = constraintScheduleUnsupportedReason() {
+            throw SteelConfigurationError.unsupported(reason)
+        }
+        try steelValidateTimeStep(dt)
+        guard contacts.count >= 0,
+            contacts.count <= contacts.records.count,
+            contacts.count <= contacts.materials.count
+        else {
+            throw SteelContactStreamError.invalidStorage(
+                count: contacts.count, records: contacts.records.count,
+                materials: contacts.materials.count)
+        }
+        var err = steel_ref_error()
+        steel_ref_error_clear(&err)
+        let rc: Int32 = withMutableStateView(&state, bodyCount: model.bodyCount) { pState in
+            withExternalContactStream(contacts) { pStream in
+                steel_ref_step_with_contacts_checked(refSolver, pState, pStream, dt, false, &err)
+            }
+        }
+        switch rc {
+        case Int32(STEEL_REF_OK.rawValue):
+            return
+        case Int32(STEEL_REF_INVALID_ARGUMENT.rawValue):
+            let msg = steelRefErrorMessage(err)
+            throw parseSteelContactStreamError(msg, stream: contacts)
+        default:
+            let msg = steelRefErrorMessage(err)
+            throw SteelConfigurationError.unsupported(
+                msg.isEmpty ? "stepUnchecked(contacts:) failed (status \(rc))" : msg)
+        }
+    }
+
+    /// Per-world external contact pair overflow flags from the most recent unchecked step.
+    package var externalPairOverflow: [Bool] {
+        var count: Int32 = 0
+        guard let ptr = steel_ref_get_external_pair_overflow(refSolver, &count), count > 0 else {
+            return Array(repeating: false, count: model.worldCount)
+        }
+        return (0..<Int(count)).map { ptr[$0] != 0 }
+    }
 }

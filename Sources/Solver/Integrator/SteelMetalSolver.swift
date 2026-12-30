@@ -142,7 +142,8 @@ public final class SteelMetalSolver {
             usesBodyWrenches: readsBodyWrenches,
             hasNonUniformGravityState: gravityState.usesAuthored || !gravityState.worldOverrides.isEmpty,
             canBuildSpecializedConstraintLibrary: specializedConstraintLibraryBuilder != nil,
-            maxRowsPerWorld: capacity.maxRowsPerWorld)
+            maxRowsPerWorld: capacity.maxRowsPerWorld,
+            constraintFamilies: capacity.constraintFamilies)
     }
 
     /// Recompile the solver's constraint-stage Metal library with optional sparse-response helpers
