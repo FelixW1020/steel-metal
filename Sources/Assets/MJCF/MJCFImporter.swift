@@ -16,7 +16,8 @@ import Solver
 ///
 /// Mapped (the common subset): `<include>`, `<compiler>` angle/eulerseq/meshdir/assetdir/
 /// autolimits/inertiafromgeom, `<option>` timestep and gravity, `<default>` classes and
-/// `childclass`, the `<worldbody>` tree, `<inertial>` (diaginertia, fullinertia), inertia from
+/// `childclass`, the `<worldbody>` tree, body `gravcomp` up to 1 (gravity on the body scaled by
+/// `1 - gravcomp`), `<inertial>` (diaginertia, fullinertia), inertia from
 /// geoms when absent (density or mass, meshes by their convex hull), joints `hinge`, `slide`,
 /// `ball`, `free` / `<freejoint>` (range, limited, damping, armature, stiffness, springref, ref),
 /// several joints in one body as a chain through massless frames, geoms `plane`, `sphere`,
