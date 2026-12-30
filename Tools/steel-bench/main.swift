@@ -243,7 +243,14 @@ func load() throws -> Workload {
         options: compiled.options, capacity: compiled.capacity,
         contacts: compiled.contacts,
         substeps: compiled.substeps, dt: Float(compiled.dt))
-    if let jr = try JumpRopePolicyController.load(scene, compiled: compiled) {
+    if scene.document.control?["type"]?.stringValue == "drive_cycle" {
+        // The viewer samples a drive_cycle every substep; this bench has no sampler for it.
+        // Stepping the folder without it would time a different motion, so refuse it.
+        throw ControlError.invalid(
+            controller: "drive_cycle",
+            "steel-bench does not run this control (the viewer samples it every substep), so it would time "
+                + "a different motion; remove `control` from scene.json to time the scene undriven")
+    } else if let jr = try JumpRopePolicyController.load(scene, compiled: compiled) {
         workload.controller = jr
     } else if !scene.targets.isEmpty {
         workload.controller = try BakedTargetPlayback(scene: scene, compiled: compiled)
