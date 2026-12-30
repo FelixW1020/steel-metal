@@ -159,10 +159,11 @@ extension MJCFBuilder {
             } else if e.name == "weld", let r = try a.numbers("relpose", count: 7), r[3...].contains(where: { $0 != 0 }) {
                 let relative = ScenePose(position: SIMD3(r[0], r[1], r[2]),
                     rotation: simd_quatd(ix: r[4], iy: r[5], iz: r[6], r: r[3]).normalized)
-                // relpose is the target pose of body2 in body1's frame (X_1 * relative == X_2),
-                // and anchor is in body2's frame (or world when body2 is omitted).
-                let frame1 = relative * anchor
-                (parentFrame, childFrame) = b2 == nil ? (anchor, frame1) : (frame1, anchor)
+                // MuJoCo holds the point at relpose's position in body1's frame on the anchor, a point
+                // in body2's frame (the world's when body2 is omitted), and turns body2 by relpose's
+                // quaternion (R_2 = R_1 * relative). relpose places body2's origin only when the
+                // anchor is zero.
+                (parentFrame, childFrame) = b2 == nil ? (anchor, relative) : (relative, anchor)
             } else {
                 let worldFrame = (e.name == "weld" ? w2 : w1) * anchor
                 let parentLocal = parent.map { (worldPose[$0] ?? .identity).inverse * worldFrame } ?? worldFrame

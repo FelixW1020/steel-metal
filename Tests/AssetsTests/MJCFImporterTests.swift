@@ -177,9 +177,7 @@ final class MJCFImporterTests: XCTestCase {
         XCTAssertEqual(scene.joints[row.relationship.leader].name, "hinge")
         let weld = try XCTUnwrap(scene.joints.first(where: \.isLoopClosure))
         XCTAssertFalse(weld.loopEnabled)
-        XCTAssertEqual(weld.parentFrame.position.x, 0.3, accuracy: 1e-12)
-        XCTAssertEqual(weld.parentFrame.position.y, 0.3, accuracy: 1e-12)
-        XCTAssertEqual(weld.parentFrame.position.z, 0.9, accuracy: 1e-12)
+        XCTAssertEqual(weld.parentFrame.position, SIMD3(0.4, 0.5, 0.6))
         XCTAssertEqual(weld.parentFrame.rotation.vector, SIMD4(0, 0, 1, 0))
         XCTAssertEqual(weld.childFrame.position, SIMD3(0.1, 0.2, 0.3))
         let mount = try XCTUnwrap(scene.joints.first { $0.name == "mountJoint" })
@@ -193,6 +191,41 @@ final class MJCFImporterTests: XCTestCase {
         let compiled = try SceneCompiler.compile(scene)
         XCTAssertFalse(try XCTUnwrap(compiled.model.mimicConstraints.first).enabled)
         XCTAssertFalse(try XCTUnwrap(compiled.model.closureEnabled.first))
+    }
+
+    /// A weld with both `relpose` and `anchor`: MuJoCo keeps body1's point at relpose's position on
+    /// body2's anchor point and turns body2 by relpose's quaternion (mj_instantiateEquality). The
+    /// poses below are where MuJoCo 4.2.0 settles the free body of each weld without gravity.
+    func testWeldRelposeHoldsItsPositionOnTheAnchor() throws {
+        func closure(_ bodies: String, _ weld: String) throws -> (SceneDescription.Joint, SceneDescription) {
+            let xml = "<mujoco><worldbody>\(bodies)</worldbody><equality>\(weld)</equality></mujoco>"
+            let scene = try MJCFImporter().load(xml: Data(xml.utf8), base: fixtures).scene
+            return (try XCTUnwrap(scene.joints.first(where: \.isLoopClosure)), scene)
+        }
+        let box = #"<geom type="box" size=".1 .1 .1"/>"#
+        let relpose = #"relpose="0.4 0 0 0.9238795 0 0 0.3826834""#  // 45 degrees about Z
+        func assertPose(_ pose: ScenePose, _ position: SIMD3<Double>, zTurn degrees: Double, line: UInt = #line) {
+            XCTAssertLessThan(simd_length(pose.position - position), 1e-5, "\(pose.position)", line: line)
+            let expected = simd_quatd(angle: degrees * .pi / 180, axis: SIMD3(0, 0, 1))
+            XCTAssertEqual(abs(simd_dot(pose.rotation.vector, expected.vector)), 1, accuracy: 1e-6, line: line)
+        }
+
+        // Between two bodies: body2's frame in body1's is parentFrame * childFrame^-1.
+        let (pair, _) = try closure(
+            #"<body name="a" pos="0 0 1" euler="0 0 30">\#(box)</body>"#
+                + #"<body name="b" pos=".5 0 1" euler="20 0 0"><freejoint/>\#(box)</body>"#,
+            #"<weld body1="a" body2="b" \#(relpose) anchor="0.2 0 0"/>"#)
+        XCTAssertEqual(pair.kind, .fixed)
+        assertPose(pair.parentFrame * pair.childFrame.inverse, SIMD3(0.25858, -0.14142, 0), zTurn: 45)
+
+        // To the world (body2 omitted): the anchor is a world point, and the body settles at
+        // parentFrame * childFrame^-1.
+        let (toWorld, scene) = try closure(
+            #"<body name="a" pos=".5 0 1" euler="20 0 0"><freejoint/>\#(box)</body>"#,
+            #"<weld body1="a" \#(relpose) anchor="0.2 0.1 1"/>"#)
+        XCTAssertNil(toWorld.parent)
+        XCTAssertEqual(scene.bodies[toWorld.child].name, "a")
+        assertPose(toWorld.parentFrame * toWorld.childFrame.inverse, SIMD3(-0.08284, 0.38284, 1), zTurn: -45)
     }
 
     func testUnconvertedActiveEqualityIsLeftDisabledLenientlyAndRejectedStrictly() throws {
