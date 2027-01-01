@@ -26,6 +26,9 @@ import Solver
 /// actuators `motor`, `position`, `velocity` on joints, `<equality>` `connect` and `weld` between
 /// bodies (loop closures), `<contact><exclude>`. Parent and child bodies never collide (MuJoCo's
 /// default filter). Everything else is listed in the report.
+///
+/// The colored solver with the propagation response only turns a body's gravity on or off, so it
+/// refuses a `gravcomp` between 0 and 1.
 public struct MJCFImporter {
     public struct Options: Sendable {
         public enum Base: Sendable, Equatable {
